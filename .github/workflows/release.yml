@@ -213,7 +213,7 @@ jobs:
             -in dist/SHA256SUMS.txt -out dist/SHA256SUMS.txt.sig
           rm -f "${RUNNER_TEMP}/release.pem"
           printf '%s\n' '-----BEGIN PUBLIC KEY-----' \
-            'MCowBQYDK2VwAyEA3PT21foeARpvIgxNYB/1s+NymufED7kKouBKeg4bv8U=' \
+            'MCowBQYDK2VwAyEA8PFtX3BAjXD4lNpv8K951Lb/3bNgLUa5oCJURvlSwLo=' \
             '-----END PUBLIC KEY-----' > "${RUNNER_TEMP}/release.pub"
           openssl pkeyutl -verify -pubin -inkey "${RUNNER_TEMP}/release.pub" -rawin \
             -in dist/SHA256SUMS.txt -sigfile dist/SHA256SUMS.txt.sig
