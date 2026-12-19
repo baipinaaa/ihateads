@@ -2592,48 +2592,26 @@ async fn get_app_icon_bytes(pkg: &str) -> Option<(Vec<u8>, &'static str)> {
         }
     }
 
-    let mut apk_paths: Vec<String> = Vec::new();
-    {
-        let pcache = APK_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(m) = pcache.lock() {
-            if let Some(p) = m.get(pkg) {
-                apk_paths.push(p.clone());
-            }
-        }
-    }
-    if let Ok(out) = crate::proc_run::output(crate::proc_run::cmd("pm", ["path", pkg]), crate::proc_run::TOOL_TIMEOUT).await
-    {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            for line in s.lines() {
-                if let Some(p) = line.trim().strip_prefix("package:") {
-                    let p_str = p.to_string();
-                    if !apk_paths.contains(&p_str) {
-                        apk_paths.push(p_str);
-                    }
-                }
-            }
-        }
-    }
+    // Ask Android's PackageManager for the resolved launcher icon. This handles
+    // adaptive icons, resource obfuscation and split APKs without guessing from
+    // ZIP entry names. Only real icons are cached; transient helper failures are
+    // retried on the next request.
+    let extracted = crate::icon_helper::get_icon_png(pkg)
+        .await
+        .map(|bytes| (bytes, "image/png"));
 
-    let extracted = if !apk_paths.is_empty() {
-        tokio::task::spawn_blocking(move || extract_best_icon_across_apks(&apk_paths))
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
-
-    if let Ok(mut map) = cache.lock() {
-        if map.len() >= MAX_CACHED_ICONS {
-            map.clear();
+    if let Some(ref icon) = extracted {
+        if let Ok(mut map) = cache.lock() {
+            if map.len() >= MAX_CACHED_ICONS {
+                map.clear();
+            }
+            map.insert(pkg.to_string(), Some(icon.clone()));
         }
-        map.insert(pkg.to_string(), extracted.clone());
     }
     extracted
 }
 
+#[allow(dead_code)]
 fn extract_best_icon_across_apks(apk_paths: &[String]) -> Option<(Vec<u8>, &'static str)> {
     let mut candidates: Vec<PathBuf> = apk_paths.iter().map(PathBuf::from).collect();
     if let Some(first) = candidates.first().cloned() {
@@ -2672,6 +2650,7 @@ fn extract_apk_icon(apk_path: &Path) -> Option<(Vec<u8>, &'static str)> {
 }
 
 /// Pure-Rust ZIP central directory scanner extracting the best raster launcher icon from an APK.
+#[allow(dead_code)]
 fn extract_apk_icon_scored(apk_path: &Path) -> Option<(u32, Vec<u8>, &'static str)> {
     let mut file = std::fs::File::open(apk_path).ok()?;
     let file_len = file.metadata().ok()?.len();
@@ -2784,6 +2763,7 @@ fn extract_apk_icon_scored(apk_path: &Path) -> Option<(u32, Vec<u8>, &'static st
     None
 }
 
+#[allow(dead_code)]
 fn read_zip_entry(
     file: &mut std::fs::File,
     file_len: u64,
@@ -2824,11 +2804,13 @@ fn read_zip_entry(
 }
 
 /// Max bytes an APK icon entry may occupy, compressed or inflated.
+#[allow(dead_code)]
 const MAX_ICON_ENTRY_BYTES: usize = 512 * 1024;
 
 /// Inflate a raw DEFLATE stream, refusing anything that inflates past the size the
 /// central directory declared (zip bomb guard). Never allocates more than
 /// `declared + 1` bytes.
+#[allow(dead_code)]
 fn inflate_bounded(comp: &[u8], declared: usize) -> Option<Vec<u8>> {
     if declared > MAX_ICON_ENTRY_BYTES {
         return None;
@@ -2842,6 +2824,7 @@ fn inflate_bounded(comp: &[u8], declared: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[allow(dead_code)]
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // PNG: 8-byte signature + IHDR chunk (width @ 16..20, height @ 20..24)
     if bytes.len() >= 24
@@ -2873,6 +2856,7 @@ fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+#[allow(dead_code)]
 fn score_icon_entry(name: &str) -> Option<(u32, &'static str)> {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".9.png") || lower.contains("background") {

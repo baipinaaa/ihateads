@@ -12,3 +12,6 @@
 *.tmp
 .DS_Store
 Thumbs.db
+
+# Icon helper build cache/compiled classes
+/tools/iconhelper/.cache/
