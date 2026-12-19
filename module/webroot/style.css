@@ -629,7 +629,7 @@ textarea { resize: vertical; font-family: ui-monospace, monospace; font-size: 12
 
 /* App Icons & Avatars */
 .app-ico-wrap { position: relative; width: 36px; height: 36px; flex-shrink: 0; }
-.app-ico { width: 36px; height: 36px; border-radius: 10px; object-fit: cover; display: block; background: var(--surface-2); }
+.app-ico { width: 36px; height: 36px; border-radius: 10px; object-fit: cover; display: block; background: transparent; }
 .app-avatar {
   width: 36px;
   height: 36px;
@@ -1090,7 +1090,7 @@ input[type="range"]::-webkit-slider-thumb {
 }
 
 /* Top Apps Icon */
-.top-app-ico { width: 20px; height: 20px; border-radius: 6px; object-fit: cover; flex-shrink: 0; background: var(--surface-2); }
+.top-app-ico { width: 20px; height: 20px; border-radius: 6px; object-fit: cover; flex-shrink: 0; background: transparent; }
 .top-app-ico.letter { display: inline-flex; align-items: center; justify-content: center; color: #fff; font-size: 10px; font-weight: 700; }
 
 /* In-app self-update progress */
