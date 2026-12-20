@@ -1,10 +1,13 @@
 mod api;
 mod ca;
+mod certparse;
+mod certs_api;
 mod config;
 mod dns;
 mod filter;
 mod https;
 mod icon_helper;
+mod list_schedule;
 mod proc_run;
 mod proxy;
 mod requester;
@@ -393,8 +396,13 @@ async fn async_main() {
     }
 
     // Filter list download on fresh install / missing lists, then a wall-clock based
-    // refresh (checked every ~30 min, due after 24 h; survives restarts and deep sleep).
+    // refresh on the user's schedule (issue #26: off / 6 h .. 7 days, default 24 h, optional
+    // time of day and Wi-Fi only; survives restarts and deep sleep).
     tokio::spawn(filter.clone().auto_update_loop(shared_config.clone()));
+
+    // v1.0.127: keep the system store in step with Settings -> Certificates (custom CAs and,
+    // when trusted, the certificates the user installs or removes in Android Settings).
+    tokio::spawn(certs_api::watch_loop(shared_config.clone()));
 
     // Private DNS mode watcher (3 s poll, `cmd settings` over binder, ~10 ms, no JVM).
     // Device test 2026-12-12 (v1.0.105): switching Android Private DNS to strict while the

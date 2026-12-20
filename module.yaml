@@ -7,8 +7,8 @@ name: IHateAds
 summary: Ultra-lightweight Rust DNS + HTTPS adblocker with a WebUI, for Magisk, KernelSU and APatch
 description: README.md
 license: MIT
-homepage: https://github.com/ash-iir/ihateads
-support: https://github.com/ash-iir/ihateads/issues
+homepage: https://github.com/baipinaaa/ihateads
+support: https://github.com/baipinaaa/ihateads/issues
 tags: [adblock, dns, networking, privacy]
 metamodule: false
 

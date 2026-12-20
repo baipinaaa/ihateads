@@ -139,7 +139,10 @@ pub async fn run_api_server(
 /// Body cap per route: only the config/profile endpoints take large payloads.
 fn max_body_for(method: &str, path: &str) -> usize {
     match (method, path) {
-        ("POST", "/api/config") | ("POST", "/api/proxy/profiles") => MAX_REQUEST_BYTES,
+        ("POST", "/api/config")
+        | ("POST", "/api/proxy/profiles")
+        | ("POST", "/api/certs/preview")
+        | ("POST", "/api/certs/install") => MAX_REQUEST_BYTES,
         _ => MAX_SMALL_BODY_BYTES,
     }
 }
@@ -357,6 +360,8 @@ async fn handle_connection(
                     "vpn_mode": cfg.proxy.vpn_mode,
                 },
             });
+            let mut payload = payload;
+            payload["trust_user_certs"] = json!(cfg.trust_user_certs);
             write_json(&mut stream, 200, &payload).await?;
         }
         ("GET", "/api/stats") => {
@@ -497,9 +502,10 @@ async fn handle_connection(
                     };
                     // Issue #17: read the previous CA trust value under the same write lock
                     // as the merge, so two overlapping POSTs can never both miss a flip.
-                    let (prev_ca_trust, merge_res): (bool, Result<Config, String>) = {
+                    let (prev_ca_trust, prev_user_certs, merge_res): (bool, bool, Result<Config, String>) = {
                         let mut cfg = config.write().await;
                         let prev_ca_trust = cfg.system_ca_trust;
+                        let prev_user_certs = cfg.trust_user_certs;
                         let res = if let Err(e) = cfg.merge_json(&val) {
                             Err(e)
                         } else if let Err(e) = apply_config_ops(&mut cfg, &ops) {
@@ -513,7 +519,7 @@ async fn handle_connection(
                             let _ = cfg.save();
                             Ok(cfg.clone())
                         };
-                        (prev_ca_trust, res)
+                        (prev_ca_trust, prev_user_certs, res)
                     };
                     let updated = match merge_res {
                         Ok(c) => c,
@@ -571,6 +577,13 @@ async fn handle_connection(
                             }
                         });
                     }
+                    if needs_filter_reload
+                        || val.get("list_update_interval_hours").is_some()
+                        || val.get("list_update_time").is_some()
+                        || val.get("list_update_wifi_only").is_some()
+                    {
+                        filter.wake_auto_update();
+                    }
                     if val.get("tuning").is_some() {
                         crate::config::apply_network_tuning(&updated.tuning);
                     }
@@ -611,6 +624,11 @@ async fn handle_connection(
                         apply_ca_trust_change(updated.system_ca_trust);
                     } else {
                         trigger_iptables_reload();
+                        if prev_user_certs != updated.trust_user_certs {
+                            // v1.0.127: put the user-store CAs into (or take them out of) the
+                            // system store right away.
+                            crate::certs_api::request_sync();
+                        }
                     }
                     write_json(&mut stream, 200, &json!({ "ok": true, "config": updated })).await?;
                 }
@@ -632,6 +650,7 @@ async fn handle_connection(
             let (prev_ca_trust, updated) = {
                 let mut cfg = config.write().await;
                 let prev_ca_trust = cfg.system_ca_trust;
+                // trust_user_certs survives a reset (reset_to_defaults keeps it).
                 cfg.reset_to_defaults(keep_profiles);
                 let _ = cfg.auto_populate_browser_uids();
                 let _ = cfg.save();
@@ -646,6 +665,7 @@ async fn handle_connection(
                     .unwrap_or_else(|_| filter.stats())
             };
             crate::config::apply_network_tuning(&updated.tuning);
+            filter.wake_auto_update();
             crate::config::update_module_prop_status(
                 true,
                 updated.enabled,
@@ -697,12 +717,47 @@ async fn handle_connection(
                     summary.stats.total_rules,
                     process_rss_kb(),
                 );
+                filter.wake_auto_update();
                 write_json(&mut stream, 200, &json!({ "ok": true, "summary": summary })).await?;
             }
             Err(e) => {
                 write_json(&mut stream, 500, &json!({ "ok": false, "error": e })).await?;
             }
         },
+        // v1.0.127: Settings -> Certificates (custom CAs + user-certificate trust).
+        ("GET", "/api/certs") => {
+            let payload = {
+                let cfg = config.read().await.clone();
+                tokio::task::spawn_blocking(move || crate::certs_api::status(&cfg))
+                    .await
+                    .unwrap_or_else(|_| json!({ "ok": false, "error": "internal error" }))
+            };
+            write_json(&mut stream, 200, &payload).await?;
+        }
+        ("POST", "/api/certs/preview") | ("POST", "/api/certs/install") | ("POST", "/api/certs/remove") => {
+            let body_owned = body.to_vec();
+            let route = path.to_string();
+            let (code, payload) = tokio::task::spawn_blocking(move || match route.as_str() {
+                "/api/certs/preview" => crate::certs_api::preview(&body_owned),
+                "/api/certs/install" => crate::certs_api::install(&body_owned),
+                _ => crate::certs_api::remove(&body_owned),
+            })
+            .await
+            .unwrap_or_else(|_| (500, json!({ "ok": false, "error": "internal error" })));
+            write_json(&mut stream, code, &payload).await?;
+        }
+        ("POST", "/api/certs/apply") => {
+            crate::certs_api::request_sync();
+            write_json(&mut stream, 200, &json!({ "ok": true, "started": true })).await?;
+        }
+        ("GET", "/api/lists/schedule") => {
+            // Issue #26: update schedule, last and next automatic update.
+            let sched = {
+                let cfg = config.read().await;
+                filter.schedule_status(&cfg, crate::stats::unix_now())
+            };
+            write_json(&mut stream, 200, &sched).await?;
+        }
         ("POST", "/api/dns/benchmark") => {
             let requested_mode = serde_json::from_slice::<serde_json::Value>(body)
                 .ok()
@@ -1279,7 +1334,7 @@ pub(crate) fn ca_trust_change_steps(enabled: bool) -> [(&'static str, &'static s
 /// Serializes live CA trust changes (issue #17). Without it a quick OFF -> ON could run the
 /// ON injection before the OFF `--remove`, leaving trust "on" with the MITM redirect live but
 /// no CA installed (broken TLS in browsers).
-fn ca_trust_change_lock() -> &'static tokio::sync::Mutex<()> {
+pub(crate) fn ca_trust_change_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
@@ -1843,6 +1898,7 @@ async fn write_raw_cached(
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        422 => "Unprocessable Entity",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
         _ => "OK",
@@ -2592,26 +2648,72 @@ async fn get_app_icon_bytes(pkg: &str) -> Option<(Vec<u8>, &'static str)> {
         }
     }
 
-    // Ask Android's PackageManager for the resolved launcher icon. This handles
-    // adaptive icons, resource obfuscation and split APKs without guessing from
-    // ZIP entry names. Only real icons are cached; transient helper failures are
-    // retried on the next request.
-    let extracted = crate::icon_helper::get_icon_png(pkg)
-        .await
-        .map(|bytes| (bytes, "image/png"));
+    // #25: PackageManager first (the launcher icon Android itself shows); the APK scan below
+    // is only the fallback when the helper is missing or cannot run on this ROM.
+    let mut helper_answered = false;
+    if let Some(svc) = crate::icon_helper::service() {
+        match svc.icon(pkg, crate::icon_helper::ICON_SIZE).await {
+            crate::icon_helper::IconAnswer::Png(bytes) => {
+                let hit: CachedIcon = Some((bytes, "image/png"));
+                if let Ok(mut map) = cache.lock() {
+                    if map.len() >= MAX_CACHED_ICONS {
+                        map.clear();
+                    }
+                    map.insert(pkg.to_string(), hit.clone());
+                }
+                return hit;
+            }
+            crate::icon_helper::IconAnswer::NoIcon => helper_answered = true,
+            crate::icon_helper::IconAnswer::Unavailable => {}
+        }
+    }
 
-    if let Some(ref icon) = extracted {
+    let mut apk_paths: Vec<String> = Vec::new();
+    {
+        let pcache = APK_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(m) = pcache.lock() {
+            if let Some(p) = m.get(pkg) {
+                apk_paths.push(p.clone());
+            }
+        }
+    }
+    if let Ok(out) = crate::proc_run::output(crate::proc_run::cmd("pm", ["path", pkg]), crate::proc_run::TOOL_TIMEOUT).await
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            for line in s.lines() {
+                if let Some(p) = line.trim().strip_prefix("package:") {
+                    let p_str = p.to_string();
+                    if !apk_paths.contains(&p_str) {
+                        apk_paths.push(p_str);
+                    }
+                }
+            }
+        }
+    }
+
+    let extracted = if !apk_paths.is_empty() {
+        tokio::task::spawn_blocking(move || extract_best_icon_across_apks(&apk_paths))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    // A miss is only remembered when the helper really answered (or there is no helper):
+    // a helper that was briefly unavailable must not pin a fallback result for the session.
+    if extracted.is_some() || helper_answered || crate::icon_helper::service().is_none() {
         if let Ok(mut map) = cache.lock() {
             if map.len() >= MAX_CACHED_ICONS {
                 map.clear();
             }
-            map.insert(pkg.to_string(), Some(icon.clone()));
+            map.insert(pkg.to_string(), extracted.clone());
         }
     }
     extracted
 }
 
-#[allow(dead_code)]
 fn extract_best_icon_across_apks(apk_paths: &[String]) -> Option<(Vec<u8>, &'static str)> {
     let mut candidates: Vec<PathBuf> = apk_paths.iter().map(PathBuf::from).collect();
     if let Some(first) = candidates.first().cloned() {
@@ -2650,7 +2752,6 @@ fn extract_apk_icon(apk_path: &Path) -> Option<(Vec<u8>, &'static str)> {
 }
 
 /// Pure-Rust ZIP central directory scanner extracting the best raster launcher icon from an APK.
-#[allow(dead_code)]
 fn extract_apk_icon_scored(apk_path: &Path) -> Option<(u32, Vec<u8>, &'static str)> {
     let mut file = std::fs::File::open(apk_path).ok()?;
     let file_len = file.metadata().ok()?.len();
@@ -2688,7 +2789,6 @@ fn extract_apk_icon_scored(apk_path: &Path) -> Option<(u32, Vec<u8>, &'static st
     file.read_exact(&mut cd).ok()?;
 
     let mut best: Option<(u32, u16, u32, u32, u64, &'static str)> = None;
-    let mut fallback_cands: Vec<(u32, u16, u32, u32, u64, &'static str)> = Vec::new();
     let mut pos = 0usize;
     while pos + 46 <= cd.len() {
         if &cd[pos..pos + 4] != b"PK\x01\x02" {
@@ -2718,52 +2818,17 @@ fn extract_apk_icon_scored(apk_path: &Path) -> Option<(u32, Vec<u8>, &'static st
             if best.map(|b| full_score > b.0).unwrap_or(true) {
                 best = Some((full_score, method, comp_size, uncomp_size, local_off, mime));
             }
-        } else {
-            let lower = name.to_ascii_lowercase();
-            if lower.starts_with("res/")
-                && !lower.ends_with(".9.png")
-                && (1024..=131072).contains(&uncomp_size)
-            {
-                let mime_opt = if lower.ends_with(".png") {
-                    Some("image/png")
-                } else if lower.ends_with(".webp") {
-                    Some("image/webp")
-                } else {
-                    None
-                };
-                if let Some(mime) = mime_opt {
-                    let fb_score = if uncomp_size <= 65536 {
-                        20_000 + uncomp_size
-                    } else {
-                        10_000 + (131072 - uncomp_size)
-                    };
-                    fallback_cands.push((fb_score, method, comp_size, uncomp_size, local_off, mime));
-                }
-            }
         }
+        // #25: no "any square PNG under res/" guess any more: with obfuscated resource names it
+        // returned unrelated images (radio buttons, QR codes). The WebUI's letter avatar is
+        // better than a wrong icon.
     }
 
-    if let Some((chosen_score, method, comp_size, uncomp_size, local_off, mime)) = best {
-        let bytes = read_zip_entry(&mut file, file_len, method, comp_size, uncomp_size, local_off)?;
-        return Some((chosen_score, bytes, mime));
-    }
-
-    fallback_cands.sort_by_key(|c| std::cmp::Reverse(c.0));
-    fallback_cands.truncate(16);
-    for (chosen_score, method, comp_size, uncomp_size, local_off, mime) in fallback_cands {
-        let Some(bytes) = read_zip_entry(&mut file, file_len, method, comp_size, uncomp_size, local_off) else {
-            continue;
-        };
-        if let Some((w, h)) = image_dimensions(&bytes) {
-            if w == h && (48..=512).contains(&w) {
-                return Some((chosen_score, bytes, mime));
-            }
-        }
-    }
-    None
+    let (chosen_score, method, comp_size, uncomp_size, local_off, mime) = best?;
+    let bytes = read_zip_entry(&mut file, file_len, method, comp_size, uncomp_size, local_off)?;
+    Some((chosen_score, bytes, mime))
 }
 
-#[allow(dead_code)]
 fn read_zip_entry(
     file: &mut std::fs::File,
     file_len: u64,
@@ -2804,13 +2869,11 @@ fn read_zip_entry(
 }
 
 /// Max bytes an APK icon entry may occupy, compressed or inflated.
-#[allow(dead_code)]
 const MAX_ICON_ENTRY_BYTES: usize = 512 * 1024;
 
 /// Inflate a raw DEFLATE stream, refusing anything that inflates past the size the
 /// central directory declared (zip bomb guard). Never allocates more than
 /// `declared + 1` bytes.
-#[allow(dead_code)]
 fn inflate_bounded(comp: &[u8], declared: usize) -> Option<Vec<u8>> {
     if declared > MAX_ICON_ENTRY_BYTES {
         return None;
@@ -2824,7 +2887,7 @@ fn inflate_bounded(comp: &[u8], declared: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[allow(dead_code)]
+#[cfg(test)] // only the tests still read image sizes (the res/ guess is gone, #25)
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // PNG: 8-byte signature + IHDR chunk (width @ 16..20, height @ 20..24)
     if bytes.len() >= 24
@@ -2856,10 +2919,11 @@ fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-#[allow(dead_code)]
 fn score_icon_entry(name: &str) -> Option<(u32, &'static str)> {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".9.png") || lower.contains("background") {
+    // Adaptive-icon layers are not the icon: the background is a plain fill and the
+    // monochrome layer is a themed-icon silhouette (#25).
+    if lower.ends_with(".9.png") || lower.contains("background") || lower.contains("monochrome") {
         return None;
     }
     let mime = if lower.ends_with(".png") {
@@ -2884,7 +2948,11 @@ fn score_icon_entry(name: &str) -> Option<(u32, &'static str)> {
         5
     };
 
-    if lower.contains("ic_launcher_round") {
+    // Checked first: `ic_launcher_foreground` also contains `ic_launcher` and used to outrank
+    // the real full icon (#25). It is only a last resort.
+    if lower.contains("foreground") {
+        Some((40 + density_bonus, mime))
+    } else if lower.contains("ic_launcher_round") {
         Some((120 + density_bonus, mime))
     } else if lower.contains("ic_launcher") {
         Some((110 + density_bonus, mime))
@@ -2892,8 +2960,6 @@ fn score_icon_entry(name: &str) -> Option<(u32, &'static str)> {
         Some((95 + density_bonus, mime))
     } else if lower.contains("launcher") {
         Some((80 + density_bonus, mime))
-    } else if lower.contains("foreground") {
-        Some((60 + density_bonus, mime))
     } else if lower.contains("mipmap") {
         Some((50 + density_bonus, mime))
     } else {
@@ -3018,7 +3084,7 @@ async fn check_github_update_max_age(max_age_secs: u64, channel: &str) -> Update
             let release_url = val
                 .get("html_url")
                 .and_then(|v| v.as_str())
-                .unwrap_or("https://github.com/ash-iir/ihateads/releases")
+                .unwrap_or("https://github.com/baipinaaa/ihateads/releases")
                 .to_string();
             let published_at = val
                 .get("published_at")
@@ -3093,7 +3159,7 @@ async fn check_github_update_max_age(max_age_secs: u64, channel: &str) -> Update
             current_version,
             update_available: false,
             channel_switch: false,
-            release_url: "https://github.com/ash-iir/ihateads/releases".to_string(),
+            release_url: "https://github.com/baipinaaa/ihateads/releases".to_string(),
             download_url: String::new(),
             published_at: String::new(),
             notes: e,
@@ -3108,9 +3174,9 @@ async fn check_github_update_max_age(max_age_secs: u64, channel: &str) -> Update
 /// Canary: the highest-versioned non-draft release, pre-releases included.
 async fn fetch_github_release(canary: bool) -> Result<serde_json::Value, String> {
     if !canary {
-        return fetch_github_json("/repos/ash-iir/ihateads/releases/latest").await;
+        return fetch_github_json("/repos/baipinaaa/ihateads/releases/latest").await;
     }
-    let list = fetch_github_json("/repos/ash-iir/ihateads/releases?per_page=15").await?;
+    let list = fetch_github_json("/repos/baipinaaa/ihateads/releases?per_page=15").await?;
     let releases = list
         .as_array()
         .ok_or_else(|| "unexpected GitHub releases payload".to_string())?;
@@ -4338,6 +4404,87 @@ mod tests {
         set_job("idle", 0, 0, "", "");
         assert!(try_begin_update_check());
         set_job("idle", 0, 0, "", "");
+    }
+
+    fn mock_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = Vec::new();
+        let mut cd = Vec::new();
+        for (name, payload) in entries {
+            let off = zip.len() as u32;
+            zip.extend_from_slice(b"PK\x03\x04");
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(name.as_bytes());
+            zip.extend_from_slice(payload);
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&[0u8; 12]);
+            cd.extend_from_slice(&off.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = zip.len() as u32;
+        zip.extend_from_slice(&cd);
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip
+    }
+
+    #[test]
+    fn issue25_apk_scan_never_guesses_and_prefers_full_icon_over_layers() {
+        // Layers: foreground ranks below every real launcher icon, monochrome/background never.
+        let full = score_icon_entry("res/mipmap-mdpi/ic_launcher.png").unwrap().0;
+        let fg = score_icon_entry("res/mipmap-xxxhdpi/ic_launcher_foreground.png").unwrap().0;
+        assert!(fg < full, "foreground {fg} must rank below ic_launcher {full}");
+        assert!(score_icon_entry("res/mipmap-xxxhdpi/ic_launcher_monochrome.png").is_none());
+        assert!(score_icon_entry("res/mipmap-xxxhdpi/ic_launcher_background.png").is_none());
+        // Obfuscated names are not guessed.
+        assert!(score_icon_entry("res/a3.png").is_none());
+        assert!(score_icon_entry("res/eC.png").is_none());
+
+        let png = b"\x89PNG\r\n\x1a\nFULL";
+        let fg_png = b"\x89PNG\r\n\x1a\nFG";
+        let tmp = std::env::temp_dir().join(format!("ihateads_i25_{}.apk", std::process::id()));
+        // Real icon + a higher-density foreground layer: the real icon wins.
+        std::fs::write(
+            &tmp,
+            mock_stored_zip(&[
+                ("res/mipmap-xxxhdpi/ic_launcher_foreground.png", &fg_png[..]),
+                ("res/mipmap-hdpi/ic_launcher.png", &png[..]),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(extract_apk_icon(&tmp).unwrap().0, png.to_vec());
+        // Only obfuscated square-ish PNGs (QR code, radio button...): no icon, the WebUI shows
+        // the letter avatar instead of an unrelated image.
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.extend_from_slice(&13u32.to_be_bytes());
+        big.extend_from_slice(b"IHDR");
+        big.extend_from_slice(&96u32.to_be_bytes());
+        big.extend_from_slice(&96u32.to_be_bytes());
+        big.resize(4096, 0);
+        std::fs::write(&tmp, mock_stored_zip(&[("res/a3.png", big.as_slice()), ("res/eC.png", big.as_slice())])).unwrap();
+        assert!(extract_apk_icon(&tmp).is_none());
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

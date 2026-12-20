@@ -728,7 +728,14 @@
         setOnline(false, t('WebUI is locked. Open IHateAds from your root manager: the KernelSU / APatch WebUI button, or on Magisk the IHateAds Action button (it opens this page with its access token).'));
         throw new Error('unauthorized');
       }
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (!res.ok) {
+        // opts.allowError: the caller reads {code, error} itself (v1.0.127 certificates).
+        if (opts.allowError && res.status !== 403) {
+          setOnline(true);
+          return { ...data, ok: false, _status: res.status };
+        }
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
       setOnline(true);
       return data;
     } catch (err) {
@@ -988,7 +995,7 @@
         const hue = appAvatarHue(pkg);
         const initial = (label.trim()[0] || '?').toUpperCase();
         const iconUrl = a.package
-          ? `${API_BASE}/api/app-icon?pkg=${encodeURIComponent(a.package)}&v=2&t=${encodeURIComponent(window.__WEBUI_TOKEN || '')}`
+          ? appIconUrl(a.package)
           : '';
         const icoHtml = iconUrl
           ? `<img class="top-app-ico" loading="lazy" src="${iconUrl}" alt="" onerror="this.classList.add('hidden');this.nextElementSibling.classList.remove('hidden')"><span class="top-app-ico letter hidden" style="background:hsl(${hue},58%,42%)">${esc(initial)}</span>`
@@ -1091,6 +1098,12 @@
     }
   }
 
+  // Issue #26 / v1.0.126: lists that failed in the last update (from /api/lists/schedule).
+  function listFailure(name) {
+    const r = state.listSched && state.listSched.last_result;
+    return (r && (r.failed_lists || []).find((f) => f.name === name)) || null;
+  }
+
   function renderFilterLists() {
     const el = $('filter-lists');
     const bar = $('filter-cat-bar');
@@ -1157,6 +1170,8 @@
         .map(({ list: l, idx }) => {
           const rulesTxt = esc(l.rule_count ? t('{n} rules', { n: Number(l.rule_count) }) : (l.last_updated ? t('0 rules (list empty)') : t('Not downloaded')));
           const updTxt = fmtRelative(l.last_updated);
+          const fail = l.enabled ? listFailure(l.name) : null;
+          const failTxt = fail ? ` · <span class="list-fail" title="${esc(fail.error || '')}">${esc(t('Last update failed'))}</span>` : '';
           const delBtn =
             c.id === 'custom'
               ? `<button type="button" class="btn btn-danger btn-icon" data-list-del="${idx}" aria-label="${esc(t('Remove list'))}">${TRASH_SVG}</button>`
@@ -1164,7 +1179,7 @@
           return `<div class="list-item">
             <div class="list-info">
               <div class="list-name">${esc(l.name)}</div>
-              <div class="list-sub" title="${esc(l.url)}">${rulesTxt} · ${updTxt}</div>
+              <div class="list-sub" title="${esc(l.url)}">${rulesTxt} · ${updTxt}${failTxt}</div>
             </div>
             <div class="list-actions">
               <label class="switch switch-sm">
@@ -1222,8 +1237,587 @@
     if (hint) hint.textContent = ch === 'canary' ? t('Early test builds, may be unstable') : t('Official releases only');
   }
 
+  // Issue #26: automatic filter-list update schedule. v1.0.126: Settings -> Filter updates (own sheet).
+  const LIST_INTERVALS = [0, 6, 12, 24, 72, 168];
+  function intervalLabel(h) {
+    switch (Number(h)) {
+      case 0: return t('Off (manual only)');
+      case 6: return t('Every 6 hours');
+      case 12: return t('Every 12 hours');
+      case 24: return t('Every 24 hours');
+      case 72: return t('Every 3 days');
+      case 168: return t('Every 7 days');
+      default: return `${h} h`;
+    }
+  }
+  function fmtWhen(ts) {
+    const d = new Date(ts * 1000);
+    const opts = { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' };
+    return window.I18N ? window.I18N.date(d, opts) : d.toLocaleString(LOCALE || undefined, opts);
+  }
+  function fmtClock(d) {
+    const opts = { hour: '2-digit', minute: '2-digit' };
+    return window.I18N ? window.I18N.date(d, opts) : d.toLocaleTimeString(LOCALE || undefined, opts);
+  }
+  // "today 04:00" / "tomorrow 04:00" / "Mon 04:00" (within a week) / full date, in local time.
+  function fmtWhenHuman(ts, nowMs) {
+    const d = new Date(ts * 1000);
+    const now = new Date(nowMs || Date.now());
+    const day0 = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const days = Math.round((day0(d) - day0(now)) / 86400000);
+    const time = fmtClock(d);
+    if (days === 0) return t('today {time}', { time });
+    if (days === 1) return t('tomorrow {time}', { time });
+    if (days === -1) return t('yesterday {time}', { time });
+    if (days > 1 && days < 7) {
+      const wd = window.I18N ? window.I18N.date(d, { weekday: 'short' }) : d.toLocaleDateString(LOCALE || undefined, { weekday: 'short' });
+      return `${wd} ${time}`;
+    }
+    return fmtWhen(ts);
+  }
+  function fillListTimeOptions(current) {
+    const sel = $('list-update-time');
+    if (!sel) return;
+    const wanted = ['', ...Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, '0')}:00`)];
+    if (current && !wanted.includes(current)) wanted.push(current);
+    wanted.sort();
+    const label = (v) => {
+      if (!v) return t('Any time');
+      const [h, m] = v.split(':').map(Number);
+      const d = new Date(2000, 0, 1, h, m);
+      try { return new Intl.DateTimeFormat((window.I18N && window.I18N.lang) || LOCALE || undefined, { hour: '2-digit', minute: '2-digit' }).format(d); } catch { return v; }
+    };
+    sel.innerHTML = wanted.map((v) => `<option value="${esc(v)}">${esc(label(v))}</option>`).join('');
+  }
+  function setListNetUI(wifiOnly, disabled) {
+    document.querySelectorAll('#list-update-net [data-list-net]').forEach((b) => {
+      const on = (b.dataset.listNet === 'wifi') === !!wifiOnly;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+      b.disabled = !!disabled;
+    });
+    $('list-update-net-hint')?.classList.toggle('hidden', !wifiOnly);
+  }
+  function renderListScheduleControls(cfg) {
+    const iv = $('list-update-interval');
+    if (!iv || !cfg) return;
+    const hours = LIST_INTERVALS.includes(Number(cfg.list_update_interval_hours)) ? Number(cfg.list_update_interval_hours) : 24;
+    iv.value = String(hours);
+    const time = cfg.list_update_time || '';
+    fillListTimeOptions(time);
+    $('list-update-time').value = time;
+    $('list-update-time').disabled = hours === 0;
+    setListNetUI(!!cfg.list_update_wifi_only, hours === 0);
+  }
+  // Text for "when is the next automatic update", or null when there is none.
+  function listNextText(st) {
+    switch (st.next_reason) {
+      case 'off': return t('Off (manual only)');
+      case 'no_lists': return t('No lists enabled');
+      case 'waiting_wifi': return t('Waiting for Wi-Fi');
+      default: {
+        const now = st.now || Date.now() / 1000;
+        if (!st.next_update || st.next_update <= now + 30) return t('Due now');
+        const when = fmtWhenHuman(st.next_update, now * 1000);
+        return st.next_reason === 'retry' ? t('{time} (retrying after an error)', { time: when }) : when;
+      }
+    }
+  }
+  function listTriggerLabel(tr) {
+    if (tr === 'auto') return t('Automatic');
+    if (tr === 'missing') return t('First download');
+    return t('Manual');
+  }
+  function renderListProgress(st) {
+    const box = $('list-update-progress');
+    if (!box) return;
+    const running = !!(st && st.running);
+    box.classList.toggle('hidden', !running);
+    if (!running) return;
+    const done = Number(st.progress_done) || 0;
+    const total = Number(st.progress_total) || 0;
+    const pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    const fill = $('list-update-progress-fill');
+    if (fill) fill.style.width = `${pct}%`;
+    const txt = total && done >= total
+      ? t('Loading rules…')
+      : t('Downloading {done}/{total} lists', { done, total });
+    $('list-update-progress-text').textContent = `${txt} · ${listTriggerLabel(st.running_trigger)}`;
+  }
+  function renderListLastRun(st) {
+    const box = $('list-last-run');
+    if (!box) return;
+    const r = st && st.last_result;
+    $('list-last-run-empty')?.classList.toggle('hidden', !!r);
+    box.classList.toggle('hidden', !r);
+    const ul = $('list-last-run-failed');
+    if (!r) { if (ul) { ul.classList.add('hidden'); ul.innerHTML = ''; } return; }
+    $('list-last-run-when').textContent = `${fmtWhenHuman(r.finished)} · ${listTriggerLabel(r.trigger)}`;
+    const res = $('list-last-run-result');
+    res.classList.toggle('list-sched-bad', !!(r.error || r.failed));
+    if (r.error) res.textContent = t('Update failed: {msg}', { msg: r.error });
+    else if (!r.total) res.textContent = t('No lists enabled');
+    else if (r.failed) res.textContent = t('{ok}/{total} lists OK, {failed} failed', { ok: r.ok, total: r.total, failed: r.failed });
+    else res.textContent = t('All {total} lists OK', { total: r.total });
+    if (ul) {
+      const items = r.failed_lists || [];
+      ul.classList.toggle('hidden', !items.length);
+      ul.innerHTML = items.map((f) => `<li><strong>${esc(f.name)}</strong> <span class="muted small">${esc(f.error || '')}</span></li>`).join('');
+    }
+  }
+  function renderListScheduleStatus(st) {
+    if (!st) return;
+    state.listSched = st;
+    const nextTxt = listNextText(st);
+    const next = $('list-next-update');
+    if (next) next.textContent = nextTxt;
+    const last = $('list-last-updated-line');
+    if (last) {
+      last.textContent = st.last_updated
+        ? t('Lists last updated {when}', { when: `${fmtWhenHuman(st.last_updated)} (${fmtRelative(st.last_updated)})` })
+        : t('Never updated');
+    }
+    const mini = $('list-next-update-mini');
+    if (mini) mini.textContent = t('Next automatic update: {when}', { when: nextTxt });
+    // Settings row subtitle, e.g. "Every 24 hours · next tomorrow 04:00".
+    const sum = $('list-sched-summary');
+    if (sum) {
+      const iv = Number(st.interval_hours);
+      if (st.running) sum.textContent = t('Updating…');
+      else if (iv === 0 || st.next_reason === 'off') sum.textContent = t('Off (manual only)');
+      else if (st.next_reason === 'scheduled' || st.next_reason === 'retry' || st.next_reason === 'missing')
+        sum.textContent = t('{interval} · next {when}', { interval: intervalLabel(iv), when: nextTxt });
+      else sum.textContent = `${intervalLabel(iv)} · ${nextTxt}`;
+    }
+    const pill = $('list-sched-pill');
+    if (pill) {
+      const failed = st.last_result && (st.last_result.failed || st.last_result.error);
+      pill.classList.toggle('hidden', !failed);
+      pill.classList.toggle('badge-warn', !!failed);
+      pill.textContent = failed ? t('Failed') : '';
+    }
+    renderListProgress(st);
+    renderListLastRun(st);
+    setListUpdateBusy(!!st.running || state.listUpdating);
+    // Re-draw the lists only when the set of failed lists changed (keeps open groups / scroll).
+    const failKey = ((st.last_result && st.last_result.failed_lists) || []).map((f) => `${f.name}\u0000${f.error}`).join('\u0001');
+    if (failKey !== state.listFailKey) {
+      state.listFailKey = failKey;
+      if (state.config && $('filter-lists')) renderFilterLists();
+    }
+    if (st.running) scheduleListPoll();
+  }
+  let listPollTimer = 0;
+  function scheduleListPoll() {
+    if (listPollTimer) return;
+    listPollTimer = setTimeout(() => {
+      listPollTimer = 0;
+      const sheet = $('category-sheet');
+      const visible = sheet && !sheet.classList.contains('hidden');
+      if (visible || state.listUpdating) loadListSchedule();
+    }, 1000);
+  }
+  async function loadListSchedule() {
+    try {
+      renderListScheduleStatus(await api('/api/lists/schedule'));
+    } catch {}
+  }
+  function setListUpdateBusy(busy) {
+    const b = $('btn-list-update-now');
+    if (b) {
+      b.disabled = busy;
+      b.classList.toggle('spinning', busy);
+      const l = $('list-update-now-label');
+      if (l) l.textContent = busy ? t('Updating…') : t('Update now');
+    }
+  }
+  // One list update at a time from the WebUI; both "Update Lists" and "Update now" use it.
+  async function runListUpdate() {
+    if (state.listUpdating) return null;
+    state.listUpdating = true;
+    setListUpdateBusy(true);
+    scheduleListPoll();
+    try {
+      const res = await api('/api/lists/update', { method: 'POST', timeout: 180000 });
+      const items = (res.summary && res.summary.lists) || [];
+      const okCount = items.filter((i) => i.ok).length;
+      const totalRules = res.summary && res.summary.stats ? res.summary.stats.total_rules : null;
+      const failed = items.filter((i) => !i.ok);
+      const base = totalRules !== null
+        ? t('Updated {ok}/{total} lists ({rules} rules)', { ok: okCount, total: items.length, rules: fmt(totalRules) })
+        : t('Updated {ok}/{total} lists', { ok: okCount, total: items.length });
+      toast(
+        failed.length
+          ? `${base}. ${t('Failed: {list}', { list: failed.map((i) => `${i.name} (${i.error || t('error')})`).join('; ') })}`
+          : base,
+        failed.length ? 8000 : 3500
+      );
+      await Promise.all([loadConfig(), refreshDashboard()]);
+      return res;
+    } catch (err) {
+      toast(t('Update failed: {msg}', { msg: err.message }), 3500);
+      return null;
+    } finally {
+      state.listUpdating = false;
+      setListUpdateBusy(false);
+      loadListSchedule();
+    }
+  }
+  async function saveListSchedule(patch) {
+    try {
+      await savePartialConfig(patch, t('Saved'));
+    } catch (err) {
+      toast(t('Save failed: {msg}', { msg: err.message }));
+      if (state.config) renderListScheduleControls(state.config);
+    }
+    // The daemon re-plans a moment after a save.
+    setTimeout(loadListSchedule, 2500);
+    loadListSchedule();
+  }
+  // Filters -> Filter Lists "Change schedule": show Settings underneath and open its Filter updates page.
+  function openListSchedulePage() {
+    switchTab('settings');
+    openSheet('list-updates', t('Filter updates'));
+  }
+
+  // ---- v1.0.127: Settings -> Certificates (custom CAs + trust user certificates) ----
+  const CERT_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l8 4v6c0 5-3.5 9-8 10-4.5-1-8-5-8-10V6l8-4z"/><path d="M9 12l2 2 4-4"/></svg>';
+  const TRASH_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>';
+  function fmtCertDate(ts) {
+    if (!ts) return '—';
+    const d = new Date(ts * 1000);
+    const opts = { year: 'numeric', month: 'short', day: 'numeric' };
+    try { return window.I18N ? window.I18N.date(d, opts) : d.toLocaleDateString(LOCALE || undefined, opts); } catch { return d.toISOString().slice(0, 10); }
+  }
+  // Status chip of one certificate: in the system store now / pending / expired / not trusted.
+  function certChip(c, userList) {
+    if (c.expired) return `<span class="cert-chip bad">${esc(t('Expired'))}</span>`;
+    if (c.trusted_now) return `<span class="cert-chip ok">${esc(t('Trusted'))}</span>`;
+    if (userList && !(state.certs && state.certs.trust_user_certs)) return `<span class="cert-chip">${esc(t('Not trusted by apps'))}</span>`;
+    return `<span class="cert-chip warn">${esc(t('Pending'))}</span>`;
+  }
+  function certDetails(c, extra) {
+    const rows = [
+      [t('Subject'), esc(c.subject)],
+      [t('Issuer'), esc(c.issuer)],
+      [t('Valid from'), esc(fmtCertDate(c.not_before))],
+      [t('Valid until'), esc(fmtCertDate(c.not_after))],
+      [t('Type'), esc(c.is_ca ? t('CA certificate') : (c.self_signed ? t('Self-signed, not marked as a CA') : t('Not a CA certificate')))],
+      ['SHA-256', `<span class="mono">${esc(c.sha256).replace(/:/g, ':<wbr>')}</span>`],
+      ...(extra || []),
+    ];
+    return `<details class="cert-details"><summary>${esc(t('Details'))}</summary><dl class="cert-dl">${rows
+      .map(([k, v]) => `<dt>${esc(k)}</dt><dd${String(v).startsWith('<span class="mono">') ? ' class="mono"' : ''}>${v}</dd>`)
+      .join('')}</dl></details>`;
+  }
+  function certSubline(c) {
+    const by = c.self_signed ? t('Self-signed') : t('Issued by {name}', { name: (c.issuer.match(/CN=([^,]+)/) || [])[1] || c.issuer });
+    const until = c.expired ? t('Expired {date}', { date: fmtCertDate(c.not_after) }) : t('Expires {date}', { date: fmtCertDate(c.not_after) });
+    return `${by} · ${until}`;
+  }
+  function renderCertList(el, items, userList) {
+    if (!el) return;
+    el.innerHTML = items.map((c) => `
+      <div class="cert-item${userList ? ' is-user' : ''}">
+        <span class="cert-item-ico">${CERT_ICON}</span>
+        <div class="cert-main">
+          <div class="cert-title"><strong>${esc(c.name)}</strong>${certChip(c, userList)}</div>
+          <div class="cert-sub">${esc(certSubline(c))}</div>
+          ${certDetails(c, userList ? [[t('Android user'), esc(String(c.user))], [t('File'), esc(c.file)]] : [[t('File'), esc(c.file)]])}
+        </div>
+        ${userList ? '' : `<button type="button" class="cert-remove" data-cert-remove="${esc(c.file)}" data-cert-name="${esc(c.name)}" aria-label="${esc(t('Remove'))}" title="${esc(t('Remove'))}">${TRASH_ICON}</button>`}
+      </div>`).join('');
+  }
+  function renderCertsSummary(st) {
+    const sum = $('certs-summary');
+    const pill = $('certs-pill');
+    const custom = (st && st.custom) || [];
+    if (sum) {
+      const parts = [];
+      if (custom.length) parts.push(t('Your certificates: {n}', { n: custom.length }));
+      if (st && st.trust_user_certs) parts.push(t('User certificates trusted'));
+      sum.textContent = parts.length ? parts.join(' · ') : t('Trust your own CA certificates system-wide');
+    }
+    if (pill) {
+      const expired = custom.some((c) => c.expired);
+      pill.classList.toggle('hidden', !expired);
+      pill.classList.toggle('badge-warn', expired);
+      pill.textContent = expired ? t('Expired') : '';
+    }
+  }
+  function renderCerts(st) {
+    if (!st || st.ok === false) return;
+    state.certs = st;
+    renderCertsSummary(st);
+    const custom = st.custom || [];
+    const user = st.user || [];
+    renderCertList($('certs-custom-list'), custom, false);
+    $('certs-custom-empty')?.classList.toggle('hidden', custom.length > 0);
+    const cc = $('certs-custom-count');
+    if (cc) cc.textContent = custom.length ? `${custom.length} / ${st.max_custom || 64}` : '';
+    renderCertList($('certs-user-list'), user, true);
+    $('certs-user-empty')?.classList.toggle('hidden', user.length > 0);
+    const tg = $('certs-user-toggle');
+    if (tg && !state.certToggleBusy) tg.checked = !!st.trust_user_certs;
+    const inj = $('certs-injected');
+    if (inj) inj.textContent = String((st.injected || []).length);
+    const la = $('certs-last-apply');
+    if (la) {
+      la.classList.toggle('list-sched-bad', !!(st.last_apply && !st.last_apply.ok));
+      if (st.applying) la.textContent = t('Applying…');
+      else if (st.last_apply) la.textContent = st.last_apply.ok ? fmtWhenHuman(st.last_apply.at) : t('Failed at {when}', { when: fmtWhenHuman(st.last_apply.at) });
+      else la.textContent = t('Not since the module started');
+    }
+    const b = $('btn-certs-apply');
+    if (b) {
+      b.disabled = !!st.applying;
+      b.classList.toggle('spinning', !!st.applying);
+      const l = $('certs-apply-label');
+      if (l) l.textContent = st.applying ? t('Applying…') : t('Apply now');
+    }
+    if (st.applying || state.certPollUntil > Date.now()) scheduleCertPoll();
+  }
+  let certPollTimer = 0;
+  function scheduleCertPoll() {
+    if (certPollTimer) return;
+    certPollTimer = setTimeout(() => {
+      certPollTimer = 0;
+      const sheet = $('category-sheet');
+      const visible = sheet && !sheet.classList.contains('hidden') && $('sheet-certs')?.classList.contains('active');
+      if (visible) loadCerts();
+    }, 1500);
+  }
+  // Keep polling for a while after a change: the sync runs in the background.
+  function watchCertApply() {
+    state.certPollUntil = Date.now() + 20000;
+    scheduleCertPoll();
+  }
+  async function loadCerts() {
+    try { renderCerts(await api('/api/certs', { timeout: 15000 })); } catch {}
+  }
+
+  // Add-certificate panel: file or paste -> preview -> install.
+  function setCertMode(mode) {
+    state.certMode = mode;
+    document.querySelectorAll('#cert-add-mode [data-cert-mode]').forEach((b) => {
+      const on = b.dataset.certMode === mode;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+    $('cert-add-file')?.classList.toggle('hidden', mode !== 'file');
+    $('cert-paste')?.classList.toggle('hidden', mode !== 'paste');
+    clearCertPreview();
+  }
+  function clearCertPreview() {
+    state.certPreview = null;
+    const pv = $('cert-preview');
+    if (pv) { pv.classList.add('hidden'); pv.innerHTML = ''; }
+    certError('');
+    const btn = $('btn-cert-check');
+    if (btn) { btn.textContent = t('Check certificate'); btn.disabled = false; }
+  }
+  function certError(msg) {
+    const e = $('cert-add-error');
+    if (!e) return;
+    e.textContent = msg || '';
+    e.classList.toggle('hidden', !msg);
+  }
+  function resetCertAdd() {
+    state.certFile = null;
+    $('cert-add-panel')?.classList.add('hidden');
+    $('btn-cert-add')?.classList.remove('hidden');
+    const fi = $('cert-file-input');
+    if (fi) fi.value = '';
+    const pa = $('cert-paste');
+    if (pa) pa.value = '';
+    const pw = $('cert-password');
+    if (pw) pw.value = '';
+    $('cert-pass-row')?.classList.add('hidden');
+    const fn = $('cert-file-name');
+    if (fn) fn.textContent = t('PEM, DER, CRT, CER, P7B / P7C, P12 / PFX or an Android hashed file (.0)');
+    setCertMode('file');
+  }
+  function bytesToB64(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+  }
+  function certRequestBody() {
+    const body = {};
+    if (state.certMode === 'paste') {
+      const txt = ($('cert-paste')?.value || '').trim();
+      if (!txt) return null;
+      body.text = txt;
+    } else {
+      if (!state.certFile) return null;
+      body.b64 = state.certFile.b64;
+    }
+    const pw = $('cert-password')?.value || '';
+    if (pw) body.password = pw;
+    return body;
+  }
+  function certErrorText(res) {
+    switch (res.code) {
+      case 'needs_password': return t('This file is protected by a password. Enter it below.');
+      case 'wrong_password': return t('Wrong password for this file.');
+      case 'unsupported': return t('This certificate file type is not supported: {msg}', { msg: res.error || '' });
+      case 'too_many': return t('You can add up to {n} certificates.', { n: (state.certs && state.certs.max_custom) || 64 });
+      case 'invalid': return t('This is not a valid certificate file. Use PEM, DER, CRT, CER, P7B, P12 / PFX or an Android .0 file. ({msg})', { msg: res.error || '' });
+      default: return t('Failed: {msg}', { msg: res.error || res.code || '' });
+    }
+  }
+  function renderCertPreview(res) {
+    const pv = $('cert-preview');
+    if (!pv) return;
+    const certs = res.certs || [];
+    const fresh = certs.filter((c) => !c.already_installed);
+    const fmtName = { pem: 'PEM', der: 'DER', pkcs7: 'PKCS#7', pkcs12: 'PKCS#12', base64: 'Base64' }[res.format] || res.format;
+    const head = `<div class="cert-preview-head"><strong>${esc(t('Certificates found: {n} ({format})', { n: certs.length, format: fmtName }))}</strong>${
+      res.skipped_non_ca ? `<br>${esc(t('Left out (not CA certificates): {n}', { n: res.skipped_non_ca }))}` : ''}</div>`;
+    const items = certs.map((c) => {
+      const notes = [];
+      if (c.already_installed) notes.push(`<p class="cert-note">${esc(t('Already added'))}</p>`);
+      if (!c.is_ca) notes.push(`<p class="cert-note">${esc(c.self_signed ? t('Self-signed but not marked as a CA. Apps trust it only for itself, not for other certificates it signs.') : t('Not marked as a CA. Apps trust it only for itself, not for other certificates it signs.'))}</p>`);
+      if (c.expired) notes.push(`<p class="cert-note bad">${esc(t('This certificate has expired.'))}</p>`);
+      return `
+      <div class="cert-item">
+        <span class="cert-item-ico">${CERT_ICON}</span>
+        <div class="cert-main">
+          <div class="cert-title"><strong>${esc(c.name)}</strong></div>
+          <div class="cert-sub">${esc(certSubline(c))}</div>
+          ${notes.join('')}
+          ${certDetails(c)}
+        </div>
+      </div>`;
+    }).join('');
+    pv.innerHTML = head + items;
+    pv.classList.remove('hidden');
+    const btn = $('btn-cert-check');
+    if (btn) {
+      if (!fresh.length) { btn.textContent = t('Already added'); btn.disabled = true; }
+      else if (res.needs_confirm_non_ca) btn.textContent = t('Add anyway');
+      else btn.textContent = fresh.length === 1 ? t('Trust this certificate') : t('Trust all {n} certificates', { n: fresh.length });
+    }
+  }
+  async function certCheckOrInstall() {
+    const btn = $('btn-cert-check');
+    const body = certRequestBody();
+    if (!body) { certError(state.certMode === 'paste' ? t('Paste a certificate first.') : t('Choose a certificate file first.')); return; }
+    if (btn) btn.disabled = true;
+    try {
+      if (!state.certPreview) {
+        const res = await api('/api/certs/preview', { method: 'POST', body, timeout: 30000, allowError: true });
+        if (!res.ok) {
+          if (res.code === 'needs_password' || res.code === 'wrong_password') {
+            $('cert-pass-row')?.classList.remove('hidden');
+            $('cert-password')?.focus();
+          }
+          certError(certErrorText(res));
+          return;
+        }
+        certError('');
+        state.certPreview = res;
+        renderCertPreview(res);
+        return;
+      }
+      body.allow_non_ca = !!state.certPreview.needs_confirm_non_ca;
+      const res = await api('/api/certs/install', { method: 'POST', body, timeout: 30000, allowError: true });
+      if (!res.ok) { certError(certErrorText(res)); return; }
+      toast(res.added
+        ? t('Added. IHateAds is putting it into the system trust store now.')
+        : t('Already added'), 3500);
+      resetCertAdd();
+      await loadCerts();
+      watchCertApply();
+    } catch (err) {
+      certError(t('Failed: {msg}', { msg: err.message }));
+    } finally {
+      if (btn && !(state.certPreview && btn.textContent === t('Already added'))) btn.disabled = false;
+    }
+  }
+  async function certReadFile(file) {
+    clearCertPreview();
+    if (!file) return;
+    if (file.size > 190 * 1024) { certError(t('This file is too large for a certificate.')); return; }
+    const buf = typeof file.arrayBuffer === 'function'
+      ? await file.arrayBuffer()
+      : await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsArrayBuffer(file); });
+    state.certFile = { name: file.name, b64: bytesToB64(buf) };
+    const fn = $('cert-file-name');
+    if (fn) fn.textContent = file.name;
+    const p12 = /\.(p12|pfx)$/i.test(file.name);
+    $('cert-pass-row')?.classList.toggle('hidden', !p12);
+  }
+  async function removeCert(file, name) {
+    if (!window.confirm(t('Remove "{name}"? IHateAds takes it out of the system trust store now.', { name }))) return;
+    try {
+      await api('/api/certs/remove', { method: 'POST', body: { file } });
+      toast(t('Removed'));
+      await loadCerts();
+      watchCertApply();
+    } catch (err) {
+      toast(t('Failed: {msg}', { msg: err.message }));
+    }
+  }
+  async function setUserCertTrust(want) {
+    const tg = $('certs-user-toggle');
+    if (want && !window.confirm(t('Trust every CA certificate installed in Android Settings, in all apps? A trusted CA can read the HTTPS traffic it is used for.'))) {
+      if (tg) tg.checked = false;
+      return;
+    }
+    state.certToggleBusy = true;
+    try {
+      await savePartialConfig({ trust_user_certs: want }, want ? t('User certificates are now trusted by apps') : t('User certificates are no longer trusted by apps'));
+      watchCertApply();
+    } catch (err) {
+      toast(t('Save failed: {msg}', { msg: err.message }));
+      if (tg) tg.checked = !want;
+    } finally {
+      state.certToggleBusy = false;
+      loadCerts();
+    }
+  }
+  async function applyCertsNow() {
+    try {
+      await api('/api/certs/apply', { method: 'POST' });
+      if (state.certs) renderCerts({ ...state.certs, applying: true });
+      watchCertApply();
+    } catch (err) {
+      toast(t('Failed: {msg}', { msg: err.message }));
+    }
+  }
+  $('btn-cert-add')?.addEventListener('click', () => {
+    $('cert-add-panel')?.classList.remove('hidden');
+    $('btn-cert-add')?.classList.add('hidden');
+  });
+  $('btn-cert-cancel')?.addEventListener('click', () => resetCertAdd());
+  $('btn-cert-choose')?.addEventListener('click', () => $('cert-file-input')?.click());
+  $('cert-file-input')?.addEventListener('change', (e) => certReadFile(e.target.files && e.target.files[0]).catch((err) => certError(err.message)));
+  const certDrop = $('cert-add-file');
+  if (certDrop) {
+    certDrop.addEventListener('dragover', (e) => { e.preventDefault(); certDrop.classList.add('dragover'); });
+    certDrop.addEventListener('dragleave', () => certDrop.classList.remove('dragover'));
+    certDrop.addEventListener('drop', (e) => {
+      e.preventDefault();
+      certDrop.classList.remove('dragover');
+      certReadFile(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]).catch((err) => certError(err.message));
+    });
+  }
+  $('cert-paste')?.addEventListener('input', () => { if (state.certPreview) clearCertPreview(); });
+  $('cert-password')?.addEventListener('input', () => { if (state.certPreview) clearCertPreview(); });
+  document.querySelectorAll('#cert-add-mode [data-cert-mode]').forEach((b) => b.addEventListener('click', () => setCertMode(b.dataset.certMode)));
+  $('btn-cert-check')?.addEventListener('click', () => certCheckOrInstall());
+  $('certs-custom-list')?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-cert-remove]');
+    if (b) removeCert(b.dataset.certRemove, b.dataset.certName || b.dataset.certRemove);
+  });
+  $('certs-user-toggle')?.addEventListener('change', (e) => setUserCertTrust(e.target.checked));
+  $('btn-certs-apply')?.addEventListener('click', () => applyCertsNow());
+
   function applyConfigUI(cfg) {
     if (cfg) renderUpdateChannel(cfg.update_channel);
+    if (cfg) renderListScheduleControls(cfg);
     state.config = cfg;
     renderFilterLists();
     $('custom-block').value = (cfg.custom_block || []).join('\n');
@@ -1373,7 +1967,7 @@
     const checked = isExcl ? state.excludedUids.has(a.uid) : state.selectedUids.has(a.uid);
     const rowCls = checked ? (isExcl ? ' excluded-checked' : ' checked') : '';
     const dataAttr = isExcl ? `data-excl-uid="${a.uid}"` : `data-uid="${a.uid}"`;
-    const iconUrl = `${API_BASE}/api/app-icon?pkg=${encodeURIComponent(a.package)}&v=2&t=${encodeURIComponent(window.__WEBUI_TOKEN || '')}`;
+    const iconUrl = appIconUrl(a.package);
     return `<label class="app-row${rowCls}">
       <input type="checkbox" ${dataAttr} ${checked ? 'checked' : ''}>
       <span class="app-ico-wrap">
@@ -1444,7 +2038,7 @@
     const label = a.label || a.package;
     const initial = (label.trim()[0] || '?').toUpperCase();
     const hue = appAvatarHue(a.package);
-    const iconUrl = `${API_BASE}/api/app-icon?pkg=${encodeURIComponent(a.package)}&v=2&t=${encodeURIComponent(window.__WEBUI_TOKEN || '')}`;
+    const iconUrl = appIconUrl(a.package);
     return `<span class="app-ico-wrap">
       <img class="app-ico" src="${iconUrl}" loading="lazy" alt="" onerror="this.classList.add('hidden');this.nextElementSibling.classList.remove('hidden')">
       <span class="app-avatar hidden" style="background:hsl(${hue},58%,42%)">${esc(initial)}</span>
@@ -2084,6 +2678,7 @@
     if (tab === 'applog') window.scrollTo(0, 0);
     if (tab === 'dashboard') refreshDashboard().catch(() => {});
     if (tab === 'filters' || tab === 'settings') loadConfig().catch(() => {});
+    if (tab === 'settings') { loadListSchedule(); loadCerts(); }
     if (tab === 'https') {
       loadConfig().then(() => (state.apps ? renderApps() : loadApps())).catch(() => {});
     }
@@ -2208,34 +2803,39 @@
   $('btn-update-lists').addEventListener('click', async () => {
     const btn = $('btn-update-lists');
     const lbl = $('update-lists-label');
+    if (state.listUpdating) return;
     btn.disabled = true;
     btn.classList.add('spinning');
     lbl.textContent = t('Updating…');
     toast(t('Downloading filter lists…'), 15000);
     try {
-      const res = await api('/api/lists/update', { method: 'POST', timeout: 90000 });
-      const items = (res.summary && res.summary.lists) || [];
-      const okCount = items.filter((i) => i.ok).length;
-      const totalRules = res.summary && res.summary.stats ? res.summary.stats.total_rules : null;
-      const failed = items.filter((i) => !i.ok);
-      const base = totalRules !== null
-        ? t('Updated {ok}/{total} lists ({rules} rules)', { ok: okCount, total: items.length, rules: fmt(totalRules) })
-        : t('Updated {ok}/{total} lists', { ok: okCount, total: items.length });
-      toast(
-        failed.length
-          ? `${base}. ${t('Failed: {list}', { list: failed.map((i) => `${i.name} (${i.error || t('error')})`).join('; ') })}`
-          : base,
-        failed.length ? 8000 : 3500
-      );
-      await Promise.all([loadConfig(), refreshDashboard()]);
-    } catch (err) {
-      toast(t('Update failed: {msg}', { msg: err.message }), 3500);
+      await runListUpdate();
     } finally {
       btn.disabled = false;
       btn.classList.remove('spinning');
       lbl.textContent = t('Update Lists');
     }
   });
+  $('btn-list-update-now')?.addEventListener('click', () => {
+    if (state.listUpdating) return;
+    runListUpdate();
+  });
+  $('btn-open-list-schedule')?.addEventListener('click', openListSchedulePage);
+  document.querySelectorAll('#list-update-net [data-list-net]').forEach((b) =>
+    b.addEventListener('click', () => {
+      if (b.disabled || b.classList.contains('active')) return;
+      const wifi = b.dataset.listNet === 'wifi';
+      setListNetUI(wifi, false);
+      saveListSchedule({ list_update_wifi_only: wifi });
+    })
+  );
+
+  $('list-update-interval')?.addEventListener('change', (e) => {
+    const hours = Number(e.target.value);
+    if (!LIST_INTERVALS.includes(hours)) return;
+    saveListSchedule({ list_update_interval_hours: hours });
+  });
+  $('list-update-time')?.addEventListener('change', (e) => saveListSchedule({ list_update_time: e.target.value || '' }));
 
   $('qa-update-lists')?.addEventListener('click', async () => {
     const qa = $('qa-update-lists');
@@ -3845,6 +4445,8 @@
     if (body) body.scrollTop = 0;
     if (panelId === 'dns') setDnsSubTab('server');
     if (panelId === 'userscripts') setUsSubTab('installed');
+    if (panelId === 'filter-lists' || panelId === 'list-updates') loadListSchedule();
+    if (panelId === 'certs') { resetCertAdd(); loadCerts(); }
     sheet.classList.remove('hidden');
     if (panelId === 'vpn' && !state.apps) {
       loadApps().catch(() => {});
@@ -4645,11 +5247,17 @@
     return { uid: Number(uid), label, package: pkg.startsWith('uid.') ? '' : pkg };
   }
 
+  // `iv` = icon source version: bumped when the daemon's icons change (#25: icons now come
+  // from Android's PackageManager), so the WebView does not keep a cached wrong image.
+  function appIconUrl(pkg) {
+    return `${API_BASE}/api/app-icon?pkg=${encodeURIComponent(pkg)}&iv=2&t=${encodeURIComponent(window.__WEBUI_TOKEN || '')}`;
+  }
+
   function appIconHtml(info, cls = 'top-app-ico') {
     const hue = appAvatarHue(info.package || String(info.uid));
     const initial = esc((info.label.trim()[0] || '?').toUpperCase());
     if (!info.package) return `<span class="${cls} letter" style="background:hsl(${hue},58%,42%)">${initial}</span>`;
-    const url = `${API_BASE}/api/app-icon?pkg=${encodeURIComponent(info.package)}&v=2&t=${encodeURIComponent(window.__WEBUI_TOKEN || '')}`;
+    const url = appIconUrl(info.package);
     return `<img class="${cls}" loading="lazy" src="${url}" alt="" onerror="this.classList.add('hidden');this.nextElementSibling.classList.remove('hidden')"><span class="${cls} letter hidden" style="background:hsl(${hue},58%,42%)">${initial}</span>`;
   }
 

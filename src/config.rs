@@ -345,6 +345,12 @@ pub struct Config {
     /// Shell scripts read it from config.json; `<data_dir>/disable_ca` forces it off.
     #[serde(default = "default_true")]
     pub system_ca_trust: bool,
+    /// v1.0.127: also put every CA certificate the user installed in Android Settings
+    /// (`/data/misc/user/<id>/cacerts-added`) into the system trust store, next to the
+    /// IHateAds CA. Default off, also for configs written before it existed. cacert.sh reads
+    /// it from config.json; the user stores themselves are never changed.
+    #[serde(default)]
+    pub trust_user_certs: bool,
     #[serde(default = "default_true")]
     pub anti_adblock_enabled: bool,
     #[serde(default = "default_true")]
@@ -401,6 +407,16 @@ pub struct Config {
     /// Days of statistics to keep (issue #15); 0 = keep until reset.
     #[serde(default)]
     pub stats_retention_days: u32,
+    /// Issue #26: automatic filter-list updates every N hours, one of
+    /// `LIST_UPDATE_INTERVALS` (0 = off, manual only). Default 24 (the old fixed behaviour).
+    #[serde(default = "default_list_update_interval_hours")]
+    pub list_update_interval_hours: u32,
+    /// Issue #26: preferred local time of day for automatic updates, "HH:MM", or "" for any time.
+    #[serde(default)]
+    pub list_update_time: String,
+    /// Issue #26: hold automatic updates while the default network is mobile data.
+    #[serde(default)]
+    pub list_update_wifi_only: bool,
     /// Gaming low-latency UIDs that bypass HTTPS MITM inspection.
     #[serde(default)]
     pub gaming_uids: Vec<u32>,
@@ -447,6 +463,52 @@ pub struct Config {
 
 fn default_update_channel() -> String {
     "stable".to_string()
+}
+
+/// Allowed automatic filter-list update intervals in hours (issue #26); 0 = off.
+pub const LIST_UPDATE_INTERVALS: &[u32] = &[0, 6, 12, 24, 72, 168];
+pub const DEFAULT_LIST_UPDATE_INTERVAL_HOURS: u32 = 24;
+
+fn default_list_update_interval_hours() -> u32 {
+    DEFAULT_LIST_UPDATE_INTERVAL_HOURS
+}
+
+/// An allowed interval stays, anything else becomes the default (24 h).
+pub fn normalize_list_update_interval(hours: u32) -> u32 {
+    if LIST_UPDATE_INTERVALS.contains(&hours) {
+        hours
+    } else {
+        DEFAULT_LIST_UPDATE_INTERVAL_HOURS
+    }
+}
+
+/// Parse a preferred update time: `Some(None)` for "" (any time), `Some(Some(minutes after
+/// midnight))` for a valid "H:MM" / "HH:MM", `None` when invalid.
+pub fn parse_list_update_time(raw: &str) -> Option<Option<u32>> {
+    let v = raw.trim();
+    if v.is_empty() {
+        return Some(None);
+    }
+    let (h, m) = v.split_once(':')?;
+    if h.is_empty() || h.len() > 2 || m.len() != 2 {
+        return None;
+    }
+    if !h.bytes().all(|b| b.is_ascii_digit()) || !m.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some(Some(h * 60 + m))
+}
+
+/// Canonical "HH:MM", or "" for any time / an invalid value.
+pub fn normalize_list_update_time(raw: &str) -> String {
+    match parse_list_update_time(raw).flatten() {
+        Some(min) => format!("{:02}:{:02}", min / 60, min % 60),
+        None => String::new(),
+    }
 }
 
 /// Normalise the update channel to one of the supported values.
@@ -795,6 +857,7 @@ impl Default for Config {
             fallback_dns: default_fallback_dns(),
             https_mitm_enabled: default_true(),
             system_ca_trust: default_true(),
+            trust_user_certs: false,
             anti_adblock_enabled: default_true(),
             privacy_shield_enabled: default_true(),
             strip_tracking_params: default_true(),
@@ -813,6 +876,9 @@ impl Default for Config {
             firewall_rules: Vec::new(),
             app_rules: Vec::new(),
             stats_retention_days: 0,
+            list_update_interval_hours: default_list_update_interval_hours(),
+            list_update_time: String::new(),
+            list_update_wifi_only: false,
             gaming_uids: Vec::new(),
             https_skip_domains: Vec::new(),
             sni_spoof_rules: Vec::new(),
@@ -1019,6 +1085,9 @@ impl Config {
             cfg.dns_block_mode = norm_mode;
             persist = true;
         }
+        if cfg.normalize_list_update() {
+            persist = true;
+        }
         if cfg.merge_default_lists() {
             persist = true;
         }
@@ -1206,6 +1275,17 @@ impl Config {
         Ok(())
     }
 
+    /// Bring the issue #26 schedule fields to valid values (unknown interval -> 24 h,
+    /// malformed time -> any time). Returns true when something changed.
+    pub fn normalize_list_update(&mut self) -> bool {
+        let h = normalize_list_update_interval(self.list_update_interval_hours);
+        let t = normalize_list_update_time(&self.list_update_time);
+        let changed = h != self.list_update_interval_hours || t != self.list_update_time;
+        self.list_update_interval_hours = h;
+        self.list_update_time = t;
+        changed
+    }
+
     /// Merge a partial JSON object into this config cleanly.
     pub fn merge_json(&mut self, patch: &serde_json::Value) -> Result<(), String> {
         let mut current = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
@@ -1227,10 +1307,28 @@ impl Config {
         } else {
             return Err("config payload must be a JSON object".to_string());
         }
+        // Issue #26: reject an unknown interval / malformed time instead of guessing.
+        if let Some(v) = patch.get("list_update_interval_hours") {
+            match v.as_u64() {
+                Some(h) if LIST_UPDATE_INTERVALS.iter().any(|&x| x as u64 == h) => {}
+                _ => {
+                    return Err(format!(
+                        "list_update_interval_hours must be one of {:?}",
+                        LIST_UPDATE_INTERVALS
+                    ))
+                }
+            }
+        }
+        if let Some(v) = patch.get("list_update_time") {
+            if v.as_str().and_then(parse_list_update_time).is_none() {
+                return Err("list_update_time must be \"HH:MM\" (00:00-23:59) or empty".to_string());
+            }
+        }
         let mut updated: Config = serde_json::from_value(current).map_err(|e| e.to_string())?;
         updated.tuning.clamp_bounds();
         updated.dns_block_mode = normalize_dns_block_mode(&updated.dns_block_mode);
         updated.update_channel = normalize_update_channel(&updated.update_channel);
+        updated.normalize_list_update();
         *self = updated;
         Ok(())
     }
@@ -1244,9 +1342,12 @@ impl Config {
         let old_proxy = self.proxy.clone();
         // Issue #17: a reset never silently re-installs the CA for a user who opted out.
         let old_ca_trust = self.system_ca_trust;
+        // v1.0.127: nor does it silently change which user certificates are trusted.
+        let old_user_certs = self.trust_user_certs;
 
         let mut fresh = Config {
             system_ca_trust: old_ca_trust,
+            trust_user_certs: old_user_certs,
             ..Config::default()
         };
         // Preserve downloaded rule counts & timestamps for matching default lists
@@ -1286,7 +1387,7 @@ impl Config {
 }
 
 /// Curated list of verified Android browsers for safe HTTPS MITM filtering
-/// (aligned with BlockAds `assets/preset/browsers.txt` + popular Android browsers).
+/// (popular Android browsers whose TLS behaviour is known to work with the MITM proxy).
 pub const DEFAULT_BROWSER_PACKAGES: &[&str] = &[
     "com.android.chrome",
     "com.chrome.beta",
@@ -2107,6 +2208,77 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
     }
 
     #[test]
+    fn list_update_schedule_defaults_and_migration() {
+        // Issue #26: defaults keep the old behaviour (24 h, any time, any network).
+        let d = Config::default();
+        assert_eq!(d.list_update_interval_hours, 24);
+        assert_eq!(d.list_update_time, "");
+        assert!(!d.list_update_wifi_only);
+        // A pre-1.0.125 config without the keys loads with the defaults ...
+        let old: Config = serde_json::from_str(r#"{"enabled": true, "custom_block": ["a.example"]}"#).unwrap();
+        assert_eq!(old.list_update_interval_hours, 24);
+        assert_eq!(old.list_update_time, "");
+        assert!(!old.list_update_wifi_only);
+        // ... and load_or_recover writes them back, normalising bad hand edits.
+        let dir = tmp_cfg_dir("lsched");
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"enabled": true, "list_update_interval_hours": 5, "list_update_time": "4:7"}"#).unwrap();
+        let loaded = Config::load_or_recover(&path);
+        assert_eq!(loaded.list_update_interval_hours, 24);
+        assert_eq!(loaded.list_update_time, "");
+        let disk: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(disk["list_update_interval_hours"], 24);
+        assert_eq!(disk["list_update_wifi_only"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_update_schedule_validation() {
+        assert_eq!(parse_list_update_time(""), Some(None));
+        assert_eq!(parse_list_update_time("  "), Some(None));
+        assert_eq!(parse_list_update_time("04:00"), Some(Some(240)));
+        assert_eq!(parse_list_update_time("4:30"), Some(Some(270)));
+        assert_eq!(parse_list_update_time("23:59"), Some(Some(1439)));
+        for bad in ["24:00", "12:60", "12", "1:2", "aa:bb", "-1:00", "12:00:00", "+1:00", "123:00"] {
+            assert_eq!(parse_list_update_time(bad), None, "{bad}");
+        }
+        assert_eq!(normalize_list_update_time("4:30"), "04:30");
+        assert_eq!(normalize_list_update_time("bad"), "");
+        for h in [0, 6, 12, 24, 72, 168] {
+            assert_eq!(normalize_list_update_interval(h), h);
+        }
+        assert_eq!(normalize_list_update_interval(1), 24);
+        assert_eq!(normalize_list_update_interval(48), 24);
+
+        let mut cfg = Config::default();
+        cfg.merge_json(&serde_json::json!({
+            "list_update_interval_hours": 6, "list_update_time": "4:05", "list_update_wifi_only": true
+        }))
+        .unwrap();
+        assert_eq!(cfg.list_update_interval_hours, 6);
+        assert_eq!(cfg.list_update_time, "04:05");
+        assert!(cfg.list_update_wifi_only);
+        cfg.merge_json(&serde_json::json!({ "list_update_interval_hours": 0, "list_update_time": "" })).unwrap();
+        assert_eq!(cfg.list_update_interval_hours, 0);
+        assert_eq!(cfg.list_update_time, "");
+        // Invalid values are refused and leave the config untouched.
+        for bad in [
+            serde_json::json!({ "list_update_interval_hours": 5 }),
+            serde_json::json!({ "list_update_interval_hours": "24" }),
+            serde_json::json!({ "list_update_interval_hours": -6 }),
+            serde_json::json!({ "list_update_time": "25:00" }),
+            serde_json::json!({ "list_update_time": 400 }),
+        ] {
+            assert!(cfg.merge_json(&bad).is_err(), "{bad}");
+        }
+        assert_eq!(cfg.list_update_interval_hours, 0);
+        // Reset to defaults goes back to 24 h.
+        cfg.reset_to_defaults(true);
+        assert_eq!(cfg.list_update_interval_hours, 24);
+        assert!(!cfg.list_update_wifi_only);
+    }
+
+    #[test]
     fn test_tuning_defaults_clamping_and_reset() {
         let mut cfg = Config::default();
         assert_eq!(cfg.tuning.wg_mtu, 1420);
@@ -2287,6 +2459,24 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
         let back = Config::load_from(&path).unwrap();
         assert!(!back.system_ca_trust);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_trust_user_certs_defaults_off_and_round_trips() {
+        // Configs written before v1.0.127 have no key: user certificates stay untrusted.
+        let old: Config = serde_json::from_str(r#"{"enabled": true, "system_ca_trust": true}"#).unwrap();
+        assert!(!old.trust_user_certs);
+        assert!(!Config::default().trust_user_certs);
+        let mut cfg = Config::default();
+        cfg.merge_json(&serde_json::json!({ "trust_user_certs": true })).unwrap();
+        assert!(cfg.trust_user_certs);
+        let raw = serde_json::to_string_pretty(&cfg).unwrap();
+        assert!(raw.contains("\"trust_user_certs\": true"), "top-level key for cacert.sh");
+        let back: Config = serde_json::from_str(&raw).unwrap();
+        assert!(back.trust_user_certs);
+        // A reset keeps the choice either way.
+        cfg.reset_to_defaults(true);
+        assert!(cfg.trust_user_certs);
     }
 
     #[test]
