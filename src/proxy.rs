@@ -13,8 +13,9 @@ use tokio_rustls::TlsConnector;
 
 const WIREGUARD_IFACE: &str = "wg_ihateads";
 const WIREGUARD_SCRIPT: &str = "/data/adb/modules/ihateads/scripts/wireguard.sh";
-const WIREGUARD_FWMARK: u32 = 0x1ae;
-const WIREGUARD_ROUTE_MARK: u32 = 0x1af;
+/// Above Android's socket-mark bits (0-20), so no app's netId mark can equal them.
+const WIREGUARD_FWMARK: u32 = 0x35c0_0000;
+const WIREGUARD_ROUTE_MARK: u32 = 0x35e0_0000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WgAllowedIp {
@@ -812,6 +813,143 @@ async fn bring_up_wg(
     Ok(())
 }
 
+/// What a change of the proxy settings needs from a running WireGuard tunnel (v1.0.129).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WgChange {
+    /// Nothing the tunnel or its routing rules use changed.
+    None,
+    /// Only routing rules changed (`vpn_mode`, `vpn_include_uids`, `vpn_exclude_uids`, `route_dns`, `route_https`,
+    /// `kill_switch`): the tunnel stays up, `wireguard.sh rules` refreshes the rules in place.
+    Rules,
+    /// The tunnel itself changes (on / off, protocol, profile, `.conf`) or is not up yet.
+    Full,
+}
+
+fn wants_wireguard(cfg: &ProxyConfig) -> bool {
+    cfg.enabled && cfg.protocol.eq_ignore_ascii_case("wireguard")
+}
+
+/// True when the fields `wireguard.sh` builds its routing rules from are equal.
+pub fn wg_rule_fields_eq(a: &ProxyConfig, b: &ProxyConfig) -> bool {
+    a.vpn_mode == b.vpn_mode
+        && a.vpn_include_uids == b.vpn_include_uids
+        && a.vpn_exclude_uids == b.vpn_exclude_uids
+        && a.route_dns == b.route_dns
+        && a.route_https == b.route_https
+        && a.kill_switch == b.kill_switch
+}
+
+/// Copies the routing-rule fields (see `wg_rule_fields_eq`) from `src` into `dst`.
+pub fn copy_wg_rule_fields(dst: &mut ProxyConfig, src: &ProxyConfig) {
+    dst.vpn_mode = src.vpn_mode.clone();
+    dst.vpn_include_uids = src.vpn_include_uids.clone();
+    dst.vpn_exclude_uids = src.vpn_exclude_uids.clone();
+    dst.route_dns = src.route_dns;
+    dst.route_https = src.route_https;
+    dst.kill_switch = src.kill_switch;
+}
+
+/// Decides how a saved proxy change reaches the tunnel. A routing-mode or app-list switch
+/// used to tear the tunnel down and build it again (endpoint lookup, new interface, every
+/// rule), 4-8 s per switch on the test phone, while rapid switches queued behind each other.
+pub fn classify_wg_change(prev: &ProxyConfig, next: &ProxyConfig, tunnel_up: bool) -> WgChange {
+    if !wants_wireguard(next) {
+        // Stop path (or a non-WireGuard proxy): as before, `sync_wireguard` takes care of it.
+        return WgChange::Full;
+    }
+    if !wants_wireguard(prev) || prev.wg_config != next.wg_config || !tunnel_up {
+        return WgChange::Full;
+    }
+    if wg_rule_fields_eq(prev, next) {
+        WgChange::None
+    } else {
+        WgChange::Rules
+    }
+}
+
+/// Latest-wins runner for "re-apply what is saved" jobs (v1.0.129). Callers save their change
+/// first, then call `run`; a run reads the saved state when it starts, so it covers every
+/// change saved before it started. A caller whose change a later-started successful run
+/// already covered returns at once, so N rapid changes cost at most two runs, never N.
+pub struct ApplyCoalescer {
+    requested: std::sync::atomic::AtomicU64,
+    applied: std::sync::atomic::AtomicU64,
+}
+
+impl ApplyCoalescer {
+    pub const fn new() -> Self {
+        Self {
+            requested: std::sync::atomic::AtomicU64::new(0),
+            applied: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Call only AFTER the change is saved. Returns Ok(true) when this call ran `apply`,
+    /// Ok(false) when a run that started after the save already applied it.
+    pub async fn run<F, Fut>(&self, lock: &tokio::sync::Mutex<()>, apply: F) -> Result<bool, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+        let ticket = self.requested.fetch_add(1, SeqCst) + 1;
+        let _guard = lock.lock().await;
+        if self.applied.load(SeqCst) >= ticket {
+            return Ok(false);
+        }
+        let covers = self.requested.load(SeqCst);
+        apply().await?;
+        self.applied.fetch_max(covers, SeqCst);
+        Ok(true)
+    }
+}
+
+impl Default for ApplyCoalescer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static WG_RULES_APPLY: ApplyCoalescer = ApplyCoalescer::new();
+
+/// Re-applies the WireGuard routing rules from the SAVED config with the tunnel kept up
+/// (`wireguard.sh rules`, v1.0.129). Save first, then call this. Serialized with every other
+/// tunnel change; rapid calls are coalesced (latest saved state wins).
+pub async fn apply_wireguard_rules() -> Result<(), String> {
+    WG_RULES_APPLY
+        .run(wg_sync_lock(), || async {
+            if unsafe { libc::geteuid() } != 0 || !is_wg_active() {
+                return Ok(());
+            }
+            if !Path::new(WIREGUARD_SCRIPT).exists() {
+                return Ok(());
+            }
+            let started = Instant::now();
+            let out = crate::proc_run::output(
+                crate::proc_run::cmd("sh", [WIREGUARD_SCRIPT, "rules"]),
+                crate::proc_run::WG_SCRIPT_TIMEOUT,
+            )
+            .await
+            .map_err(|e| format!("failed to run wireguard.sh rules: {}", e))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    format!("wireguard.sh rules failed ({})", out.status)
+                } else {
+                    format!("wireguard.sh rules failed: {}", err)
+                });
+            }
+            eprintln!(
+                "[proxy] WireGuard routing rules refreshed in {} ms ({})",
+                started.elapsed().as_millis(),
+                String::from_utf8_lossy(&out.stdout).trim()
+            );
+            Ok(())
+        })
+        .await
+        .map(|_| ())
+}
+
 pub async fn reload_wireguard_exclude(cfg: &ProxyConfig) {
     if unsafe { libc::geteuid() } != 0 || !is_wg_active() {
         return;
@@ -990,11 +1128,13 @@ fn decode_chunked_bytes(data: &[u8]) -> Vec<u8> {
             break;
         };
         i += rel + 2;
-        if len == 0 || i + len > data.len() {
-            break;
-        }
-        out.extend_from_slice(&data[i..i + len]);
-        i += len;
+        // checked_add: a 16-digit chunk size must not overflow (fuzz smoke suite).
+        let end = match i.checked_add(len) {
+            Some(end) if len != 0 && end <= data.len() => end,
+            _ => break,
+        };
+        out.extend_from_slice(&data[i..end]);
+        i = end;
         if data.get(i..i + 2) == Some(b"\r\n") {
             i += 2;
         }
@@ -1439,7 +1579,7 @@ pub async fn test_proxy_connection(cfg: &ProxyConfig) -> ProxyTestResult {
     }
 }
 
-/// Connect to 1.1.1.1:443 with `SO_MARK = 0x1af` so the test socket routes through
+/// Connect to 1.1.1.1:443 with `SO_MARK = WIREGUARD_ROUTE_MARK` so the test socket routes through
 /// `wg_ihateads` (`table 198`) instead of being bypassed by `ihateadsd`'s GID 19999!
 async fn fetch_trace_via_wireguard() -> Result<(String, Option<String>), String> {
     let sock = TcpSocket::new_v4().map_err(|e| format!("socket error: {}", e))?;
@@ -1549,8 +1689,152 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Test-only entry points into this module's private parsers for `crate::fuzz_smoke_tests`.
+#[cfg(test)]
+pub(crate) mod fuzz_hooks {
+    pub(crate) fn decode_chunked_bytes(data: &[u8]) -> Vec<u8> {
+        super::decode_chunked_bytes(data)
+    }
+
+    /// `(ip, port)` of every candidate in a text proxy list.
+    pub(crate) fn parse_text_proxy_list(text: &str, only_port: Option<u16>, scheme: Option<&str>) -> Vec<(String, u16)> {
+        super::parse_text_proxy_list(text, "us", "fuzz", only_port, scheme)
+            .into_iter()
+            .map(|c| (c.ip, c.port))
+            .collect()
+    }
+
+    pub(crate) fn parse_trace_ip_and_loc(body: &str) -> Option<(String, Option<String>)> {
+        super::parse_trace_ip_and_loc(body)
+    }
+
+    pub(crate) fn find_nordvpn_station_by_pubkey(json: &[u8], pubkey: &str) -> Option<(String, std::net::IpAddr)> {
+        super::find_nordvpn_station_by_pubkey(json, pubkey)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // ---- v1.0.129: routing-mode switches ----
+    fn wg_cfg(mode: &str) -> ProxyConfig {
+        ProxyConfig {
+            enabled: true,
+            protocol: "wireguard".to_string(),
+            wg_config: "[Interface]\nAddress = 10.5.0.2/16\n".to_string(),
+            vpn_mode: mode.to_string(),
+            ..ProxyConfig::default()
+        }
+    }
+
+    #[test]
+    fn v129_mode_or_list_switch_only_refreshes_rules() {
+        let prev = wg_cfg("exclude");
+        let mut next = wg_cfg("include");
+        assert_eq!(classify_wg_change(&prev, &next, true), WgChange::Rules);
+        next.vpn_mode = "exclude".to_string();
+        next.vpn_include_uids = vec![10189];
+        assert_eq!(classify_wg_change(&prev, &next, true), WgChange::Rules);
+        let mut ks = wg_cfg("exclude");
+        ks.kill_switch = true;
+        assert_eq!(classify_wg_change(&prev, &ks, true), WgChange::Rules);
+        let mut rd = wg_cfg("exclude");
+        rd.route_dns = false;
+        assert_eq!(classify_wg_change(&prev, &rd, true), WgChange::Rules);
+        assert_eq!(classify_wg_change(&prev, &wg_cfg("exclude"), true), WgChange::None);
+    }
+
+    #[test]
+    fn v129_tunnel_changes_still_rebuild() {
+        let prev = wg_cfg("exclude");
+        // tunnel not up yet (or dropped): full start
+        assert_eq!(classify_wg_change(&prev, &wg_cfg("include"), false), WgChange::Full);
+        // other profile / .conf
+        let mut other = wg_cfg("include");
+        other.wg_config.push_str("MTU = 1280\n");
+        assert_eq!(classify_wg_change(&prev, &other, true), WgChange::Full);
+        // switched on
+        let mut off = wg_cfg("exclude");
+        off.enabled = false;
+        assert_eq!(classify_wg_change(&off, &wg_cfg("exclude"), true), WgChange::Full);
+        // switched off / other protocol: the stop path
+        assert_eq!(classify_wg_change(&prev, &off, true), WgChange::Full);
+        let mut socks = wg_cfg("exclude");
+        socks.protocol = "socks5".to_string();
+        assert_eq!(classify_wg_change(&prev, &socks, true), WgChange::Full);
+    }
+
+    #[test]
+    fn v129_copy_rule_fields_keeps_tunnel_fields() {
+        let mut dst = wg_cfg("include");
+        dst.vpn_include_uids = vec![10189];
+        let mut src = wg_cfg("exclude");
+        src.wg_config = "other".to_string();
+        src.kill_switch = true;
+        copy_wg_rule_fields(&mut dst, &src);
+        assert!(wg_rule_fields_eq(&dst, &src));
+        assert_eq!(dst.wg_config, wg_cfg("x").wg_config);
+    }
+
+    #[test]
+    fn v130_vpn_exclude_list_is_a_rules_only_change() {
+        let prev = wg_cfg("exclude");
+        let mut next = wg_cfg("exclude");
+        next.vpn_exclude_uids = vec![10189];
+        assert!(!wg_rule_fields_eq(&prev, &next));
+        assert_eq!(classify_wg_change(&prev, &next, true), WgChange::Rules);
+        let mut dst = wg_cfg("exclude");
+        copy_wg_rule_fields(&mut dst, &next);
+        assert_eq!(dst.vpn_exclude_uids, vec![10189]);
+    }
+
+    /// Five rapid switches, each saved before it asks for a re-apply: at most two runs, every
+    /// caller gets Ok, and the last run sees the last saved mode.
+    #[tokio::test]
+    async fn v129_coalescer_runs_latest_saved_state_only() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        let co = Arc::new(ApplyCoalescer::new());
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let saved = Arc::new(AtomicU64::new(0));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let applied = Arc::new(AtomicU64::new(0));
+        let mut handles = Vec::new();
+        for i in 1..=5u64 {
+            let (co, lock, saved, runs, applied) =
+                (co.clone(), lock.clone(), saved.clone(), runs.clone(), applied.clone());
+            saved.store(i, Ordering::SeqCst); // the save happens before the apply request
+            handles.push(tokio::spawn(async move {
+                co.run(&lock, || async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    let seen = saved.load(Ordering::SeqCst); // the script reads config.json
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    applied.store(seen, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+            }));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for h in handles {
+            assert!(h.await.unwrap().is_ok());
+        }
+        assert!(runs.load(Ordering::SeqCst) <= 2, "runs = {}", runs.load(Ordering::SeqCst));
+        assert_eq!(applied.load(Ordering::SeqCst), 5);
+    }
+
+    /// A failed run does not mark anything as applied: the next caller runs again.
+    #[tokio::test]
+    async fn v129_coalescer_failure_is_not_applied() {
+        let co = ApplyCoalescer::new();
+        let lock = tokio::sync::Mutex::new(());
+        let r = co.run(&lock, || async { Err("boom".to_string()) }).await;
+        assert_eq!(r, Err("boom".to_string()));
+        let r = co.run(&lock, || async { Ok(()) }).await;
+        assert_eq!(r, Ok(true));
+        // a call made after that successful run started is covered only by a later run
+        let r = co.run(&lock, || async { Ok(()) }).await;
+        assert_eq!(r, Ok(true));
+    }
+
     use super::*;
     use tokio::net::TcpListener;
 

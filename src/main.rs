@@ -1,3 +1,6 @@
+// The status payload in api.rs is one large json! literal.
+#![recursion_limit = "256"]
+
 mod api;
 mod ca;
 mod certparse;
@@ -5,14 +8,19 @@ mod certs_api;
 mod config;
 mod dns;
 mod filter;
+#[cfg(test)]
+mod fuzz_smoke_tests;
 mod https;
 mod icon_helper;
 mod list_schedule;
 mod proc_run;
 mod proxy;
 mod requester;
+mod sniblock;
 mod stats;
 mod userscripts;
+mod web_resources;
+mod webfilter;
 
 use crate::ca::CaAuthority;
 use crate::config::Config;
@@ -30,7 +38,7 @@ fn main() {
                 println!(
                     "ihateadsd {} - Ultra-lightweight Rust DNS + HTTPS AdBlocker\n\n\
                      USAGE:\n  ihateadsd [OPTIONS]\n\n\
-                     OPTIONS:\n  -h, --help       Print help information\n  --update-lists   Ask the running daemon to re-download all enabled filter lists\n  --health         Probe the running daemon (API + DNS); exit 0 = answering, 1 = unresponsive\n  -V, --version    Print version information\n\n\
+                     OPTIONS:\n  -h, --help       Print help information\n  --update-lists   Ask the running daemon to re-download all enabled filter lists\n  --health         Probe the running daemon (API + DNS); exit 0 = answering, 1 = unresponsive\n  --wake-api       Open the WebUI port of the running daemon (it closes again when unused)\n  -V, --version    Print version information\n\n\
                      ENVIRONMENT:\n  IHATEADS_CONFIG   Path to config.json (default: /data/adb/ihateads/config.json)\n  IHATEADS_DATA_DIR Data directory for lists & CA (default: parent of config)\n  IHATEADS_WEBROOT  WebUI static directory",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -41,6 +49,13 @@ fn main() {
             }
             "--health" => {
                 std::process::exit(cli_health());
+            }
+            "--wake-api" => {
+                let port = Config::load_from(&crate::config::config_path())
+                    .map(|c| c.api_port)
+                    .unwrap_or(15380);
+                let ok = api::cli_wake_api(port, std::time::Duration::from_secs(5));
+                std::process::exit(if ok { 0 } else { 1 });
             }
             "-V" | "--version" => {
                 println!("ihateadsd {}", env!("CARGO_PKG_VERSION"));
@@ -119,7 +134,7 @@ where
 
 /// Tasks whose sockets are targets of iptables redirects.
 fn task_owns_listener(name: &str) -> bool {
-    matches!(name, "dns" | "https")
+    matches!(name, "dns" | "https" | "sniblock")
 }
 
 /// Run `iptables.sh sync` in the background (root only; no-op elsewhere, e.g. tests).
@@ -353,6 +368,21 @@ async fn async_main() {
                     eprintln!("[https] proxy error: {}", e);
                 }
             }
+        }));
+    }
+
+    // Opt-in SNI check for apps that are not HTTPS-filtered (`sni_block`). The listener
+    // always runs (idle it costs nothing); iptables.sh only redirects to it while the
+    // setting is on and the listener is verified, and it needs no CA.
+    {
+        let sb_cfg = shared_config.clone();
+        let sb_flt = filter.clone();
+        let sb_st = stats.clone();
+        tokio::spawn(supervise("sniblock", move || {
+            let cfg = sb_cfg.clone();
+            let flt = sb_flt.clone();
+            let st = sb_st.clone();
+            async move { sniblock::run_sni_block(cfg, flt, st).await }
         }));
     }
 
@@ -725,6 +755,12 @@ fn cli_health() -> i32 {
         println!("ok: api 127.0.0.1:{} answered", api_port);
         return 0;
     }
+    // The WebUI port is closed while the WebUI is not used (issue #28): ask the API task
+    // through its root-only wake socket instead (opens nothing).
+    if api::cli_ping_api(Duration::from_secs(4)) {
+        println!("ok: api answered on its wake socket (port closed while unused)");
+        return 0;
+    }
     if probe_dns_answers(dns_port, Duration::from_secs(5)) {
         println!("ok: dns 127.0.0.1:{} answered (api did not)", dns_port);
         return 0;
@@ -818,6 +854,8 @@ fn cli_update_lists() -> i32 {
         return 1;
     }
 
+    // The WebUI port is only open while it is used (issue #28): open it first.
+    api::cli_wake_api(port, Duration::from_secs(5));
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
         Ok(s) => s,
@@ -929,6 +967,7 @@ mod module_fix_tests {
     fn listener_tasks_trigger_fail_open_sync() {
         assert!(task_owns_listener("dns"));
         assert!(task_owns_listener("https"));
+        assert!(task_owns_listener("sniblock"));
         assert!(!task_owns_listener("api"));
     }
 

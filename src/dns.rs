@@ -3859,7 +3859,8 @@ const IPV6_ORIGDSTADDR: libc::c_int = 74;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const IPV6_TRANSPARENT: libc::c_int = 75;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const TPROXY_V6_MARK: libc::c_int = 0x1ad;
+/// Above Android's socket-mark bits (0-20), so no app's netId mark can equal it.
+const TPROXY_V6_MARK: libc::c_int = 0x35a0_0000;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[repr(C, align(8))]
@@ -4101,7 +4102,7 @@ fn create_tproxy_v6_reply_fd(orig_dst: SocketAddrV6) -> std::io::Result<Arc<Owne
     let _ = set_sockopt_int(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1);
     let _ = set_sockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1);
     set_sockopt_int(fd, libc::IPPROTO_IPV6, IPV6_TRANSPARENT, 1)?;
-    // Mark reply socket with 0x1ad so Android policy routing (`fwmark 0x1ad lookup 197 -> local ::/0 dev lo`)
+    // Mark reply socket with TPROXY_V6_MARK so Android policy routing (`fwmark <mark> lookup 197 -> local ::/0 dev lo`)
     // always delivers the spoofed reply locally to netd even during VoLTE/5G rmnet_data* transitions
     // (eliminating `ENETUNREACH (os error 101)`).
     let _ = set_sockopt_int(fd, libc::SOL_SOCKET, libc::SO_MARK, TPROXY_V6_MARK);
@@ -4122,7 +4123,7 @@ fn create_tproxy_v6_reply_fd(orig_dst: SocketAddrV6) -> std::io::Result<Arc<Owne
 }
 
 /// Send an IPv6 DNS reply spoofed from `orig_dst` (the carrier's IPv6 DNS IP:53) back to `client`,
-/// reusing up to 4 cached `SO_MARK=0x1ad` `IPV6_TRANSPARENT` sockets so 5G replies take 1 `sendto`.
+/// reusing up to 4 cached `SO_MARK=TPROXY_V6_MARK` `IPV6_TRANSPARENT` sockets so 5G replies take 1 `sendto`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn send_tproxy_v6_reply(
     orig_dst: SocketAddrV6,
@@ -4275,6 +4276,54 @@ async fn run_udp_tproxy_v6_loop(
 // ============================================================================
 // Unit Tests
 // ============================================================================
+
+/// Test-only entry points into this module's private parsers for `crate::fuzz_smoke_tests`.
+#[cfg(test)]
+pub(crate) mod fuzz_hooks {
+    use super::DnsQuestion;
+
+    pub(crate) fn response_matches_query(resp: &[u8], query: &[u8]) -> bool {
+        super::response_matches_query(resp, query)
+    }
+
+    pub(crate) fn is_soft_fail(resp: &[u8]) -> bool {
+        super::is_soft_fail(resp)
+    }
+
+    pub(crate) fn query_do_bit(packet: &[u8], parsed: &DnsQuestion) -> bool {
+        super::query_do_bit(packet, parsed)
+    }
+
+    pub(crate) fn finalize_for_client(resp: Vec<u8>, query: &[u8], parsed: &DnsQuestion, is_tcp: bool) -> Vec<u8> {
+        super::finalize_for_client(resp, query, parsed, is_tcp)
+    }
+
+    pub(crate) fn patch_cached_response(
+        resp: Vec<u8>,
+        req_id: u16,
+        req_flags: u16,
+        elapsed_secs: u32,
+        fixed_ttl: Option<u32>,
+    ) -> Vec<u8> {
+        super::patch_cached_response(resp, req_id, req_flags, elapsed_secs, fixed_ttl)
+    }
+
+    pub(crate) fn decode_http_chunked_exact(data: &[u8]) -> Option<(Vec<u8>, bool)> {
+        super::try_decode_http_chunked_complete_exact(data)
+    }
+
+    pub(crate) fn extract_first_a_record(resp: &[u8]) -> Option<std::net::IpAddr> {
+        super::extract_first_a_record(resp)
+    }
+
+    pub(crate) fn parse_doh_url(url: &str) -> Result<(String, u16, String), String> {
+        super::parse_doh_url(url)
+    }
+
+    pub(crate) fn parse_dot_target(target: &str) -> Result<(String, u16), String> {
+        super::parse_dot_target(target)
+    }
+}
 
 #[cfg(test)]
 mod tests {

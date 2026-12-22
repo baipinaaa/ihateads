@@ -209,6 +209,9 @@ pub struct ListUpdateResult {
     pub rule_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The server said the list did not change since the cached copy (HTTP 304).
+    #[serde(default)]
+    pub unchanged: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -402,6 +405,8 @@ struct FilterState {
 
 pub struct FilterEngine {
     state: RwLock<FilterState>,
+    /// HTTPS filter engine for the web lists (`src/webfilter.rs`), rebuilt with this one.
+    web: crate::webfilter::WebFilter,
     /// Per-host cosmetic CSS cache (net-mitm audit F9). Cleared on every reload.
     cosmetic_cache: Mutex<HashMap<String, CosmeticCacheEntry>>,
     /// Serializes `update_lists` (review filter #10).
@@ -464,7 +469,12 @@ pub struct RunRecord {
     pub finished: u64,
     /// Lists that were downloaded (enabled lists, or only the missing ones).
     pub total: usize,
+    /// Lists that succeeded: `updated + unchanged`.
     pub ok: usize,
+    /// Lists downloaded again because they changed (or had no cached copy).
+    pub updated: usize,
+    /// Lists the server reported unchanged since the cached copy.
+    pub unchanged: usize,
     pub failed: usize,
     /// At most `MAX_FAILED_REPORTED` entries.
     pub failed_lists: Vec<FailedList>,
@@ -485,12 +495,16 @@ impl RunRecord {
         match res {
             Ok(sum) => {
                 let failed: Vec<&ListUpdateResult> = sum.lists.iter().filter(|r| !r.ok).collect();
+                let ok = sum.lists.len() - failed.len();
+                let unchanged = sum.lists.iter().filter(|r| r.ok && r.unchanged).count();
                 RunRecord {
                     trigger: trigger.as_str(),
                     started,
                     finished,
                     total: sum.lists.len(),
-                    ok: sum.lists.len() - failed.len(),
+                    ok,
+                    updated: ok - unchanged,
+                    unchanged,
                     failed: failed.len(),
                     failed_lists: failed
                         .iter()
@@ -509,6 +523,8 @@ impl RunRecord {
                 finished,
                 total: 0,
                 ok: 0,
+                updated: 0,
+                unchanged: 0,
                 failed: 0,
                 failed_lists: Vec::new(),
                 error: Some(truncate_chars(e, 200)),
@@ -551,6 +567,10 @@ pub struct AutoUpdateState {
     pub last_net: Option<crate::list_schedule::NetType>,
 }
 
+/// Rule reloads run one at a time: two at once (settings save + list update) doubled the
+/// peak memory and could finish in the wrong order, leaving the older config's rules loaded.
+static RELOAD_LOCK: Mutex<()> = Mutex::new(());
+
 /// When a host's stylesheet was built, and the stylesheet (`None`: nothing to inject).
 type CosmeticCacheEntry = (Instant, Option<Arc<str>>);
 
@@ -563,6 +583,7 @@ impl FilterEngine {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: RwLock::new(FilterState::default()),
+            web: crate::webfilter::WebFilter::new(),
             cosmetic_cache: Mutex::new(HashMap::new()),
             update_lock: tokio::sync::Mutex::new(()),
             last_update: Mutex::new(None),
@@ -577,12 +598,44 @@ impl FilterEngine {
         data_dir().join("lists")
     }
 
+    /// The HTTPS filter engine (web lists, cosmetic filters, scriptlets).
+    pub fn web(&self) -> &crate::webfilter::WebFilter {
+        &self.web
+    }
+
+    /// Reloads both engines: this one (DNS and the HTTPS domain / URL rules of the non-web
+    /// lists) and the HTTPS filter engine (web lists + custom lists + custom rules).
     pub fn load_from_disk(&self, config: &Config) -> FilterStats {
+        let _one_at_a_time = RELOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_from_disk_locked(config)
+    }
+
+    /// `load_from_disk` with the config read from `config` once this reload's turn comes, so
+    /// a reload that waited (or a list update that started before a settings change) never
+    /// puts back the lists of an older config. Call from a blocking thread.
+    pub fn load_from_shared(&self, config: &SharedConfig) -> FilterStats {
+        let _one_at_a_time = RELOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = config.blocking_read().clone();
+        self.load_from_disk_locked(&cfg)
+    }
+
+    fn load_from_disk_locked(&self, config: &Config) -> FilterStats {
+        let stats = self.load_dns_from_disk(config);
+        self.web.load(config, &Self::lists_dir(), &crate::web_resources::cache_path());
+        stats
+    }
+
+    fn load_dns_from_disk(&self, config: &Config) -> FilterStats {
         let mut next = FilterState::default();
         let dir = Self::lists_dir();
 
         // Pass 1: `$badfilter` rules from every enabled list and the custom rules (#4).
-        for list in config.filter_lists.iter().filter(|l| l.enabled) {
+        // The web lists only feed the HTTPS filter engine.
+        for list in config
+            .filter_lists
+            .iter()
+            .filter(|l| l.enabled && !crate::webfilter::is_web_only_list(l))
+        {
             if let Ok(content) = std::fs::read_to_string(list_cache_path(&dir, &list.name)) {
                 collect_badfilters(&content, &mut next.badfilters);
             }
@@ -591,7 +644,7 @@ impl FilterEngine {
 
         // Pass 2: the rules.
         for list in &config.filter_lists {
-            if !list.enabled {
+            if !list.enabled || crate::webfilter::is_web_only_list(list) {
                 continue;
             }
             let path = list_cache_path(&dir, &list.name);
@@ -720,16 +773,18 @@ impl FilterEngine {
         if enabled_lists.is_empty() {
             return false;
         }
-        if self.stats().total_rules == 0 {
+        if self.stats().total_rules == 0 && !self.web.is_loaded() {
             return true;
         }
         let dir = Self::lists_dir();
-        for list in enabled_lists {
+        for list in &enabled_lists {
             if list.last_updated == 0 || !list_cache_path(&dir, &list.name).is_file() {
                 return true;
             }
         }
-        false
+        // The HTTPS filter engine's scriptlet library is fetched with the lists.
+        enabled_lists.iter().any(|l| crate::webfilter::is_web_only_list(l))
+            && !crate::web_resources::cache_path().is_file()
     }
 
     #[allow(dead_code)]
@@ -1040,8 +1095,9 @@ impl FilterEngine {
         merge_hide_selectors(host_css, &extra)
     }
 
-    /// Downloads enabled filter lists (at most `LIST_DOWNLOAD_CONCURRENCY` at a time), saves
-    /// them atomically, updates config metadata (by URL) and reloads rules.
+    /// Downloads enabled filter lists (at most `list_download_concurrency` at a time, default 3; 6 while several lists have no cached copy yet),
+    /// saves them atomically, updates config metadata (by URL) and reloads rules. A list whose
+    /// server answers "not modified" (ETag / Last-Modified of the cached copy) keeps its file.
     ///
     /// Concurrent callers (auto-refresh loop, Action button, WebUI) are serialized; a caller
     /// that had to wait for an update which *started after its own request* gets that
@@ -1150,9 +1206,12 @@ impl FilterEngine {
         config: &SharedConfig,
         only_missing: bool,
     ) -> Result<UpdateSummary, String> {
-        let lists_snapshot = {
+        let (lists_snapshot, concurrency) = {
             let cfg = config.read().await;
-            cfg.filter_lists.clone()
+            (
+                cfg.filter_lists.clone(),
+                crate::config::clamp_list_download_concurrency(cfg.list_download_concurrency as u64),
+            )
         };
         let all_names: Vec<String> = lists_snapshot.iter().map(|l| l.name.clone()).collect();
 
@@ -1161,7 +1220,22 @@ impl FilterEngine {
             return Err(format!("failed to create lists dir {}: {}", dir.display(), e));
         }
 
-        let slots = Arc::new(tokio::sync::Semaphore::new(LIST_DOWNLOAD_CONCURRENCY));
+        // First fill (several lists have no cached copy yet, e.g. a clean install): the
+        // downloads stream to disk, so more of them at once costs little memory and shortens
+        // the time the phone runs on built-in rules only. A setting other than the default
+        // is the user's choice and is kept.
+        let missing_now = lists_snapshot
+            .iter()
+            .filter(|l| Self::list_needs_download_in(&dir, l))
+            .count();
+        let concurrency = if missing_now >= FIRST_FILL_MIN_MISSING
+            && concurrency == crate::config::DEFAULT_LIST_DOWNLOAD_CONCURRENCY
+        {
+            FIRST_FILL_CONCURRENCY
+        } else {
+            concurrency
+        };
+        let slots = Arc::new(tokio::sync::Semaphore::new(concurrency as usize));
         let to_fetch = lists_snapshot
             .iter()
             .filter(|l| l.enabled && (!only_missing || Self::list_needs_download_in(&dir, l)))
@@ -1192,9 +1266,34 @@ impl FilterEngine {
                 }
                 let _done = Done(progress);
                 let path = dir_c.join(sanitize_filename(&list.name));
+                // Conditional request when the cached copy and its validators are there.
+                let cond = read_validators(&path, &list.url);
                 // Streamed straight to disk (review filter #12); the old file stays on any error.
-                match fetch_list_to_file(&list.url, &path, 5).await {
-                    Ok(count) => {
+                let mut res = fetch_list_to_file_cond(&list.url, &path, 5, cond.as_ref()).await;
+                if matches!(res, Ok(ListFetch::NotModified)) && !path.is_file() {
+                    // The cached copy vanished meanwhile: download the list in full.
+                    res = fetch_list_to_file_cond(&list.url, &path, 5, None).await;
+                }
+                match res {
+                    Ok(ListFetch::NotModified) => {
+                        let count = cond
+                            .as_ref()
+                            .map(|c| c.rules)
+                            .filter(|&n| n > 0)
+                            .unwrap_or(list.rule_count);
+                        (
+                            Some((list.url.clone(), unix_now(), count, false)),
+                            ListUpdateResult {
+                                name: list.name,
+                                url: list.url,
+                                ok: true,
+                                rule_count: count,
+                                error: None,
+                                unchanged: true,
+                            },
+                        )
+                    }
+                    Ok(ListFetch::Updated { rules: count }) => {
                         let legacy = dir_c.join(legacy_sanitize_filename(&list.name));
                         let write = tokio::task::spawn_blocking(move || {
                             let r: std::io::Result<()> = Ok(());
@@ -1222,18 +1321,20 @@ impl FilterEngine {
                                     ok: false,
                                     rule_count: 0,
                                     error: Some(format!("write error: {}", e)),
+                                    unchanged: false,
                                 },
                             )
                         } else {
                             let now = unix_now();
                             (
-                                Some((list.url.clone(), now, count)),
+                                Some((list.url.clone(), now, count, true)),
                                 ListUpdateResult {
                                     name: list.name,
                                     url: list.url,
                                     ok: true,
                                     rule_count: count,
                                     error: None,
+                                    unchanged: false,
                                 },
                             )
                         }
@@ -1246,6 +1347,7 @@ impl FilterEngine {
                             ok: false,
                             rule_count: 0,
                             error: Some(e),
+                            unchanged: false,
                         },
                     ),
                 }
@@ -1253,7 +1355,7 @@ impl FilterEngine {
             handles.push((name, url, h));
         }
 
-        if handles.is_empty() {
+        if handles.is_empty() && crate::web_resources::cache_path().is_file() {
             return Ok(UpdateSummary {
                 lists: Vec::new(),
                 stats: self.stats(),
@@ -1261,44 +1363,94 @@ impl FilterEngine {
             });
         }
 
-        let mut results = Vec::with_capacity(handles.len());
-        let mut updates: Vec<(String, u64, usize)> = Vec::new();
-        for (name, url, h) in handles {
-            match h.await {
-                Ok((upd, res)) => {
-                    if let Some(u) = upd {
-                        updates.push(u);
+        // The scriptlet library of the HTTPS filter engine is refreshed with the lists (and
+        // fetched at once when it is missing), at the same time as the list downloads rather
+        // than after them. A failed refresh keeps the cached copy.
+        let res_path = crate::web_resources::cache_path();
+        let want_resources = !only_missing || !res_path.is_file();
+        let resources_fut = async {
+            if want_resources {
+                Some(crate::web_resources::refresh(&res_path).await)
+            } else {
+                None
+            }
+        };
+        let lists_fut = async {
+            let mut results = Vec::with_capacity(handles.len() + 1);
+            // (url, checked at, rule count, downloaded again)
+            let mut updates: Vec<(String, u64, usize, bool)> = Vec::new();
+            for (name, url, h) in handles {
+                match h.await {
+                    Ok((upd, res)) => {
+                        if let Some(u) = upd {
+                            updates.push(u);
+                        }
+                        results.push(res);
                     }
-                    results.push(res);
+                    // A panicked download task is reported, not silently dropped.
+                    Err(e) => results.push(ListUpdateResult {
+                        name,
+                        url,
+                        ok: false,
+                        rule_count: 0,
+                        error: Some(format!("download task failed: {}", e)),
+                        unchanged: false,
+                    }),
                 }
-                // A panicked download task is reported, not silently dropped.
-                Err(e) => results.push(ListUpdateResult {
-                    name,
-                    url,
+            }
+            (results, updates)
+        };
+        let ((mut results, updates), resources) = tokio::join!(lists_fut, resources_fut);
+        let mut resources_changed = false;
+        if let Some(r) = resources {
+            if let Ok(ok) = &r {
+                resources_changed = ok.changed;
+            }
+            results.push(match r {
+                Ok(ok) => ListUpdateResult {
+                    name: crate::web_resources::LIBRARY_NAME.to_string(),
+                    url: crate::web_resources::SCRIPTLET_LIBRARY_BASE.to_string(),
+                    ok: true,
+                    rule_count: ok.count,
+                    error: None,
+                    unchanged: !ok.changed,
+                },
+                Err(e) => ListUpdateResult {
+                    name: crate::web_resources::LIBRARY_NAME.to_string(),
+                    url: crate::web_resources::SCRIPTLET_LIBRARY_BASE.to_string(),
                     ok: false,
                     rule_count: 0,
-                    error: Some(format!("download task failed: {}", e)),
-                }),
-            }
+                    error: Some(e),
+                    unchanged: false,
+                },
+            });
         }
 
-        let cfg_clone = {
+        let downloaded_any = updates.iter().any(|u| u.3) || resources_changed;
+        {
             let mut cfg = config.write().await;
             // Metadata is matched by URL: lists may have been removed / reordered meanwhile.
-            for (url, ts, cnt) in updates {
+            for (url, ts, cnt, _) in updates {
                 for item in cfg.filter_lists.iter_mut().filter(|l| l.url == url) {
                     item.last_updated = ts;
                     item.rule_count = cnt;
                 }
             }
             let _ = cfg.save();
-            cfg.clone()
-        };
+        }
 
-        let flt = Arc::clone(self);
-        let stats = tokio::task::spawn_blocking(move || flt.load_from_disk(&cfg_clone))
-            .await
-            .map_err(|e| format!("filter reload task failed: {}", e))?;
+        // Nothing new on disk (every list unchanged or failed) and rules already loaded: the
+        // engine already holds these files, so the full re-parse is skipped.
+        let current = self.stats();
+        let stats = if !downloaded_any && current.total_rules > 0 {
+            current
+        } else {
+            let flt = Arc::clone(self);
+            let shared = Arc::clone(config);
+            tokio::task::spawn_blocking(move || flt.load_from_shared(&shared))
+                .await
+                .map_err(|e| format!("filter reload task failed: {}", e))?
+        };
         let userscripts = if only_missing {
             Vec::new()
         } else {
@@ -1372,6 +1524,7 @@ impl FilterEngine {
             "interval_hours": interval,
             "time": c.list_update_time,
             "wifi_only": c.list_update_wifi_only,
+            "download_concurrency": crate::config::clamp_list_download_concurrency(c.list_download_concurrency as u64),
             "intervals": crate::config::LIST_UPDATE_INTERVALS,
             "enabled_lists": enabled.len(),
             "last_updated": last_updated,
@@ -1406,6 +1559,7 @@ impl FilterEngine {
         const CHECK_EVERY: u64 = 30 * 60;
         const WIFI_RECHECK: u64 = 10 * 60;
         const RETRY_MIN: u64 = 15 * 60;
+        const RETRY_MIN_MISSING: u64 = 60;
         const RETRY_MAX: u64 = 12 * 60 * 60;
         let mut retry_backoff: u64 = 0;
         let mut first = true;
@@ -1415,11 +1569,14 @@ impl FilterEngine {
             } else {
                 let now = unix_now();
                 let st = self.auto_state();
-                let next = {
+                let (next, missing) = {
                     let c = config.read().await;
-                    ls::next_due(&c, now, &ls::local_offset_secs)
+                    (ls::next_due(&c, now, &ls::local_offset_secs), self.needs_initial_download(&c))
                 };
-                let not_before = st.retry_after.max(st.wifi_wait_until).max(st.last_run.saturating_add(AUTO_MIN_GAP));
+                // Lists still missing are retried after a minute (and the failure back-off),
+                // not after the 15-minute gap between scheduled refreshes.
+                let gap = if missing { RETRY_MIN_MISSING } else { AUTO_MIN_GAP };
+                let not_before = st.retry_after.max(st.wifi_wait_until).max(st.last_run.saturating_add(gap));
                 let w = ls::sleep_secs(now, next, not_before, CHECK_EVERY);
                 if w >= CHECK_EVERY {
                     w + (std::process::id() as u64 * 7919 + now) % 300
@@ -1437,17 +1594,21 @@ impl FilterEngine {
             }
             let now = unix_now();
             let st = self.auto_state();
-            let (missing, due, wifi_only) = {
+            let (missing, due, refresh_due, wifi_only) = {
                 let c = config.read().await;
                 let missing = self.needs_initial_download(&c);
                 let due = ls::next_due(&c, now, &ls::local_offset_secs).is_some_and(|d| d <= now);
-                (missing, due, c.list_update_wifi_only)
+                // Due for its scheduled refresh, not counting lists never downloaded (those are
+                // "due" at once and are what `missing` covers).
+                let refresh_due = ls::next_refresh_due(&c, now, &ls::local_offset_secs).is_some_and(|d| d <= now);
+                (missing, due, refresh_due, c.list_update_wifi_only)
             };
             if !missing && !due {
                 self.with_auto_state(|a| a.wifi_wait_until = 0);
                 continue;
             }
-            if now < st.retry_after || (!missing && now < st.last_run.saturating_add(AUTO_MIN_GAP)) {
+            let gap = if missing { RETRY_MIN_MISSING } else { AUTO_MIN_GAP };
+            if now < st.retry_after || now < st.last_run.saturating_add(gap) {
                 continue;
             }
             if !missing && wifi_only {
@@ -1471,7 +1632,14 @@ impl FilterEngine {
                 if missing { "missing" } else { "due for refresh" }
             );
             self.with_auto_state(|a| a.last_run = now);
-            let failed = match self.update_lists_by(&config, UpdateTrigger::Auto).await {
+            // Only missing lists (first start, a list just switched on): fetch just those, not
+            // every list again, and never ignore Wi-Fi only for lists that are already there.
+            let run = if missing && !refresh_due {
+                self.download_missing_lists(&config).await
+            } else {
+                self.update_lists_by(&config, UpdateTrigger::Auto).await
+            };
+            let failed = match run {
                 Ok(summary) => {
                     let failed = summary.lists.iter().filter(|r| !r.ok).count();
                     let (enabled, https_mitm) = {
@@ -1497,7 +1665,10 @@ impl FilterEngine {
                 }
             };
             if failed > 0 {
-                retry_backoff = (retry_backoff * 2).clamp(RETRY_MIN, RETRY_MAX);
+                // Lists still missing (first start, network not up yet): retry within a minute,
+                // backing off from there, instead of running on built-in rules for 15 minutes.
+                let min = if missing { RETRY_MIN_MISSING } else { RETRY_MIN };
+                retry_backoff = (retry_backoff * 2).clamp(min, RETRY_MAX);
                 let until = unix_now() + retry_backoff;
                 self.with_auto_state(|a| {
                     a.retry_after = until;
@@ -1514,12 +1685,13 @@ impl FilterEngine {
     }
 }
 
+/// Lists downloaded at once while at least `FIRST_FILL_MIN_MISSING` lists have no cached copy.
+const FIRST_FILL_CONCURRENCY: u32 = 6;
+const FIRST_FILL_MIN_MISSING: usize = 4;
+
 /// Minimum gap between two automatic update runs (a list whose stamp cannot advance, e.g.
 /// one whose URL changed mid-download, must never cause back-to-back downloads).
 const AUTO_MIN_GAP: u64 = 15 * 60;
-
-/// How many lists are downloaded at the same time (memory bound, review filter #12).
-const LIST_DOWNLOAD_CONCURRENCY: usize = 3;
 
 /// Write `data` to `path` atomically: unique temp file, fsync, rename, fsync dir.
 #[allow(dead_code)] // kept for tests / other callers
@@ -1589,7 +1761,7 @@ fn legacy_sanitize_stem(name: &str) -> String {
 }
 
 /// The cached file of a list: the current name, or the legacy name until the next update.
-fn list_cache_path(dir: &std::path::Path, name: &str) -> PathBuf {
+pub(crate) fn list_cache_path(dir: &std::path::Path, name: &str) -> PathBuf {
     let p = dir.join(sanitize_filename(name));
     if p.is_file() {
         return p;
@@ -1890,6 +2062,171 @@ fn parse_filter_content(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// "Test" preview of a custom list URL (Filters -> Custom Rules & URLs): download it with the
+// same limits and checks as a real update, count what IHateAds can use, keep nothing.
+
+/// Rule lines of a list by kind.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+pub struct RuleKinds {
+    /// Domain and URL block / allow rules (DNS and HTTPS filtering).
+    pub network: usize,
+    /// Element hiding and style rules.
+    pub cosmetic: usize,
+    /// Rule lines IHateAds does not use (unsupported syntax, scriptlets, regex rules, ...).
+    pub other: usize,
+}
+
+/// Answer of `POST /api/lists/preview`.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ListPreview {
+    pub ok: bool,
+    pub rules: RuleKinds,
+    /// Size of the downloaded list (after decompression).
+    pub bytes: u64,
+    /// The first few usable rules.
+    pub sample: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ListPreview {
+    fn failed(e: &str) -> Self {
+        ListPreview { error: Some(truncate_chars(e, 200)), ..Default::default() }
+    }
+}
+
+const PREVIEW_SAMPLE: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleKind {
+    Network,
+    Cosmetic,
+    Other,
+}
+
+/// What one list line becomes in the engine, using the real parser on an empty state.
+/// `None` for comments, headers and blank lines.
+fn classify_rule_line(raw: &str, cosmetic_only: bool) -> Option<RuleKind> {
+    let line = raw.trim();
+    if line.is_empty()
+        || line.starts_with('!')
+        || line.starts_with('[')
+        || (line.starts_with('#') && !line.starts_with("##") && !line.starts_with("#@#"))
+    {
+        return None;
+    }
+    let mut st = FilterState::default();
+    parse_rule_line(line, &mut st, false, false, cosmetic_only);
+    let network = !st.blocked_domains.is_empty()
+        || !st.allowed_domains.is_empty()
+        || !st.important_blocked_domains.is_empty()
+        || !st.subdomain_blocked.is_empty()
+        || !st.custom_blocked_domains.is_empty()
+        || !st.custom_allowed_domains.is_empty()
+        || st.url_rules.len() > 0
+        || st.url_allow_rules.len() > 0
+        || !st.third_party_blocked_domains.is_empty()
+        || !st.third_party_typed_blocks.is_empty()
+        || !st.third_party_allowed_domains.is_empty()
+        || !st.third_party_site_allows.is_empty()
+        || !st.third_party_site_blocks.is_empty()
+        || st.third_party_url_rules.len() > 0;
+    let cosmetic = st.generic.len() > 0
+        || !st.generic.except.is_empty()
+        || !st.domain_cosmetic.is_empty()
+        || !st.domain_cosmetic_style.is_empty()
+        || !st.domain_cosmetic_except.is_empty();
+    Some(if network {
+        RuleKind::Network
+    } else if cosmetic {
+        RuleKind::Cosmetic
+    } else {
+        RuleKind::Other
+    })
+}
+
+/// Count the rules of a list by kind and keep the first usable ones as a sample.
+fn summarize_list<R: std::io::BufRead>(mut r: R, cosmetic_only: bool) -> std::io::Result<(RuleKinds, Vec<String>)> {
+    let mut kinds = RuleKinds::default();
+    let mut sample = Vec::new();
+    let mut buf = Vec::with_capacity(512);
+    loop {
+        buf.clear();
+        if r.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        match classify_rule_line(&line, cosmetic_only) {
+            Some(RuleKind::Network) => kinds.network += 1,
+            Some(RuleKind::Cosmetic) => kinds.cosmetic += 1,
+            Some(RuleKind::Other) => {
+                kinds.other += 1;
+                continue;
+            }
+            None => continue,
+        }
+        if sample.len() < PREVIEW_SAMPLE {
+            sample.push(truncate_chars(line.trim(), 200));
+        }
+    }
+    Ok((kinds, sample))
+}
+
+/// One preview download at a time (each may hold up to `MAX_LIST_BYTES` on disk).
+static LIST_PREVIEW_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct PreviewBusy;
+
+impl Drop for PreviewBusy {
+    fn drop(&mut self) {
+        LIST_PREVIEW_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Download `url` into a temp file (same size cap, redirect, truncation, HTML / empty-list
+/// checks as an update), count its rules with the real parser, delete it. Nothing is saved.
+/// `name` is the list name the user typed (some names mark cosmetic-only lists).
+pub async fn preview_list(url: &str, name: &str) -> ListPreview {
+    let url = url.trim();
+    if url.is_empty() {
+        return ListPreview::failed("url is required");
+    }
+    if url.len() > 2048 {
+        return ListPreview::failed("URL is too long");
+    }
+    if let Err(e) = parse_http_url(url) {
+        return ListPreview::failed(&e);
+    }
+    if LIST_PREVIEW_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return ListPreview::failed("another list test is running");
+    }
+    let _busy = PreviewBusy;
+    let dir = FilterEngine::lists_dir();
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        return ListPreview::failed(&format!("failed to create lists dir {}: {}", dir.display(), e));
+    }
+    let tmp = dir.join(format!(".preview.{}.tmp", std::process::id()));
+    let res = match fetch_list_to_tmp(url, &tmp, 5, MAX_LIST_BYTES, None).await {
+        Ok(_) => {
+            let t = tmp.clone();
+            let cosmetic_only = is_cosmetic_only_list(name, url);
+            tokio::task::spawn_blocking(move || -> Result<ListPreview, String> {
+                let f = std::fs::File::open(&t).map_err(|e| format!("read error: {}", e))?;
+                let bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+                let (rules, sample) = summarize_list(std::io::BufReader::with_capacity(64 * 1024, f), cosmetic_only)
+                    .map_err(|e| format!("read error: {}", e))?;
+                Ok(ListPreview { ok: true, rules, bytes, sample, error: None })
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("preview task failed: {}", e)))
+        }
+        Err(e) => Err(e),
+    };
+    let _ = tokio::fs::remove_file(&tmp).await;
+    res.unwrap_or_else(|e| ListPreview::failed(&e))
+}
+
 /// Normalized text of a rule for `$badfilter` matching: the rule part plus its options
 /// lower-cased and sorted, with the `badfilter` option itself removed.
 fn badfilter_key(line: &str) -> String {
@@ -1990,6 +2327,10 @@ fn add_generic_cosmetic(state: &mut FilterState, sel: &str) {
 /// exceptions and URL exceptions are accepted; nothing in the allow list can ever
 /// block or hide anything.
 fn parse_custom_allow(line: &str, state: &mut FilterState) {
+    // Scriptlet entries (`dom##+js(x)`) are exceptions for the HTTPS filter engine only.
+    if is_scriptlet_rule(line) {
+        return;
+    }
     // Cosmetic: `dom##sel` / `dom#@#sel` both mean "do not hide sel on dom".
     let cosmetic = line
         .split_once("#@#")
@@ -2098,6 +2439,11 @@ fn insert_cosmetic_style(state: &mut FilterState, domains_part: &str, formatted:
     }
 }
 
+/// `dom##+js(...)`, `dom#@#+js(...)`, `dom#%#//scriptlet(...)`, `dom#@%#//scriptlet(...)`.
+fn is_scriptlet_rule(line: &str) -> bool {
+    line.contains("##+js(") || line.contains("#@#+js(") || line.contains("#%#") || line.contains("#@%#")
+}
+
 fn parse_rule_line(
     raw: &str,
     state: &mut FilterState,
@@ -2118,6 +2464,11 @@ fn parse_rule_line(
     }
     if force_allow {
         parse_custom_allow(line, state);
+        return;
+    }
+
+    // Scriptlets (`dom##+js(...)`, `dom#%#//scriptlet(...)`) run in the HTTPS filter engine.
+    if is_scriptlet_rule(line) {
         return;
     }
 
@@ -3420,45 +3771,56 @@ async fn resolve_ipv4_udp(host: &str) -> Vec<std::net::Ipv4Addr> {
         if n < 12 || buf[0] != 0x42 || buf[1] != 0x19 {
             continue;
         }
-        let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
-        let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
-        let mut off = 12usize;
-        // Skip questions
-        for _ in 0..qdcount {
-            off = skip_dns_name(&buf[..n], off);
-            off = off.saturating_add(4);
-        }
-        let mut ips = Vec::new();
-        for _ in 0..ancount {
-            if off >= n {
-                break;
-            }
-            off = skip_dns_name(&buf[..n], off);
-            if off + 10 > n {
-                break;
-            }
-            let rtype = u16::from_be_bytes([buf[off], buf[off + 1]]);
-            let rclass = u16::from_be_bytes([buf[off + 2], buf[off + 3]]);
-            let rdlen = u16::from_be_bytes([buf[off + 8], buf[off + 9]]) as usize;
-            off += 10;
-            if off + rdlen > n {
-                break;
-            }
-            if rtype == 1 && rclass == 1 && rdlen == 4 {
-                ips.push(std::net::Ipv4Addr::new(
-                    buf[off],
-                    buf[off + 1],
-                    buf[off + 2],
-                    buf[off + 3],
-                ));
-            }
-            off += rdlen;
-        }
+        let ips = parse_udp_a_answers(&buf[..n]);
         if !ips.is_empty() {
             return ips;
         }
     }
     Vec::new()
+}
+
+/// IPv4 addresses of the A records (class IN) in the Answer section of a UDP DNS reply.
+/// Malformed replies yield what was read before the damage (never panics).
+fn parse_udp_a_answers(resp: &[u8]) -> Vec<std::net::Ipv4Addr> {
+    let n = resp.len();
+    let mut ips = Vec::new();
+    if n < 12 {
+        return ips;
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let mut off = 12usize;
+    // Skip questions
+    for _ in 0..qdcount {
+        off = skip_dns_name(resp, off);
+        off = off.saturating_add(4);
+    }
+    for _ in 0..ancount {
+        if off >= n {
+            break;
+        }
+        off = skip_dns_name(resp, off);
+        if off + 10 > n {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[off], resp[off + 1]]);
+        let rclass = u16::from_be_bytes([resp[off + 2], resp[off + 3]]);
+        let rdlen = u16::from_be_bytes([resp[off + 8], resp[off + 9]]) as usize;
+        off += 10;
+        if off + rdlen > n {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            ips.push(std::net::Ipv4Addr::new(
+                resp[off],
+                resp[off + 1],
+                resp[off + 2],
+                resp[off + 3],
+            ));
+        }
+        off += rdlen;
+    }
+    ips
 }
 
 fn skip_dns_name(pkt: &[u8], mut off: usize) -> usize {
@@ -3811,22 +4173,154 @@ impl ChunkedDecoder {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Conditional list downloads: the `ETag` / `Last-Modified` of each cached list are kept in a
+// small sidecar (`<cache file>.http.json`) and sent back as `If-None-Match` /
+// `If-Modified-Since`, so an unchanged list costs one short request instead of a download.
+
+/// HTTP validators of a cached list, stored next to its cache file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ListValidators {
+    /// The URL the validators belong to (a list whose URL changed downloads in full).
+    #[serde(default)]
+    url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_modified: Option<String>,
+    /// Rule count of the cached file, reported again when the list is unchanged.
+    #[serde(default)]
+    rules: usize,
+}
+
+impl ListValidators {
+    /// `If-None-Match` / `If-Modified-Since` lines (each ending in CRLF) for the request;
+    /// empty when there is nothing safe to send.
+    fn request_headers(&self) -> String {
+        let mut h = String::new();
+        if let Some(v) = self.etag.as_deref().filter(|v| safe_header_value(v)) {
+            h.push_str("If-None-Match: ");
+            h.push_str(v);
+            h.push_str("\r\n");
+        }
+        if let Some(v) = self.last_modified.as_deref().filter(|v| safe_header_value(v)) {
+            h.push_str("If-Modified-Since: ");
+            h.push_str(v);
+            h.push_str("\r\n");
+        }
+        h
+    }
+}
+
+/// A response header value that can be stored and sent back verbatim: printable ASCII only
+/// (no CR / LF, so nothing can be injected into the next request), at most 512 bytes.
+fn safe_header_value(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 512 && v.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+}
+
+fn validators_path(cache: &std::path::Path) -> PathBuf {
+    let mut os = cache.as_os_str().to_os_string();
+    os.push(".http.json");
+    PathBuf::from(os)
+}
+
+/// Validators to send for `url`, only when its cache file exists and is not empty (a 304 must
+/// always have a cached copy to fall back on) and they were stored for this same URL.
+fn read_validators(cache: &std::path::Path, url: &str) -> Option<ListValidators> {
+    let meta = std::fs::metadata(cache).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let data = std::fs::read(validators_path(cache)).ok()?;
+    if data.len() > 8 * 1024 {
+        return None;
+    }
+    let v: ListValidators = serde_json::from_slice(&data).ok()?;
+    if v.url != url || v.request_headers().is_empty() {
+        return None;
+    }
+    Some(v)
+}
+
+/// Store (or, without any validator, remove) the sidecar of a freshly written cache file.
+fn write_validators(cache: &std::path::Path, v: &ListValidators) {
+    let side = validators_path(cache);
+    if v.etag.is_none() && v.last_modified.is_none() {
+        let _ = std::fs::remove_file(&side);
+        return;
+    }
+    match serde_json::to_vec(v) {
+        Ok(data) => {
+            if write_file_atomic(&side, &data).is_err() {
+                let _ = std::fs::remove_file(&side);
+            }
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&side);
+        }
+    }
+}
+
+/// Result of a (possibly conditional) list download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListFetch {
+    /// A new copy was written; its rule count.
+    Updated { rules: usize },
+    /// HTTP 304: the cached copy is current and was left untouched.
+    NotModified,
+}
+
+/// What `fetch_list_to_tmp` got: a list body in the temp file, or "not modified".
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TmpFetch {
+    Body {
+        rules: usize,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+    NotModified,
+}
+
 /// Download a filter list straight to `path` (temp file + fsync + rename) and return its rule
 /// count. Same checks as `fetch_url` + `validate_list_body`: size cap, truncation, https -> http
 /// redirect refused, HTML page / 0 rules rejected. The old file stays untouched on any error.
+#[cfg(test)]
 pub(crate) async fn fetch_list_to_file(url: &str, path: &std::path::Path, max_redirects: usize) -> Result<usize, String> {
+    match fetch_list_to_file_cond(url, path, max_redirects, None).await? {
+        ListFetch::Updated { rules } => Ok(rules),
+        ListFetch::NotModified => Err("unexpected HTTP 304".to_string()),
+    }
+}
+
+/// `fetch_list_to_file` with the cached copy's validators: the request is conditional when
+/// `cond` has any, and a 304 answer leaves `path` untouched (`ListFetch::NotModified`). After
+/// a full download the new validators (or none) are stored next to `path`.
+async fn fetch_list_to_file_cond(
+    url: &str,
+    path: &std::path::Path,
+    max_redirects: usize,
+    cond: Option<&ListValidators>,
+) -> Result<ListFetch, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let mut os = path.as_os_str().to_os_string();
     os.push(format!(".dl.{}.{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     let tmp = PathBuf::from(os);
-    let res = fetch_list_to_tmp(url, &tmp, max_redirects, MAX_LIST_BYTES).await;
+    let res = fetch_list_to_tmp(url, &tmp, max_redirects, MAX_LIST_BYTES, cond).await;
     match res {
-        Ok(rules) => {
+        Ok(TmpFetch::NotModified) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(ListFetch::NotModified)
+        }
+        Ok(TmpFetch::Body { rules, etag, last_modified }) => {
             let p = path.to_path_buf();
             let t = tmp.clone();
+            let validators = ListValidators { url: url.to_string(), etag, last_modified, rules };
             let mv = tokio::task::spawn_blocking(move || {
-                std::fs::rename(&t, &p).map(|_| crate::config::fsync_parent_dir(&p))
+                std::fs::rename(&t, &p)?;
+                crate::config::fsync_parent_dir(&p);
+                write_validators(&p, &validators);
+                Ok::<(), std::io::Error>(())
             })
             .await
             .map_err(|e| e.to_string())
@@ -3835,7 +4329,7 @@ pub(crate) async fn fetch_list_to_file(url: &str, path: &std::path::Path, max_re
                 let _ = std::fs::remove_file(&tmp);
                 return Err(e);
             }
-            Ok(rules)
+            Ok(ListFetch::Updated { rules })
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -3864,7 +4358,14 @@ impl std::io::Write for BodySink {
     }
 }
 
-async fn fetch_list_to_tmp(url: &str, tmp: &std::path::Path, max_redirects: usize, max_bytes: usize) -> Result<usize, String> {
+async fn fetch_list_to_tmp(
+    url: &str,
+    tmp: &std::path::Path,
+    max_redirects: usize,
+    max_bytes: usize,
+    cond: Option<&ListValidators>,
+) -> Result<TmpFetch, String> {
+    let cond_headers = cond.map(|c| c.request_headers()).unwrap_or_default();
     let mut current = url.to_string();
     for _ in 0..=max_redirects {
         let (is_https, host, port, path) = parse_http_url(&current)?;
@@ -3874,8 +4375,8 @@ async fn fetch_list_to_tmp(url: &str, tmp: &std::path::Path, max_redirects: usiz
             format!("{}:{}", host, port)
         };
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ihateadsd/0.1\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
-            path, host_hdr
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ihateadsd/0.1\r\nAccept-Encoding: gzip\r\n{}Connection: close\r\n\r\n",
+            path, host_hdr, cond_headers
         );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut stream: Box<dyn tokio::io::AsyncRead + Unpin + Send> = tokio::time::timeout_at(deadline, async {
@@ -3936,6 +4437,8 @@ async fn fetch_list_to_tmp(url: &str, tmp: &std::path::Path, max_redirects: usiz
         let mut is_chunked = false;
         let mut is_gzip = false;
         let mut content_length: Option<u64> = None;
+        let mut etag: Option<String> = None;
+        let mut last_modified: Option<String> = None;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 let k = k.trim().to_ascii_lowercase();
@@ -3948,8 +4451,19 @@ async fn fetch_list_to_tmp(url: &str, tmp: &std::path::Path, max_redirects: usiz
                     is_gzip = true;
                 } else if k == "content-length" {
                     content_length = v.parse::<u64>().ok();
+                } else if k == "etag" && safe_header_value(v) {
+                    etag = Some(v.to_string());
+                } else if k == "last-modified" && safe_header_value(v) {
+                    last_modified = Some(v.to_string());
                 }
             }
+        }
+        if status_code == 304 {
+            // Only meaningful as the answer to our own conditional request.
+            if cond_headers.is_empty() {
+                return Err(format!("HTTP 304 for {} without a conditional request", current));
+            }
+            return Ok(TmpFetch::NotModified);
         }
         if (300..400).contains(&status_code) {
             if let Some(loc) = location {
@@ -4048,7 +4562,7 @@ async fn fetch_list_to_tmp(url: &str, tmp: &std::path::Path, max_redirects: usiz
         if rules == 0 {
             return Err("list is empty upstream (0 rules); URL probably moved".to_string());
         }
-        return Ok(rules);
+        return Ok(TmpFetch::Body { rules, etag, last_modified });
     }
     Err("too many redirects".to_string())
 }
@@ -4154,6 +4668,87 @@ fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
         } else {
             return Err("malformed chunked encoding (missing CRLF after chunk)".to_string());
         }
+    }
+}
+
+/// Test-only entry points into this module's private parsers for `crate::fuzz_smoke_tests`.
+#[cfg(test)]
+pub(crate) mod fuzz_hooks {
+    use super::*;
+
+    /// An engine loaded the way `load_from_disk` loads it, from in-memory list text plus custom
+    /// block / allow rules (no files).
+    pub(crate) fn engine_from_rules(
+        list: &str,
+        cosmetic_only: bool,
+        custom_block: &[String],
+        custom_allow: &[String],
+    ) -> Arc<FilterEngine> {
+        let mut next = FilterState::default();
+        collect_badfilters(list, &mut next.badfilters);
+        collect_badfilters(&custom_block.join("\n"), &mut next.badfilters);
+        parse_filter_content(list, &mut next, false, cosmetic_only);
+        for rule in custom_block {
+            parse_rule_line(rule, &mut next, true, false, false);
+        }
+        for rule in custom_allow {
+            parse_rule_line(rule, &mut next, true, true, false);
+        }
+        next.badfilters = HashSet::new();
+        next.url_rules.finalize();
+        next.url_allow_rules.finalize();
+        next.third_party_url_rules.finalize();
+        next.generic.finalize();
+        next.blocked_domains.finalize();
+        next.allowed_domains.finalize();
+        next.important_blocked_domains.finalize();
+        next.subdomain_blocked.finalize();
+        next.third_party_blocked_domains.finalize();
+        next.third_party_allowed_domains.finalize();
+        next.blocked_domains
+            .prune_covered_subdomains(&next.allowed_domains, &next.custom_allowed_domains);
+        let engine = FilterEngine::new();
+        if let Ok(mut guard) = engine.state.write() {
+            *guard = next;
+        }
+        engine
+    }
+
+    pub(crate) fn is_safe_css_selector(sel: &str) -> bool {
+        super::is_safe_css_selector(sel)
+    }
+
+    pub(crate) fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
+        super::decode_chunked(data)
+    }
+
+    /// Feeds `data` to the streaming chunked decoder in pieces split at `cuts`.
+    pub(crate) fn chunked_decoder(data: &[u8], cuts: &[usize]) -> Result<(Vec<u8>, bool), String> {
+        let mut dec = ChunkedDecoder::default();
+        let mut out: Vec<u8> = Vec::new();
+        let mut start = 0usize;
+        for &c in cuts.iter().chain(std::iter::once(&data.len())) {
+            let end = c.clamp(start, data.len());
+            dec.feed(&data[start..end], &mut out)?;
+            start = end;
+        }
+        Ok((out, dec.done()))
+    }
+
+    pub(crate) fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
+        super::parse_http_url(url)
+    }
+
+    pub(crate) fn resolve_redirect(is_https: bool, host: &str, port: u16, path: &str, loc: &str) -> Result<String, String> {
+        super::resolve_redirect(is_https, host, port, path, loc)
+    }
+
+    pub(crate) fn parse_udp_a_answers(resp: &[u8]) -> Vec<std::net::Ipv4Addr> {
+        super::parse_udp_a_answers(resp)
+    }
+
+    pub(crate) fn validate_list_body(body: &str) -> bool {
+        super::validate_list_body(body.to_string()).is_ok()
     }
 }
 
@@ -4835,6 +5430,7 @@ nyteknik.se##html:style(overflow: visible !important)
             ok,
             rule_count: if ok { 10 } else { 0 },
             error: err.map(|e| e.to_string()),
+            unchanged: false,
         }
     }
 
@@ -4895,6 +5491,8 @@ nyteknik.se##html:style(overflow: visible !important)
             finished: 20,
             total: 2,
             ok: 1,
+            updated: 1,
+            unchanged: 0,
             failed: 1,
             failed_lists: vec![FailedList { name: "B".into(), error: "timeout".into() }],
             error: None,
@@ -5210,6 +5808,241 @@ nyteknik.se##html:style(overflow: visible !important)
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ---- Conditional list downloads, download concurrency, "Test" preview ----
+
+    /// Answers one connection with `resp` and returns the request head it got.
+    async fn serve_capture(l: &tokio::net::TcpListener, resp: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut req = Vec::new();
+        let mut buf = [0u8; 2048];
+        while find_header_end(&req).is_none() {
+            let n = s.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            req.extend_from_slice(&buf[..n]);
+        }
+        let _ = s.write_all(&resp).await;
+        let _ = s.shutdown().await;
+        String::from_utf8_lossy(&req).into_owned()
+    }
+
+    #[test]
+    fn list_validators_headers_and_sidecar() {
+        assert!(safe_header_value("\"abc\""));
+        assert!(safe_header_value("W/\"5f-1a\""));
+        assert!(safe_header_value("Sat, 19 Dec 2026 04:00:00 GMT"));
+        assert!(!safe_header_value(""));
+        assert!(!safe_header_value("\"a\"\r\nX-Evil: 1"));
+        assert!(!safe_header_value("caf\u{e9}"));
+        assert!(!safe_header_value(&"a".repeat(513)));
+        let v = ListValidators {
+            url: "https://l.example/a.txt".into(),
+            etag: Some("\"v1\"".into()),
+            last_modified: Some("Sat, 19 Dec 2026 04:00:00 GMT".into()),
+            rules: 7,
+        };
+        assert_eq!(
+            v.request_headers(),
+            "If-None-Match: \"v1\"\r\nIf-Modified-Since: Sat, 19 Dec 2026 04:00:00 GMT\r\n"
+        );
+        let bad = ListValidators { etag: Some("x\ny".into()), ..Default::default() };
+        assert_eq!(bad.request_headers(), "");
+
+        let dir = std::env::temp_dir().join(format!("iha_validators_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("a.txt");
+        assert_eq!(validators_path(&cache), dir.join("a.txt.http.json"));
+        write_validators(&cache, &v);
+        // No cache file: never conditional (a 304 would have nothing to keep).
+        assert_eq!(read_validators(&cache, &v.url), None);
+        std::fs::write(&cache, "").unwrap();
+        assert_eq!(read_validators(&cache, &v.url), None, "empty cache file");
+        std::fs::write(&cache, "||a.example^\n").unwrap();
+        assert_eq!(read_validators(&cache, &v.url), Some(v.clone()));
+        assert_eq!(read_validators(&cache, "https://l.example/other.txt"), None, "URL changed");
+        std::fs::write(validators_path(&cache), "not json").unwrap();
+        assert_eq!(read_validators(&cache, &v.url), None);
+        // A download without validators removes the old ones.
+        write_validators(&cache, &v);
+        write_validators(&cache, &ListValidators { url: v.url.clone(), rules: 3, ..Default::default() });
+        assert!(!validators_path(&cache).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn conditional_download_304_keeps_cached_list() {
+        let l = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let port = l.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{}/list.txt", port);
+        let dir = std::env::temp_dir().join(format!("iha_cond_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("l.txt");
+        let body = "! t\n||a.example^\n||b.example^\n";
+
+        // 1) First download: unconditional, validators stored next to the file.
+        let l1 = l.clone();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nLast-Modified: Sat, 19 Dec 2026 04:00:00 GMT\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let h = tokio::spawn(async move { serve_capture(&l1, resp.into_bytes()).await });
+        let r = fetch_list_to_file_cond(&url, &path, 5, None).await.unwrap();
+        let req = h.await.unwrap();
+        assert_eq!(r, ListFetch::Updated { rules: 2 });
+        assert!(!req.contains("If-None-Match") && !req.contains("If-Modified-Since"), "{req}");
+        let v = read_validators(&path, &url).expect("validators stored");
+        assert_eq!(v.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(v.last_modified.as_deref(), Some("Sat, 19 Dec 2026 04:00:00 GMT"));
+        assert_eq!(v.rules, 2);
+
+        // 2) 304: request carries both validators, the cached file stays as it is.
+        let l2 = l.clone();
+        let h = tokio::spawn(async move {
+            serve_capture(&l2, b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n".to_vec()).await
+        });
+        let r = fetch_list_to_file_cond(&url, &path, 5, Some(&v)).await.unwrap();
+        let req = h.await.unwrap();
+        assert_eq!(r, ListFetch::NotModified);
+        assert!(req.contains("\r\nIf-None-Match: \"v1\"\r\n"), "{req}");
+        assert!(req.contains("\r\nIf-Modified-Since: Sat, 19 Dec 2026 04:00:00 GMT\r\n"), "{req}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+
+        // 3) Redirect, then 304: validators are sent on every hop, result is "not modified".
+        let l3 = l.clone();
+        let h = tokio::spawn(async move {
+            let a = serve_capture(&l3, b"HTTP/1.1 302 Found\r\nLocation: /l2.txt\r\nContent-Length: 0\r\n\r\n".to_vec()).await;
+            let b = serve_capture(&l3, b"HTTP/1.1 304 Not Modified\r\n\r\n".to_vec()).await;
+            (a, b)
+        });
+        let r = fetch_list_to_file_cond(&url, &path, 5, Some(&v)).await.unwrap();
+        let (a, b) = h.await.unwrap();
+        assert_eq!(r, ListFetch::NotModified);
+        assert!(a.contains("If-None-Match") && b.starts_with("GET /l2.txt ") && b.contains("If-None-Match"), "{b}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+
+        // 4) A 304 to an unconditional request is an error, the file is untouched.
+        let l4 = l.clone();
+        let h = tokio::spawn(async move { serve_capture(&l4, b"HTTP/1.1 304 Not Modified\r\n\r\n".to_vec()).await });
+        assert!(fetch_list_to_file_cond(&url, &path, 5, None).await.is_err());
+        h.await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+
+        // 5) Changed upstream (200 without validators): new body, old validators dropped.
+        let l5 = l.clone();
+        let h = tokio::spawn(async move {
+            serve_capture(&l5, b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n||c.example^\n".to_vec()).await
+        });
+        let r = fetch_list_to_file_cond(&url, &path, 5, Some(&v)).await.unwrap();
+        h.await.unwrap();
+        assert_eq!(r, ListFetch::Updated { rules: 1 });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "||c.example^\n");
+        assert_eq!(read_validators(&path, &url), None);
+
+        // 6) An error with validators (HTML page) keeps file and validators.
+        write_validators(&path, &v);
+        let l6 = l.clone();
+        let h = tokio::spawn(async move {
+            serve_capture(&l6, b"HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: 22\r\n\r\n<!DOCTYPE html><p>hi\n".to_vec()).await
+        });
+        assert!(fetch_list_to_file_cond(&url, &path, 5, Some(&v)).await.is_err());
+        h.await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "||c.example^\n");
+        assert_eq!(read_validators(&path, &url), Some(v.clone()));
+
+        // Only the list and its sidecar are left (no temp files).
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["l.txt".to_string(), "l.txt.http.json".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_record_counts_unchanged_lists() {
+        let mut same = lur("B", true, None);
+        same.unchanged = true;
+        let sum = UpdateSummary {
+            lists: vec![lur("A", true, None), same, lur("C", false, Some("timeout"))],
+            stats: FilterStats::default(),
+            userscripts: Vec::new(),
+        };
+        let r = RunRecord::from_result(UpdateTrigger::Manual, 1, 2, &Ok(sum));
+        assert_eq!((r.total, r.ok, r.updated, r.unchanged, r.failed), (3, 2, 1, 1, 1));
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!((v["updated"].as_u64(), v["unchanged"].as_u64()), (Some(1), Some(1)));
+        let r = RunRecord::from_result(UpdateTrigger::Auto, 1, 2, &Err("x".into()));
+        assert_eq!((r.updated, r.unchanged), (0, 0));
+        // Older summaries without the flag still parse.
+        let old: ListUpdateResult =
+            serde_json::from_str(r#"{"name":"A","url":"u","ok":true,"rule_count":1}"#).unwrap();
+        assert!(!old.unchanged);
+    }
+
+    #[test]
+    fn schedule_status_reports_download_concurrency() {
+        let engine = FilterEngine::new();
+        let mut cfg = crate::config::Config::default();
+        assert_eq!(engine.schedule_status(&cfg, 1_800_000_000)["download_concurrency"], 3);
+        cfg.list_download_concurrency = 42;
+        assert_eq!(engine.schedule_status(&cfg, 1_800_000_000)["download_concurrency"], 10);
+        cfg.list_download_concurrency = 0;
+        assert_eq!(engine.schedule_status(&cfg, 1_800_000_000)["download_concurrency"], 1);
+    }
+
+    #[test]
+    fn preview_counts_rules_by_kind() {
+        let list = "! Title: test\n\
+            [Adblock Plus 2.0]\n\
+            # hosts comment\n\
+            \n\
+            ||ads.example^\n\
+            0.0.0.0 tracker.example\n\
+            example.com##.banner\n\
+            ##.ad-box\n\
+            example.com#%#//scriptlet('abort-on-property-read', 'x')\n\
+            example.com#?#div:has(> a.ad)\n\
+            ||cdn.example/ads/*.js\n";
+        let (k, sample) = summarize_list(list.as_bytes(), false).unwrap();
+        assert_eq!(k.cosmetic, 2, "{k:?}");
+        assert_eq!(k.network, 3, "{k:?}");
+        assert_eq!(k.other, 2, "{k:?}");
+        assert_eq!(
+            sample,
+            vec!["||ads.example^", "0.0.0.0 tracker.example", "example.com##.banner", "##.ad-box", "||cdn.example/ads/*.js"]
+        );
+        // At most PREVIEW_SAMPLE sample lines, counts still complete.
+        let many: String = (0..20).map(|i| format!("||a{}.example^\n", i)).collect();
+        let (k, sample) = summarize_list(many.as_bytes(), false).unwrap();
+        assert_eq!((k.network, sample.len()), (20, PREVIEW_SAMPLE));
+        // Comments and blank lines are not rules.
+        assert_eq!(classify_rule_line("! x", false), None);
+        assert_eq!(classify_rule_line("   ", false), None);
+        assert_eq!(classify_rule_line("# x", false), None);
+        assert_eq!(classify_rule_line("##.x", false), Some(RuleKind::Cosmetic));
+        // Bytes that are not UTF-8 do not stop the count.
+        let (k, _) = summarize_list(&b"||a.example^\n\xff\xfe\n##.x\n"[..], false).unwrap();
+        assert_eq!((k.network, k.cosmetic), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn preview_rejects_bad_urls_without_downloading() {
+        for (url, want) in [("", "url is required"), ("ftp://h.example/l.txt", "unsupported URL scheme")] {
+            let p = preview_list(url, "").await;
+            assert!(!p.ok);
+            assert!(p.error.as_deref().unwrap_or("").contains(want), "{:?}", p.error);
+            assert_eq!(p.rules, RuleKinds::default());
+        }
+        let long = format!("https://h.example/{}", "a".repeat(3000));
+        assert!(!preview_list(&long, "").await.ok);
+        let v = serde_json::to_value(preview_list("", "").await).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["rules"]["network"].is_u64() && v["sample"].is_array());
+    }
 }
-
-

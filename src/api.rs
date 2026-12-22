@@ -99,41 +99,230 @@ fn allowed_cors_origin(origin: Option<&str>, api_port: u16) -> Option<String> {
     }
 }
 
+/// Issue #28: the WebUI port is only open while the WebUI is used. The WebUI (through the
+/// root manager's bridge), the Action button and the install script wake it with a datagram
+/// on this root-only socket (`ihateadsd --wake-api`); it closes again after
+/// `webui_idle_minutes` without a request (0 = always open).
+pub fn api_wake_socket_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("api.wake")
+}
+
+/// `/data/adb/ihateads/webui_open_access` (the same opt-out as the port gate) keeps the
+/// port open all the time, as before v1.0.135.
+fn api_always_open_flag() -> bool {
+    crate::config::data_dir().join("webui_open_access").exists()
+}
+
+fn bind_wake_socket() -> Option<tokio::net::UnixDatagram> {
+    let path = api_wake_socket_path();
+    let _ = std::fs::remove_file(&path);
+    match tokio::net::UnixDatagram::bind(&path) {
+        Ok(sock) => {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            Some(sock)
+        }
+        Err(e) => {
+            // Fail open for the user: without a wake channel the port stays open (the
+            // iptables gate still hides it from other apps).
+            eprintln!("[api] wake socket {} unavailable ({}); port stays open", path.display(), e);
+            None
+        }
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Close the port when nothing is in flight and the last request is older than the
+/// chosen idle time (0 = never close).
+fn api_idle_expired(idle_minutes: u32, last_activity: u64, now: u64, in_flight: usize) -> bool {
+    idle_minutes != 0 && in_flight == 0 && now.saturating_sub(last_activity) >= idle_minutes as u64 * 60
+}
+
+/// Keeps the in-flight count and the last-activity stamp right however a connection ends.
+/// A health probe connection does not count as use.
+struct ApiActivity {
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    last: Arc<std::sync::atomic::AtomicU64>,
+    probe: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for ApiActivity {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if !self.probe.load(Ordering::Relaxed) {
+            self.last.store(now_secs(), Ordering::Relaxed);
+        }
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub async fn run_api_server(
     config: SharedConfig,
     filter: Arc<FilterEngine>,
     stats: Arc<Stats>,
 ) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     let port = config.read().await.api_port;
     let addr = format!("127.0.0.1:{}", port);
-    let listener = TcpListener::bind(&addr).await?;
-    eprintln!("[api] listening on http://{}", addr);
     clear_stale_update_status();
-
+    let wake = bind_wake_socket();
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_API_CONNECTIONS));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let last = Arc::new(AtomicU64::new(now_secs()));
+    let mut wake_buf = [0u8; 64];
+
     loop {
-        let (stream, _peer) = match listener.accept().await {
-            Ok(v) => v,
+        let always_open =
+            wake.is_none() || api_always_open_flag() || config.read().await.webui_idle_minutes == 0;
+        if !always_open {
+            if let Some(w) = wake.as_ref() {
+                // Closed: wait for a wake, re-checking now and then whether the user switched
+                // to "always open" meanwhile.
+                tokio::select! {
+                    r = w.recv_from(&mut wake_buf) => {
+                        if answer_ping(w, &wake_buf, r).await {
+                            continue;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => continue,
+                }
+            }
+        }
+        let listener = match TcpListener::bind(&addr).await {
+            Ok(l) => l,
             Err(e) => {
-                // EMFILE/ENFILE/ECONNABORTED: back off briefly instead of ending the
-                // server (and the supervisor's growing restart delay).
-                eprintln!("[api] accept error: {}", e);
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                eprintln!("[api] cannot listen on {}: {}", addr, e);
+                tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            drop(stream);
-            continue;
-        };
-        let cfg = config.clone();
-        let flt = filter.clone();
-        let st = stats.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let _ = handle_connection(stream, port, cfg, flt, st).await;
-        });
+        eprintln!("[api] listening on http://{}", addr);
+        last.store(now_secs(), Ordering::Relaxed);
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                acc = listener.accept() => {
+                    let (stream, _peer) = match acc {
+                        Ok(v) => v,
+                        Err(e) => {
+                            // EMFILE/ENFILE/ECONNABORTED: back off briefly instead of ending the
+                            // server (and the supervisor's growing restart delay).
+                            eprintln!("[api] accept error: {}", e);
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            continue;
+                        }
+                    };
+                    let Ok(permit) = slots.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    // Activity is stamped when the request ends (ApiActivity::drop); while it
+                    // runs, in_flight keeps the port open.
+                    in_flight.fetch_add(1, Ordering::Relaxed);
+                    let activity = ApiActivity {
+                        in_flight: in_flight.clone(),
+                        last: last.clone(),
+                        probe: std::sync::atomic::AtomicBool::new(false),
+                    };
+                    let cfg = config.clone();
+                    let flt = filter.clone();
+                    let st = stats.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let _activity = activity;
+                        let _ = handle_connection(stream, port, cfg, flt, st, Some(&_activity.probe)).await;
+                    });
+                }
+                r = async {
+                    match wake.as_ref() {
+                        Some(w) => w.recv_from(&mut wake_buf).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(w) = wake.as_ref() {
+                        if r.is_ok() && !answer_ping(w, &wake_buf, r).await {
+                            last.store(now_secs(), Ordering::Relaxed);
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    let idle = if wake.is_none() || api_always_open_flag() {
+                        0
+                    } else {
+                        config.read().await.webui_idle_minutes
+                    };
+                    if api_idle_expired(idle, last.load(Ordering::Relaxed), now_secs(), in_flight.load(Ordering::Relaxed)) {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(listener);
+        eprintln!("[api] WebUI not used for a while: port closed until the WebUI opens again");
     }
+}
+
+/// `ping` on the wake socket is the supervisor's liveness probe while the port is closed:
+/// answered with `pong` from the API task itself, and it opens nothing. Returns true for a ping.
+async fn answer_ping(
+    w: &tokio::net::UnixDatagram,
+    buf: &[u8],
+    r: std::io::Result<(usize, tokio::net::unix::SocketAddr)>,
+) -> bool {
+    let Ok((n, from)) = r else { return false };
+    if &buf[..n.min(buf.len())] != b"ping" {
+        return false;
+    }
+    if let Some(path) = from.as_pathname() {
+        let _ = w.send_to(b"pong", path).await;
+    }
+    true
+}
+
+/// Liveness probe through the wake socket (used by `--health` when the port is closed).
+pub fn cli_ping_api(timeout: Duration) -> bool {
+    let me = crate::config::data_dir().join(format!("api.ping.{}", std::process::id()));
+    let _ = std::fs::remove_file(&me);
+    let Ok(sock) = std::os::unix::net::UnixDatagram::bind(&me) else {
+        return false;
+    };
+    let _ = sock.set_read_timeout(Some(timeout));
+    let ok = sock.send_to(b"ping", api_wake_socket_path()).is_ok() && {
+        let mut buf = [0u8; 8];
+        matches!(sock.recv(&mut buf), Ok(4) if &buf[..4] == b"pong")
+    };
+    let _ = std::fs::remove_file(&me);
+    ok
+}
+
+/// `ihateadsd --wake-api`: open the WebUI port of the running daemon (if it is closed) and
+/// wait until it accepts connections. Exit 0 when it does.
+pub fn cli_wake_api(port: u16, wait: Duration) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+        // Already open: still send a wake so the idle timer starts again.
+        let _ = std::os::unix::net::UnixDatagram::unbound()
+            .and_then(|s| s.send_to(b"wake", api_wake_socket_path()));
+        return true;
+    }
+    let deadline = std::time::Instant::now() + wait;
+    while std::time::Instant::now() < deadline {
+        // Sent again on every try: the daemon may be (re)starting and bind its socket later.
+        let _ = std::os::unix::net::UnixDatagram::unbound()
+            .and_then(|s| s.send_to(b"wake", api_wake_socket_path()));
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
 }
 
 /// Body cap per route: only the config/profile endpoints take large payloads.
@@ -176,6 +365,7 @@ async fn handle_connection(
     config: SharedConfig,
     filter: Arc<FilterEngine>,
     stats: Arc<Stats>,
+    probe: Option<&std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<()> {
     let peer = raw_stream.peer_addr().ok();
     let local = raw_stream.local_addr().ok();
@@ -252,6 +442,13 @@ async fn handle_connection(
         Some((p, q)) => (p, Some(q)),
         None => (raw_target, None),
     };
+    // The supervisor's liveness probe (`--health`) is not WebUI use: it must not keep the
+    // WebUI port open (issue #28).
+    if method == "GET" && path == "/api/health" {
+        if let Some(flag) = probe {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 
     // Every API call must present the WebUI token. The check runs right after the
     // headers, before any body is read, so unauthenticated clients cannot make the
@@ -333,6 +530,8 @@ async fn handle_connection(
                 "safe_search_enabled": cfg.safe_search_enabled,
                 "block_doh_bypass": cfg.block_doh_bypass,
                 "strict_encrypted_dns": cfg.strict_encrypted_dns,
+                "sni_block": cfg.sni_block,
+                "sni_blocked": crate::sniblock::blocked_count(),
                 "dns_block_mode": cfg.dns_block_mode,
                 "ca_installed": ca_installed,
                 "version": version_clean,
@@ -362,6 +561,15 @@ async fn handle_connection(
             });
             let mut payload = payload;
             payload["trust_user_certs"] = json!(cfg.trust_user_certs);
+            payload["web_filter"] = json!(filter.web().info());
+            // First start: the WebUI shows the list download instead of a near-empty rule count.
+            let (lists_running, lists_done, lists_total, _, _) = filter.progress();
+            payload["lists_update"] = json!({
+                "running": lists_running,
+                "done": lists_done,
+                "total": lists_total,
+                "initial": filter.needs_initial_download(&cfg),
+            });
             write_json(&mut stream, 200, &payload).await?;
         }
         ("GET", "/api/stats") => {
@@ -496,14 +704,14 @@ async fn handle_connection(
                     // to the live config under the write lock, so a WebUI holding a stale
                     // copy no longer overwrites picker rules or list download results.
                     let ops = take_config_ops(&mut val);
-                    let prev_snapshot = {
-                        let cfg = config.read().await;
-                        (cfg.proxy.clone(), cfg.active_proxy_id.clone())
-                    };
+                    let prev_snapshot;
                     // Issue #17: read the previous CA trust value under the same write lock
                     // as the merge, so two overlapping POSTs can never both miss a flip.
+                    // v1.0.129: the previous proxy settings too (they decide how much of the
+                    // tunnel a change touches, and what a failed rules refresh rolls back to).
                     let (prev_ca_trust, prev_user_certs, merge_res): (bool, bool, Result<Config, String>) = {
                         let mut cfg = config.write().await;
+                        prev_snapshot = (cfg.proxy.clone(), cfg.active_proxy_id.clone());
                         let prev_ca_trust = cfg.system_ca_trust;
                         let prev_user_certs = cfg.trust_user_certs;
                         let res = if let Err(e) = cfg.merge_json(&val) {
@@ -587,7 +795,39 @@ async fn handle_connection(
                     if val.get("tuning").is_some() {
                         crate::config::apply_network_tuning(&updated.tuning);
                     }
-                    if val.get("proxy").is_some() {
+                    let mut wg_pending = false;
+                    let wg_change = if val.get("proxy").is_some() {
+                        crate::proxy::classify_wg_change(
+                            &prev_snapshot.0,
+                            &updated.proxy,
+                            crate::proxy::is_wg_active(),
+                        )
+                    } else {
+                        crate::proxy::WgChange::None
+                    };
+                    if wg_change == crate::proxy::WgChange::Rules {
+                        // v1.0.129: routing mode / include list / route_* / kill switch. The
+                        // config is saved above; the tunnel stays up and only its rules are
+                        // refreshed (coalesced: rapid switches apply the last saved one).
+                        match apply_wg_rules_bounded().await {
+                            Ok(done) => wg_pending = !done,
+                            Err(err) => {
+                                let rolled = rollback_wg_rule_fields(&config, &prev_snapshot.0, &updated.proxy).await;
+                                tokio::spawn(async {
+                                    if let Err(e) = crate::proxy::apply_wireguard_rules().await {
+                                        eprintln!("[proxy] WireGuard rules re-apply after rollback failed: {}", e);
+                                    }
+                                });
+                                write_json(
+                                    &mut stream,
+                                    500,
+                                    &json!({ "ok": false, "error": err, "config": rolled }),
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                        }
+                    } else if wg_change == crate::proxy::WgChange::Full {
                         if let Err(err) = crate::proxy::sync_wireguard(&updated.proxy).await {
                             if updated.proxy.enabled
                                 && updated.proxy.protocol.eq_ignore_ascii_case("wireguard")
@@ -607,15 +847,21 @@ async fn handle_connection(
                                 return Ok(());
                             }
                         }
-                    } else if (val.get("excluded_uids").is_some()
-                        || ops.contains_key("excluded_add")
-                        || ops.contains_key("excluded_remove")
-                        || val.get("tuning").is_some())
-                        && crate::proxy::is_wg_active()
-                    {
+                    } else if val.get("tuning").is_some() && crate::proxy::is_wg_active() {
+                        // MTU and friends: `wireguard.sh up` sets them.
                         let proxy_cfg = updated.proxy.clone();
                         tokio::spawn(async move {
                             crate::proxy::reload_wireguard_exclude(&proxy_cfg).await;
+                        });
+                    } else if (val.get("excluded_uids").is_some()
+                        || ops.contains_key("excluded_add")
+                        || ops.contains_key("excluded_remove"))
+                        && crate::proxy::is_wg_active()
+                    {
+                        tokio::spawn(async {
+                            if let Err(e) = crate::proxy::apply_wireguard_rules().await {
+                                eprintln!("[proxy] WireGuard rules refresh failed: {}", e);
+                            }
                         });
                     }
                     if ca_trust_changed(prev_ca_trust, &updated) {
@@ -630,7 +876,12 @@ async fn handle_connection(
                             crate::certs_api::request_sync();
                         }
                     }
-                    write_json(&mut stream, 200, &json!({ "ok": true, "config": updated })).await?;
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({ "ok": true, "config": updated, "wg_pending": wg_pending }),
+                    )
+                    .await?;
                 }
                 Err(e) => {
                     write_json(
@@ -758,6 +1009,25 @@ async fn handle_connection(
             };
             write_json(&mut stream, 200, &sched).await?;
         }
+        ("POST", "/api/lists/preview") => {
+            // "Test" a custom list URL before adding it: download + count, nothing saved.
+            let v = serde_json::from_slice::<serde_json::Value>(body).ok();
+            let field = |k: &str| {
+                v.as_ref()
+                    .and_then(|v| v.get(k))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            let (url, name) = (field("url"), field("name"));
+            if url.is_empty() {
+                write_json(&mut stream, 400, &json!({ "ok": false, "error": "url is required" })).await?;
+            } else {
+                let preview = crate::filter::preview_list(&url, &name).await;
+                write_json(&mut stream, 200, &preview).await?;
+            }
+        }
         ("POST", "/api/dns/benchmark") => {
             let requested_mode = serde_json::from_slice::<serde_json::Value>(body)
                 .ok()
@@ -795,18 +1065,16 @@ async fn handle_connection(
                 .as_ref()
                 .and_then(|v| v.get("active_proxy_id").and_then(|s| s.as_str()).map(|s| s.to_string()));
 
-            if next_cfg.enabled && next_cfg.protocol.eq_ignore_ascii_case("wireguard") {
-                if let Err(err) = crate::proxy::sync_wireguard(&next_cfg).await {
-                    // Persist any updated form fields (e.g. pasted wg_config) with enabled=false
-                    next_cfg.enabled = false;
-                    {
-                        let mut cfg = config.write().await;
-                        cfg.proxy = next_cfg.clone();
-                        if let Some(id) = active_id_patch {
-                            cfg.active_proxy_id = id;
-                        }
-                        let _ = cfg.save();
-                    }
+            // v1.0.129: save first, then bring the tunnel in line. wireguard.sh reads the routing
+            // settings (vpn_mode, include list, route_*, kill switch) from config.json, so
+            // running it before the save applied the previous ones.
+            let res = persist_then_sync(&config, next_cfg.clone(), active_id_patch, |c| {
+                let _ = c.save();
+            }, |p| async move { crate::proxy::sync_wireguard(&p).await })
+            .await;
+            let active_proxy_id = match res {
+                Ok(id) => id,
+                Err(err) => {
                     write_json(
                         &mut stream,
                         400,
@@ -820,18 +1088,6 @@ async fn handle_connection(
                     .await?;
                     return Ok(());
                 }
-            } else {
-                let _ = crate::proxy::sync_wireguard(&next_cfg).await;
-            }
-
-            let active_proxy_id = {
-                let mut cfg = config.write().await;
-                cfg.proxy = next_cfg.clone();
-                if let Some(id) = active_id_patch {
-                    cfg.active_proxy_id = id;
-                }
-                let _ = cfg.save();
-                cfg.active_proxy_id.clone()
             };
             write_json(
                 &mut stream,
@@ -1280,6 +1536,84 @@ fn apply_config_ops(
     Ok(())
 }
 
+/// How long `POST /api/config` waits for a WireGuard rules refresh before it answers anyway
+/// (the refresh then finishes in the background and the answer says `wg_pending`).
+const WG_RULES_RESPONSE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Runs the (coalesced) WireGuard rules refresh, waiting at most `WG_RULES_RESPONSE_WAIT`.
+/// Ok(true) = applied, Ok(false) = still running in the background, Err = it failed.
+async fn apply_wg_rules_bounded() -> Result<bool, String> {
+    let task = tokio::spawn(async {
+        let r = crate::proxy::apply_wireguard_rules().await;
+        if let Err(e) = &r {
+            eprintln!("[proxy] WireGuard rules refresh failed: {}", e);
+        }
+        r
+    });
+    match tokio::time::timeout(WG_RULES_RESPONSE_WAIT, task).await {
+        Ok(Ok(r)) => r.map(|_| true),
+        Ok(Err(e)) => Err(format!("rules refresh task failed: {}", e)),
+        Err(_) => Ok(false),
+    }
+}
+
+/// A rules refresh failed: put the routing fields back to `prev`, unless a newer change was
+/// saved meanwhile (then that one stands). Returns the config as it is now.
+async fn rollback_wg_rule_fields(
+    config: &crate::config::SharedConfig,
+    prev: &crate::config::ProxyConfig,
+    attempted: &crate::config::ProxyConfig,
+) -> Config {
+    let mut cfg = config.write().await;
+    if crate::proxy::wg_rule_fields_eq(&cfg.proxy, attempted) {
+        crate::proxy::copy_wg_rule_fields(&mut cfg.proxy, prev);
+        let _ = cfg.save();
+    }
+    cfg.clone()
+}
+
+/// `POST /api/proxy/toggle` (v1.0.129): saves `next` (and the active profile id) BEFORE it runs
+/// `sync`, because wireguard.sh reads the routing settings from the saved config. When a wanted
+/// WireGuard tunnel cannot start, the settings stay saved with `enabled = false` (as before).
+/// Returns the active profile id.
+async fn persist_then_sync<S, F, Fut>(
+    config: &crate::config::SharedConfig,
+    next: crate::config::ProxyConfig,
+    active_id: Option<String>,
+    save: S,
+    sync: F,
+) -> Result<String, String>
+where
+    S: Fn(&Config),
+    F: FnOnce(crate::config::ProxyConfig) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let want_wg = next.enabled && next.protocol.eq_ignore_ascii_case("wireguard");
+    let active = {
+        let mut cfg = config.write().await;
+        cfg.proxy = next.clone();
+        if let Some(id) = active_id {
+            cfg.active_proxy_id = id;
+        }
+        let saved: &Config = &cfg;
+        save(saved);
+        cfg.active_proxy_id.clone()
+    };
+    match sync(next.clone()).await {
+        Err(err) if want_wg => {
+            let mut cfg = config.write().await;
+            // Only switch off what this call switched on (a newer change stands).
+            if serde_json::to_value(&cfg.proxy).ok() == serde_json::to_value(&next).ok() {
+                cfg.proxy.enabled = false;
+                let saved: &Config = &cfg;
+                save(saved);
+            }
+            Err(err)
+        }
+        _ => Ok(active),
+    }
+}
+
 fn merge_proxy_patch(
     base: &crate::config::ProxyConfig,
     patch: &serde_json::Value,
@@ -1603,11 +1937,15 @@ fn webroot_dir() -> PathBuf {
 
 /// Android root-manager / WebUI host apps whose UID may read the WebUI token from
 /// the daemon-served index page (KernelSU, KernelSU Next, SukiSU, APatch, Magisk
-/// variants, KsuWebUI standalone and MMRL).
+/// variants, KsuWebUI standalone and MMRL). Keep in sync with `API_TRUSTED_PACKAGES` in
+/// `module/scripts/iptables.sh`, which lets the same apps through the WebUI access gate.
 const TOKEN_TRUSTED_PACKAGES: &[&str] = &[
     "me.weishu.kernelsu",
     "com.rifsxd.ksunext",
     "com.sukisu.ultra",
+    "com.sukisu.nova",
+    "org.bakasu.bakasu",
+    "com.resukisu.resukisu",
     "me.bmax.apatch",
     "com.topjohnwu.magisk",
     "io.github.vvb2060.magisk",
@@ -3815,7 +4153,8 @@ fn decode_http_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
             return Ok(out);
         }
         let end = i.checked_add(len).ok_or_else(|| "malformed chunk size".to_string())?;
-        if end + 2 > data.len() || &data[end..end + 2] != b"\r\n" {
+        // `get` instead of `end + 2`: a 16-digit chunk size must not overflow (fuzz smoke suite).
+        if data.get(end..).is_none_or(|rest| !rest.starts_with(b"\r\n")) {
             return Err("chunked body truncated".to_string());
         }
         out.extend_from_slice(&data[i..end]);
@@ -3882,9 +4221,191 @@ fn sha256_hex(data: &[u8]) -> String {
     h.iter().map(|x| format!("{:08x}", x)).collect()
 }
 
+/// Test-only entry points into this module's private parsers for `crate::fuzz_smoke_tests`.
+#[cfg(test)]
+pub(crate) mod fuzz_hooks {
+    use crate::config::{Config, ProxyConfig};
+
+    pub(crate) fn decode_http_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
+        super::decode_http_chunked(data)
+    }
+
+    /// `(status, location, chunked, content_length)` of a response head.
+    pub(crate) fn parse_http_head(hdr: &str) -> Result<(u16, Option<String>, bool, Option<u64>), String> {
+        super::parse_http_head(hdr).map(|h| (h.status, h.location, h.chunked, h.content_len))
+    }
+
+    pub(crate) fn resolve_redirect(current: &str, loc: &str) -> Result<String, String> {
+        super::resolve_redirect(current, loc)
+    }
+
+    pub(crate) fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
+        super::parse_https_url(url)
+    }
+
+    pub(crate) fn url_decode(s: &str) -> String {
+        super::url_decode(s)
+    }
+
+    pub(crate) fn parse_query_str(query: Option<&str>, key: &str) -> Option<String> {
+        super::parse_query_str(query, key)
+    }
+
+    pub(crate) fn discover_params(query: Option<&str>) -> (String, String) {
+        super::discover_params(query)
+    }
+
+    pub(crate) fn host_header_allowed(host: Option<&str>, api_port: u16) -> bool {
+        super::host_header_allowed(host, api_port)
+    }
+
+    pub(crate) fn allowed_cors_origin(origin: Option<&str>, api_port: u16) -> Option<String> {
+        super::allowed_cors_origin(origin, api_port)
+    }
+
+    pub(crate) fn extract_txt_ips(pkt: &[u8]) -> Vec<String> {
+        super::extract_txt_ips(pkt)
+    }
+
+    pub(crate) fn parse_semver_tuple(v: &str) -> (u32, u32, u32, u8, u32) {
+        super::parse_semver_tuple(v)
+    }
+
+    pub(crate) fn custom_rule_domain(rule: &str) -> Option<String> {
+        super::custom_rule_domain(rule)
+    }
+
+    pub(crate) fn expected_sha256_for(sums: &str, file_name: &str) -> Option<String> {
+        super::expected_sha256_for(sums, file_name)
+    }
+
+    /// The `POST /api/config` op handling: ops are taken out of `patch` and applied to `cfg`.
+    pub(crate) fn apply_config_ops(cfg: &mut Config, patch: &mut serde_json::Value) -> Result<(), String> {
+        let ops = super::take_config_ops(patch);
+        super::apply_config_ops(cfg, &ops)
+    }
+
+    pub(crate) fn merge_proxy_patch(base: &ProxyConfig, patch: &serde_json::Value) -> ProxyConfig {
+        super::merge_proxy_patch(base, patch)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- v1.0.129: config before WireGuard ----
+    fn v129_next_proxy(shared_default: &Config) -> crate::config::ProxyConfig {
+        let mut next = shared_default.proxy.clone();
+        next.enabled = true;
+        next.protocol = "wireguard".to_string();
+        next.vpn_mode = "include".to_string();
+        next.vpn_include_uids = vec![10189];
+        next
+    }
+
+    /// The toggle used to run wireguard.sh first and save afterwards, so the script built
+    /// its rules from the previous vpn_mode. Now the save comes first and the tunnel step sees
+    /// the new values in the saved config.
+    #[tokio::test]
+    async fn v129_toggle_saves_config_before_wireguard_runs() {
+        let shared: crate::config::SharedConfig =
+            std::sync::Arc::new(tokio::sync::RwLock::new(Config::default()));
+        let next = v129_next_proxy(&Config::default());
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (l1, l2, sh) = (log.clone(), log.clone(), shared.clone());
+        let r = persist_then_sync(
+            &shared,
+            next,
+            Some("prof-1".to_string()),
+            move |c| l1.lock().unwrap().push(format!("save {} {}", c.proxy.vpn_mode, c.proxy.enabled)),
+            move |p| async move {
+                let saved = sh.read().await.proxy.clone();
+                l2.lock().unwrap().push(format!(
+                    "sync {} sees saved {} {:?}",
+                    p.vpn_mode, saved.vpn_mode, saved.vpn_include_uids
+                ));
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(r, Ok("prof-1".to_string()));
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["save include true".to_string(), "sync include sees saved include [10189]".to_string()]
+        );
+        let cfg = shared.read().await;
+        assert!(cfg.proxy.enabled);
+        assert_eq!(cfg.active_proxy_id, "prof-1");
+    }
+
+    /// A tunnel that cannot start: the new settings stay saved, switched off.
+    #[tokio::test]
+    async fn v129_toggle_failure_keeps_settings_switched_off() {
+        let shared: crate::config::SharedConfig =
+            std::sync::Arc::new(tokio::sync::RwLock::new(Config::default()));
+        let next = v129_next_proxy(&Config::default());
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (l1, l2) = (log.clone(), log.clone());
+        let r = persist_then_sync(
+            &shared,
+            next,
+            None,
+            move |c| l1.lock().unwrap().push(format!("save {} {}", c.proxy.vpn_mode, c.proxy.enabled)),
+            move |_p| async move {
+                l2.lock().unwrap().push("sync".to_string());
+                Err("no handshake".to_string())
+            },
+        )
+        .await;
+        assert_eq!(r, Err("no handshake".to_string()));
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["save include true".to_string(), "sync".to_string(), "save include false".to_string()]
+        );
+        let cfg = shared.read().await;
+        assert!(!cfg.proxy.enabled);
+        assert_eq!(cfg.proxy.vpn_mode, "include");
+        assert_eq!(cfg.proxy.vpn_include_uids, vec![10189]);
+    }
+
+    /// Switching the tunnel off never "fails" the toggle (stop path), as before.
+    #[tokio::test]
+    async fn v129_toggle_off_ignores_stop_errors() {
+        let shared: crate::config::SharedConfig =
+            std::sync::Arc::new(tokio::sync::RwLock::new(Config::default()));
+        let mut next = v129_next_proxy(&Config::default());
+        next.enabled = false;
+        let r = persist_then_sync(&shared, next, None, |_c| {}, |_p| async { Err("x".to_string()) }).await;
+        assert!(r.is_ok());
+        assert_eq!(shared.read().await.proxy.vpn_mode, "include");
+    }
+
+    /// A failed rules refresh rolls the routing fields back, but never over a newer change.
+    #[tokio::test]
+    async fn v129_rules_rollback_only_undoes_its_own_change() {
+        let mut base = Config {
+            proxy: v129_next_proxy(&Config::default()),
+            ..Default::default()
+        };
+        base.proxy.vpn_mode = "exclude".to_string();
+        let prev = base.proxy.clone();
+        let mut attempted = prev.clone();
+        attempted.vpn_mode = "include".to_string();
+        let mut saved = base.clone();
+        saved.proxy = attempted.clone();
+        let shared: crate::config::SharedConfig = std::sync::Arc::new(tokio::sync::RwLock::new(saved));
+        let now = rollback_wg_rule_fields(&shared, &prev, &attempted).await;
+        assert_eq!(now.proxy.vpn_mode, "exclude");
+        assert_eq!(now.proxy.vpn_include_uids, vec![10189]);
+        // newer change saved meanwhile: left alone
+        let mut newer = attempted.clone();
+        newer.vpn_include_uids = vec![10189, 10200];
+        shared.write().await.proxy = newer.clone();
+        let now = rollback_wg_rule_fields(&shared, &prev, &attempted).await;
+        assert_eq!(now.proxy.vpn_mode, "include");
+        assert_eq!(now.proxy.vpn_include_uids, vec![10189, 10200]);
+    }
 
     // ---- v1.0.103 api fixes ----
 
@@ -4132,6 +4653,48 @@ mod tests {
         assert!(expected_sha256_for(sums, "other.zip").is_some());
         assert!(expected_sha256_for(sums, "missing.zip").is_none());
         assert!(expected_sha256_for("abc  x.zip", "x.zip").is_none());
+    }
+
+    #[test]
+    fn v135_api_port_closes_only_when_idle_and_nothing_in_flight() {
+        // 15 min idle, last request 14:59 ago -> still open
+        assert!(!api_idle_expired(15, 1000, 1000 + 899, 0));
+        // 15:00 ago, nothing in flight -> close
+        assert!(api_idle_expired(15, 1000, 1000 + 900, 0));
+        // a long request (list update) still running -> stay open
+        assert!(!api_idle_expired(15, 1000, 1000 + 5000, 1));
+        // "always open"
+        assert!(!api_idle_expired(0, 0, u64::MAX, 0));
+        // clock going backwards never closes early
+        assert!(!api_idle_expired(5, 2000, 1000, 0));
+    }
+
+    #[tokio::test]
+    async fn v135_ping_is_answered_and_is_not_a_wake() {
+        let dir = std::env::temp_dir().join(format!("iha_ping_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = tokio::net::UnixDatagram::bind(dir.join("srv")).unwrap();
+        let client = tokio::net::UnixDatagram::bind(dir.join("cli")).unwrap();
+        let mut buf = [0u8; 64];
+        client.send_to(b"ping", dir.join("srv")).await.unwrap();
+        let r = server.recv_from(&mut buf).await;
+        assert!(answer_ping(&server, &buf, r).await, "ping recognised");
+        let mut got = [0u8; 8];
+        let n = client.recv(&mut got).await.unwrap();
+        assert_eq!(&got[..n], b"pong");
+        client.send_to(b"wake", dir.join("srv")).await.unwrap();
+        let r = server.recv_from(&mut buf).await;
+        assert!(!answer_ping(&server, &buf, r).await, "wake is not a ping");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v135_wake_api_without_daemon_gives_up_quickly() {
+        let t0 = std::time::Instant::now();
+        // An unused port and no wake socket: false within the wait, never a hang.
+        assert!(!cli_wake_api(1, Duration::from_millis(600)));
+        assert!(t0.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

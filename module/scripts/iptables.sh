@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # IHateAds iptables / ip6tables traffic redirection manager
-# Usage: iptables.sh {start|stop|reload|sync|status}
+# Usage: iptables.sh {start|stop|reload|sync|status|grant|grant-package|grant-foreground}
 #
 # Fail-open design (v1.0.103):
 # - A redirect is only installed for a listener that is verified to be bound by the
@@ -28,6 +28,10 @@ DOT_CHAIN="IHATEADS_DOT"
 # Opt-in "Block DoH bypass" (review module #6b): QUIC / DoH3 (UDP 443) from apps rejected so
 # browsers and apps fall back to TCP; never applied to root/netd (Android Private DNS).
 QUIC_CHAIN="IHATEADS_QUIC"
+# Opt-in "Block ads in apps that skip DNS" (sni_block): new TCP 443 / 80 connections of apps
+# that are not HTTPS-filtered go to ihateadsd's SNI check listener, which resets a connection
+# to a blocked name and passes every other one through unchanged (src/sniblock.rs).
+SNI_CHAIN="IHATEADS_SNI"
 FW_CHAIN="IHATEADS_FW"
 WG_IF="wg_ihateads"
 DNS6M_CHAIN="IHATEADS_DNS6M"
@@ -38,8 +42,18 @@ DNS6IN_CHAIN="IHATEADS_DNS6IN"
 DNS6_BLK_LEGACY="IHATEADS_DNS6_BLK"
 MSS_CHAIN="IHATEADS_MSS"
 TTL_CHAIN="IHATEADS_TTL"
+# Local port gate (issue #28): the daemon listens on loopback (WebUI API, DNS, HTTPS filtering,
+# SNI check). Without a gate any app can connect to those ports directly (even with no token)
+# and so learn that IHateAds is installed. Direct loopback connections to them are only let
+# through for root / system / shell, the daemon's GID, the root-manager / WebUI host apps and
+# the short grants the Action button and the WebUI's root bridge ask for; traffic the redirect
+# rules send there always passes. Every other app gets exactly what a closed port answers.
+API_CHAIN="IHATEADS_API"
 
-TPROXY_MARK="0x1ad"
+# Marks live above Android's own socket-mark bits (netId 16 bits + flags = bits 0-20), so an
+# app's normal mark (its network's netId, which grows with every reconnect) can never equal
+# one of ours. Before v1.0.131 they were 0x1ad-0x1af = netIds 429-431 (review: fwmark clash).
+TPROXY_MARK="0x35a00000"
 TPROXY_TABLE="197"
 TPROXY_PREF="9999"
 
@@ -48,6 +62,13 @@ ENABLED="true"
 DNS_PORT="15353"
 DNS6_PORT="15355"
 HTTP_PORT="15354"
+SNI_PORT="15356"
+API_PORT="15380"
+SNI_BLOCK="false"
+# proxy.route_https / proxy.vpn_mode (WireGuard), read only while sni_block is on
+PROXY_ROUTE_HTTPS="true"
+PROXY_VPN_MODE="exclude"
+SNI_FW_UIDS=""
 HTTPS_MITM_ENABLED="false"
 # Issue #17: "system_ca_trust": false in config.json (or the disable_ca file) = no CA trust.
 CA_TRUST="true"
@@ -58,12 +79,20 @@ EXCLUDED_UIDS=""
 DNS_DIRECT_UIDS=""
 GAMING_UIDS=""
 FIREWALL_RULES=""
+# Root-manager / WebUI host apps whose WebUI talks to the API (keep in sync with
+# TOKEN_TRUSTED_PACKAGES in src/api.rs and the managers in scripts/open_webui.sh).
+API_TRUSTED_PACKAGES="me.weishu.kernelsu com.rifsxd.ksunext com.sukisu.ultra com.sukisu.nova org.bakasu.bakasu com.resukisu.resukisu me.bmax.apatch com.topjohnwu.magisk io.github.vvb2060.magisk io.github.huskydg.magisk io.github.a13e300.ksuwebui com.dergoogler.mmrl com.dergoogler.mmrl.wx"
+# Opt-out: with this file present the API port is left open to every local app (pre-1.0.133).
+API_OPEN_FLAG="${DATA_DIR}/webui_open_access"
 # Dedicated daemon GID bypassed to prevent redirect loops without bypassing netd (UID 0 / GID 0)
 BYPASS_GID="${IHATEADS_BYPASS_GID:-19999}"
 
 PID_FILE="${DATA_DIR}/ihateadsd.pid"
 # RAM-only runtime files (overridable for off-device tests only).
 RUN_DIR="${IHATEADS_RUN_DIR:-/dev}"
+# Temporary API grants, one "<uid> <expiry epoch s>" per line (RAM only, gone on reboot).
+API_GRANTS_FILE="${RUN_DIR}/.ihateads_api_grants"
+PACKAGES_LIST="${IHATEADS_PACKAGES_LIST:-/data/system/packages.list}"
 # Applied-state record used by `sync` to detect drift.
 STATE_FILE="${RUN_DIR}/.ihateads_ipt.state"
 # Cached Private DNS mode: "<settings mtime> <mode> <checked_at>"
@@ -90,12 +119,34 @@ pid_cmdline_has() {
     return 1
 }
 
+# IPT_ADD_ERR is set when a rule append/insert fails (xtables lock timeout after -w 5,
+# missing match module, ...). A redirect is only added after every bypass RETURN in front of
+# it went in (review a5 #2): a missing GID / loopback RETURN with the REDIRECT present would
+# loop the daemon's own upstream DNS back into itself = DNS down for the whole phone.
+IPT_ADD_ERR=0
 ipt4() {
     iptables $IPT_WAIT "$@"
+    _ipt_rc=$?
+    if [ "$_ipt_rc" -ne 0 ]; then
+        case " $* " in *" -A "*|*" -I "*) IPT_ADD_ERR=1 ;; esac
+    fi
+    return "$_ipt_rc"
 }
 
 ipt6() {
     ip6tables $IPT_WAIT "$@"
+    _ipt_rc=$?
+    if [ "$_ipt_rc" -ne 0 ]; then
+        case " $* " in *" -A "*|*" -I "*) IPT_ADD_ERR=1 ;; esac
+    fi
+    return "$_ipt_rc"
+}
+
+# redirect_guard <what>: 0 when every bypass rule before the redirect was added.
+redirect_guard() {
+    [ "$IPT_ADD_ERR" -eq 0 ] && return 0
+    echo "[ihateads-iptables] could not add every bypass rule for $1; redirect left out (fail open), next sync retries." >&2
+    return 1
 }
 
 has_ip6_nat() {
@@ -254,6 +305,28 @@ json_get_firewall_rules() {
     }' 2>/dev/null
 }
 
+# Scalar <key> inside the top-level "proxy":{...} object (no nested objects there), quotes
+# stripped; empty when missing.
+json_get_proxy_token() {
+    [ -f "$CONFIG_FILE" ] || return 0
+    json_strip_userscripts | awk -v k="\"$1\"" '
+    {
+        s = $0
+        if (!match(s, /"proxy"[[:space:]]*:[[:space:]]*\{/)) exit 0
+        r = substr(s, RSTART + RLENGTH)
+        e = index(r, "}")
+        if (e > 0) r = substr(r, 1, e - 1)
+        j = index(r, k)
+        if (j == 0) exit 0
+        r = substr(r, j + length(k))
+        if (!match(r, /^[[:space:]]*:[[:space:]]*/)) exit 0
+        r = substr(r, RLENGTH + 1)
+        sub(/^"/, "", r)
+        if (match(r, /^[A-Za-z0-9_.-]+/)) print substr(r, 1, RLENGTH)
+        exit 0
+    }' 2>/dev/null
+}
+
 # Extract enabled SNI proxy rule UIDs from "sni_proxy_rules":[...]
 json_get_sni_proxy_uids() {
     [ -f "$CONFIG_FILE" ] || return 0
@@ -318,12 +391,30 @@ load_config() {
         val="$(json_get_top_scalar block_doh_bypass)"
         [ -n "$val" ] && BLOCK_DOH_BYPASS="$val"
 
+        val="$(json_get_top_scalar sni_block)"
+        [ -n "$val" ] && SNI_BLOCK="$val"
+
+        val="$(json_get_top_scalar sni_block_port)"
+        case "$val" in ''|0|*[!0-9]*) ;; *) SNI_PORT="$val" ;; esac
+
+        val="$(json_get_top_scalar api_port)"
+        case "$val" in ''|0|*[!0-9]*) ;; *) API_PORT="$val" ;; esac
+
         HTTPS_UIDS="$(json_get_uint_array https_uids)"
         SNI_PROXY_UIDS="$(json_get_sni_proxy_uids)"
         EXCLUDED_UIDS="$(expand_uids_all_users "$(json_get_uint_array excluded_uids)")"
         DNS_DIRECT_UIDS="$(expand_uids_all_users "$(json_get_uint_array dns_direct_uids)")"
         GAMING_UIDS="$(expand_uids_all_users "$(json_get_uint_array gaming_uids)")"
         FIREWALL_RULES="$(json_get_firewall_rules)"
+        if [ "$SNI_BLOCK" = "true" ]; then
+            val="$(json_get_proxy_token route_https | tr -cd 'a-z')"
+            PROXY_ROUTE_HTTPS="${val:-true}"
+            val="$(json_get_proxy_token vpn_mode | tr -cd 'a-z')"
+            PROXY_VPN_MODE="${val:-exclude}"
+            # Apps with a per-app firewall rule are never redirected: the firewall matches the
+            # app's own packets, which a redirect would turn into loopback + daemon traffic.
+            SNI_FW_UIDS="$(expand_uids_all_users "$(printf '%s\n' "$FIREWALL_RULES" | awk '{print $1}' | tr '\n' ' ')")"
+        fi
     fi
     # Issue #17: without the IHateAds CA in the system trust store, MITM would only break TLS
     # for the selected apps, so the TCP/443 redirect for HTTPS apps is never installed.
@@ -450,6 +541,24 @@ add_gaming_returns() {
     done
 }
 
+# RETURN rules for what the SNI check never touches beyond the Bypass / Gaming lists: the
+# DNS-direct list, apps with a per-app firewall rule, and the system UIDs (app id < 10000) of
+# the other Android users (the 10000+ UID range below would include them).
+add_sni_exempt_returns() {
+    cmd="$1"
+    table="$2"
+    chain="$3"
+    add_dns_direct_returns "$cmd" "$table" "$chain"
+    for uid in $SNI_FW_UIDS; do
+        case "$uid" in ''|*[!0-9]*) continue ;; esac
+        $cmd -t "$table" -A "$chain" -m owner --uid-owner "$uid" -j RETURN
+    done
+    for _su in $(list_user_ids); do
+        case "$_su" in ''|0|*[!0-9]*) continue ;; esac
+        $cmd -t "$table" -A "$chain" -m owner --uid-owner "$((_su * 100000))-$((_su * 100000 + 9999))" -j RETURN
+    done
+}
+
 # Remove all jumps from hook (default OUTPUT) to a chain, flush, and delete cleanly
 cleanup_chain() {
     cmd="$1"
@@ -544,7 +653,9 @@ stop_rules() {
     cleanup_chain ipt4 filter "$HTTP_CHAIN" OUTPUT
     cleanup_chain ipt4 filter "$DOT_CHAIN" OUTPUT
     cleanup_chain ipt4 filter "$QUIC_CHAIN" OUTPUT
+    cleanup_chain ipt4 nat "$SNI_CHAIN" OUTPUT
     cleanup_chain ipt4 filter "$FW_CHAIN" OUTPUT
+    cleanup_chain ipt4 filter "$API_CHAIN" OUTPUT
     cleanup_chain ipt4 mangle "$MSS_CHAIN" FORWARD
     cleanup_chain ipt4 mangle "$TTL_CHAIN" POSTROUTING
 
@@ -555,7 +666,9 @@ stop_rules() {
         cleanup_chain ipt6 filter "$HTTP_CHAIN" OUTPUT
         cleanup_chain ipt6 filter "$DOT_CHAIN" OUTPUT
         cleanup_chain ipt6 filter "$QUIC_CHAIN" OUTPUT
+        cleanup_chain ipt6 nat "$SNI_CHAIN" OUTPUT
         cleanup_chain ipt6 filter "$FW_CHAIN" OUTPUT
+        cleanup_chain ipt6 filter "$API_CHAIN" OUTPUT
         cleanup_chain ipt6 filter "$DNS6_BLK_LEGACY" OUTPUT
         cleanup_chain ipt6 mangle "$DNS6M_CHAIN" OUTPUT
         cleanup_chain ipt6 mangle "$DNS6T_CHAIN" PREROUTING
@@ -750,8 +863,9 @@ file_mtime() {
 compute_desired() {
     collect_daemon_sockets
     W_DNS4_UDP=0; W_DNS4_TCP=0; W_DNS6_UDP=0; W_DNS6_TCP=0
-    W_HTTP4=0; W_HTTP6=0; W_DOT=0; W_FW=0; W_QUIC=0
+    W_HTTP4=0; W_HTTP6=0; W_DOT=0; W_FW=0; W_QUIC=0; W_SNI4=0; W_SNI6=0
     PDNS_MODE="n/a"
+    SNI_GATE="n/a"
 
     TARGET_UIDS=""
     [ "$HTTPS_MITM_ENABLED" = "true" ] && TARGET_UIDS="$HTTPS_UIDS"
@@ -777,8 +891,26 @@ compute_desired() {
             [ "$W_DOT" -eq 1 ] && private_dns_server_ips
         fi
     fi
-    # QUIC reject only while our DNS interception is live (it is part of keeping DNS filtered).
+    # SNI check (sni_block): only to a verified listener. While the IHateAds WireGuard tunnel
+    # is up, the daemon's own HTTPS follows route_https and is marked as daemon traffic, so the
+    # check only runs where that is the way the app's traffic goes anyway: exclude mode with
+    # route_https on. Otherwise it pauses (apps keep their own route, fail open).
+    if [ "$ENABLED" = "true" ] && [ "$SNI_BLOCK" = "true" ]; then
+        SNI_GATE="ok"
+        if ip link show dev "$WG_IF" >/dev/null 2>&1; then
+            if [ "$PROXY_VPN_MODE" != "exclude" ] || [ "$PROXY_ROUTE_HTTPS" = "false" ]; then
+                SNI_GATE="wg"
+            fi
+        fi
+        if [ "$SNI_GATE" = "ok" ]; then
+            listener_up /proc/net/tcp "$SNI_PORT" 1 && W_SNI4=1
+            [ "$W_SNI4" -eq 1 ] && listener_up /proc/net/tcp6 "$SNI_PORT" 1 && W_SNI6=1
+        fi
+    fi
+    # QUIC reject only while our DNS interception is live (it is part of keeping DNS filtered),
+    # or while the SNI check is live (apps then fall back to TCP, which it can see).
     [ "$BLOCK_DOH_BYPASS" = "true" ] && [ "$W_DNS4_UDP" -eq 1 ] && W_QUIC=1
+    [ "$W_SNI4" -eq 1 ] && W_QUIC=1
     # The per-app firewall is a user block list, independent of the daemon's listeners.
     [ "$ENABLED" = "true" ] && [ -n "$FIREWALL_RULES" ] && W_FW=1
     _fw_net="n/a"
@@ -786,7 +918,15 @@ compute_desired() {
         _fw_net="$(get_active_net_type)"
     fi
 
-    DESIRED_SIG="e=${ENABLED} d4u=${W_DNS4_UDP} d4t=${W_DNS4_TCP} d6u=${W_DNS6_UDP} d6t=${W_DNS6_TCP} h4=${W_HTTP4} h6=${W_HTTP6} dot=${W_DOT} quic=${W_QUIC} fw=${W_FW} fwnet=${_fw_net} ca=${CA_TRUST} cap=${CA_PRESENT:-n/a} mitm=${HTTPS_MITM_ENABLED} pdns=${PDNS_MODE} spec=${PDNS_SPEC} cfg=$(file_mtime "$CONFIG_FILE") users=$(list_user_ids | tr '\n' ',')"
+    # WebUI / API gate: whenever the daemon runs (also with protection paused), unless opted out.
+    W_API=0
+    API_ALLOW_UIDS=""
+    if [ "$DAEMON_ALIVE" -eq 1 ] && [ ! -e "$API_OPEN_FLAG" ]; then
+        W_API=1
+        API_ALLOW_UIDS="$(printf '%s\n' $(api_trusted_uids) $(api_grant_uids) | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ')"
+    fi
+
+    DESIRED_SIG="e=${ENABLED} d4u=${W_DNS4_UDP} d4t=${W_DNS4_TCP} d6u=${W_DNS6_UDP} d6t=${W_DNS6_TCP} h4=${W_HTTP4} h6=${W_HTTP6} dot=${W_DOT} quic=${W_QUIC} sni=${W_SNI4}${W_SNI6} snig=${SNI_GATE} fw=${W_FW} fwnet=${_fw_net} ca=${CA_TRUST} cap=${CA_PRESENT:-n/a} mitm=${HTTPS_MITM_ENABLED} pdns=${PDNS_MODE} spec=${PDNS_SPEC} cfg=$(file_mtime "$CONFIG_FILE") users=$(list_user_ids | tr '\n' ',') api=${W_API}:${API_PORT}:$(echo "$API_ALLOW_UIDS" | tr ' ' ',')"
 }
 
 start_input_guard_v6() {
@@ -813,6 +953,7 @@ start_dns_v4() {
         return 0
     fi
     prep_chain ipt4 nat "$DNS_CHAIN" OUTPUT
+    IPT_ADD_ERR=0
 
     # Bypass loopback to prevent redirect loops
     ipt4 -t nat -A "$DNS_CHAIN" -o lo -j RETURN
@@ -824,6 +965,12 @@ start_dns_v4() {
     add_dns_direct_returns ipt4 nat "$DNS_CHAIN"
 
     # Redirect UDP & TCP DNS (port 53) to ihateadsd IPv4 DNS port, per verified listener
+    if ! redirect_guard "IPv4 DNS"; then
+        cleanup_chain ipt4 nat "$DNS_CHAIN" OUTPUT
+        # Expect the (absent) hook so the next `sync` sees it missing and rebuilds.
+        EXPECTED_HOOKS="${EXPECTED_HOOKS}ipt4:nat:OUTPUT:${DNS_CHAIN} "
+        return 0
+    fi
     [ "$1" -eq 1 ] && ipt4 -t nat -A "$DNS_CHAIN" -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
     [ "$2" -eq 1 ] && ipt4 -t nat -A "$DNS_CHAIN" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT"
 
@@ -850,6 +997,7 @@ start_dns_v6() {
         cleanup_tproxy_route
 
         prep_chain ipt6 nat "$DNS_CHAIN" OUTPUT
+        IPT_ADD_ERR=0
 
         # Bypass loopback
         ipt6 -t nat -A "$DNS_CHAIN" -o lo -j RETURN
@@ -861,6 +1009,11 @@ start_dns_v6() {
         add_dns_direct_returns ipt6 nat "$DNS_CHAIN"
 
         # Redirect UDP & TCP DNS (port 53) to ihateadsd IPv6 DNS port
+        if ! redirect_guard "IPv6 DNS"; then
+            cleanup_chain ipt6 nat "$DNS_CHAIN" OUTPUT
+            EXPECTED_HOOKS="${EXPECTED_HOOKS}ipt6:nat:OUTPUT:${DNS_CHAIN} "
+            return 0
+        fi
         [ "$1" -eq 1 ] && ipt6 -t nat -A "$DNS_CHAIN" -p udp --dport 53 -j REDIRECT --to-ports "$DNS6_PORT"
         [ "$2" -eq 1 ] && ipt6 -t nat -A "$DNS_CHAIN" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS6_PORT"
 
@@ -877,7 +1030,7 @@ start_dns_v6() {
         if command -v ip >/dev/null 2>&1; then
             n="$(ip -6 rule show 2>/dev/null | grep -c "^${TPROXY_PREF}:")"
             case "$n" in ''|*[!0-9]*) n=0 ;; esac
-            if [ "$n" -ne 1 ] || ! ip -6 rule show 2>/dev/null | grep "^${TPROXY_PREF}:" | grep -q "lookup ${TPROXY_TABLE}"; then
+            if [ "$n" -ne 1 ] || ! ip -6 rule show 2>/dev/null | grep "^${TPROXY_PREF}:" | grep -q "fwmark ${TPROXY_MARK} lookup ${TPROXY_TABLE}"; then
                 while ip -6 rule del pref "$TPROXY_PREF" 2>/dev/null; do :; done
                 ip -6 rule add fwmark "$TPROXY_MARK" lookup "$TPROXY_TABLE" pref "$TPROXY_PREF"
             fi
@@ -893,11 +1046,17 @@ start_dns_v6() {
         ensure_jump ipt6 mangle PREROUTING "$DNS6T_CHAIN" 1
 
         # 3. Marking (only for the protocols whose listener is verified)
+        IPT_ADD_ERR=0
         ipt6 -t mangle -A "$DNS6M_CHAIN" -o lo -j RETURN
         ipt6 -t mangle -A "$DNS6M_CHAIN" -d ::1/128 -j RETURN
         add_vpn_returns ipt6 mangle "$DNS6M_CHAIN"
         ipt6 -t mangle -A "$DNS6M_CHAIN" -m owner --gid-owner "$BYPASS_GID" -j RETURN
         add_dns_direct_returns ipt6 mangle "$DNS6M_CHAIN"
+        if ! redirect_guard "IPv6 DNS (TPROXY)"; then
+            cleanup_chain ipt6 mangle "$DNS6M_CHAIN" OUTPUT
+            EXPECTED_HOOKS="${EXPECTED_HOOKS}ipt6:mangle:OUTPUT:${DNS6M_CHAIN} "
+            return 0
+        fi
         [ "$1" -eq 1 ] && ipt6 -t mangle -A "$DNS6M_CHAIN" -p udp --dport 53 -j MARK --set-mark "$TPROXY_MARK"
         # TCP 53 too: ihateadsd binds its TCP IPv6 listener with IPV6_TRANSPARENT, so TPROXY TCP works
         [ "$2" -eq 1 ] && ipt6 -t mangle -A "$DNS6M_CHAIN" -p tcp --dport 53 -j MARK --set-mark "$TPROXY_MARK"
@@ -926,6 +1085,16 @@ start_quic_block() {
         $_q -t filter -A "$QUIC_CHAIN" -m owner --gid-owner "$BYPASS_GID" -j RETURN
         add_excluded_returns "$_q" filter "$QUIC_CHAIN"
         add_gaming_returns "$_q" filter "$QUIC_CHAIN"
+        if [ "$BLOCK_DOH_BYPASS" != "true" ]; then
+            # Here only for the SNI check: skip exactly what it skips (LAN, DNS-direct,
+            # firewalled apps, other users' system UIDs).
+            if [ "$_q" = ipt4 ]; then
+                for net in $LAN_V4; do $_q -t filter -A "$QUIC_CHAIN" -d "$net" -j RETURN; done
+            else
+                for net in $LAN_V6; do $_q -t filter -A "$QUIC_CHAIN" -d "$net" -j RETURN; done
+            fi
+            add_sni_exempt_returns "$_q" filter "$QUIC_CHAIN"
+        fi
         $_q -t filter -A "$QUIC_CHAIN" -p udp --dport 443 -m owner --uid-owner 10000-2147483646 -j REJECT
         ensure_jump "$_q" filter OUTPUT "$QUIC_CHAIN" 1
     done
@@ -1071,6 +1240,57 @@ start_http_mitm() {
     fi
 }
 
+# sni_chain <cmd> <loopback net> <LAN nets>: build the IHATEADS_SNI nat chain body.
+sni_chain() {
+    _sc="$1"
+    prep_chain "$_sc" nat "$SNI_CHAIN" OUTPUT
+    $_sc -t nat -A "$SNI_CHAIN" -o lo -j RETURN
+    $_sc -t nat -A "$SNI_CHAIN" -d "$2" -j RETURN
+    for net in $3; do $_sc -t nat -A "$SNI_CHAIN" -d "$net" -j RETURN; done
+    add_vpn_returns "$_sc" nat "$SNI_CHAIN"
+    $_sc -t nat -A "$SNI_CHAIN" -m owner --gid-owner "$BYPASS_GID" -j RETURN
+    add_excluded_returns "$_sc" nat "$SNI_CHAIN"
+    add_gaming_returns "$_sc" nat "$SNI_CHAIN"
+    add_sni_exempt_returns "$_sc" nat "$SNI_CHAIN"
+    # Apps the HTTPS filter / SNI proxy rules handle keep their own redirect (IHATEADS_HTTP).
+    if [ "$W_HTTP4" -eq 1 ]; then
+        for uid in $TARGET_UIDS; do
+            case "$uid" in ''|*[!0-9]*) continue ;; esac
+            $_sc -t nat -A "$SNI_CHAIN" -m owner --uid-owner "$uid" -j RETURN
+        done
+    fi
+    $_sc -t nat -A "$SNI_CHAIN" -p tcp --dport 443 -m owner --uid-owner 10000-2147483646 -j REDIRECT --to-ports "$SNI_PORT"
+    $_sc -t nat -A "$SNI_CHAIN" -p tcp --dport 80 -m owner --uid-owner 10000-2147483646 -j REDIRECT --to-ports "$SNI_PORT"
+}
+
+# start_sni_block <v4 listener 0|1> <v6 listener 0|1>: opt-in SNI check (sni_block) for apps
+# that are not HTTPS-filtered. Never root / system UIDs, the daemon (GID), loopback, LAN or
+# VPN interfaces, the Bypass / Gaming / DNS-direct lists or firewalled apps. Only to a
+# listener verified to be the running daemon's; otherwise app traffic is left untouched.
+start_sni_block() {
+    if [ "$1" -ne 1 ]; then
+        cleanup_chain ipt4 nat "$SNI_CHAIN" OUTPUT
+        command -v ip6tables >/dev/null 2>&1 && cleanup_chain ipt6 nat "$SNI_CHAIN" OUTPUT
+        if [ "$ENABLED" = "true" ] && [ "$SNI_BLOCK" = "true" ]; then
+            if [ "$SNI_GATE" = "wg" ]; then
+                echo "[ihateads-iptables] SNI check paused: WireGuard is in include mode or route_https is off, so the daemon's connections would not take the apps' way out." >&2
+            else
+                echo "[ihateads-iptables] SNI check listener not verified on :${SNI_PORT}; app traffic left untouched (fail open)." >&2
+            fi
+        fi
+        return 0
+    fi
+    sni_chain ipt4 "127.0.0.0/8" "$LAN_V4"
+    ensure_jump ipt4 nat OUTPUT "$SNI_CHAIN" 3
+    # IPv6 only with ip6table_nat and a verified [::1] listener; otherwise IPv6 stays untouched.
+    if [ "$2" -eq 1 ] && has_ip6_nat; then
+        sni_chain ipt6 "::1/128" "$LAN_V6"
+        ensure_jump ipt6 nat OUTPUT "$SNI_CHAIN" 3
+    elif command -v ip6tables >/dev/null 2>&1; then
+        cleanup_chain ipt6 nat "$SNI_CHAIN" OUTPUT
+    fi
+}
+
 # Detect whether the active underlying internet interface is Wi-Fi or Mobile
 # so IHATEADS_FW can also block wg_ihateads when WireGuard is active.
 get_active_net_type() {
@@ -1139,6 +1359,115 @@ start_firewall() {
     apply_fw_chain ipt4 "127.0.0.0/8"
     if has_ip6_filter; then
         apply_fw_chain ipt6 "::1/128"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# WebUI / API gate (issue #28)
+# ---------------------------------------------------------------------------
+# uid of <package> in user 0 from packages.list (empty when unknown).
+package_uid() {
+    [ -r "$PACKAGES_LIST" ] || return 0
+    awk -v p="$1" '$1 == p && $2 ~ /^[0-9]+$/ { print $2; exit }' "$PACKAGES_LIST" 2>/dev/null
+}
+
+# Root-manager / WebUI host apps installed now, in every user.
+api_trusted_uids() {
+    [ -r "$PACKAGES_LIST" ] || return 0
+    _atu="$(awk -v list=" $API_TRUSTED_PACKAGES " '$2 ~ /^[0-9]+$/ && index(list, " " $1 " ") { print $2 }' "$PACKAGES_LIST" 2>/dev/null | tr '\n' ' ')"
+    expand_uids_all_users "$_atu"
+}
+
+now_epoch() {
+    _ne="$(date +%s 2>/dev/null)"
+    case "$_ne" in ''|*[!0-9]*) _ne=0 ;; esac
+    echo "$_ne"
+}
+
+# UIDs with a grant that has not expired yet (sorted, unique, space separated).
+api_grant_uids() {
+    [ -r "$API_GRANTS_FILE" ] || return 0
+    awk -v now="$(now_epoch)" '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $2 + 0 > now + 0 { print $1 }' \
+        "$API_GRANTS_FILE" 2>/dev/null | sort -un | tr '\n' ' '
+}
+
+# api_grant_add <uid> [seconds]: let <uid> (and the same app in the other users) reach the
+# API for a while (default 30 min, at most 2 h). Expired lines are dropped on the way.
+api_grant_add() {
+    _gu="$1"; _gs="${2:-1800}"
+    case "$_gu" in ''|*[!0-9]*) echo "[ihateads-iptables] grant: not a uid: $_gu" >&2; return 1 ;; esac
+    case "$_gs" in ''|*[!0-9]*) _gs=1800 ;; esac
+    [ "$_gs" -gt 7200 ] && _gs=7200
+    [ "$_gs" -lt 60 ] && _gs=60
+    _now="$(now_epoch)"
+    _exp=$((_now + _gs))
+    {
+        [ -r "$API_GRANTS_FILE" ] && awk -v now="$_now" '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $2 + 0 > now + 0' "$API_GRANTS_FILE" 2>/dev/null
+        for _gx in $(expand_uids_all_users "$_gu"); do
+            echo "$_gx $_exp"
+        done
+    } > "$API_GRANTS_FILE.tmp" 2>/dev/null && chmod 0600 "$API_GRANTS_FILE.tmp" 2>/dev/null \
+        && mv -f "$API_GRANTS_FILE.tmp" "$API_GRANTS_FILE" 2>/dev/null
+    echo "[ihateads-iptables] API access granted to uid $_gu for ${_gs}s."
+}
+
+# Package of the activity on screen (empty when it cannot be read).
+foreground_package() {
+    _top="$(dumpsys activity activities 2>/dev/null | grep -m 1 -E 'topResumedActivity|mResumedActivity')"
+    _fp="$(printf '%s' "$_top" | grep -o '[A-Za-z][A-Za-z0-9_.]*/[A-Za-z0-9_.$]*' | head -n 1)"
+    echo "${_fp%%/*}"
+}
+
+# Gate chain for one family: <cmd> <family label>.
+api_gate_chain() {
+    _gc="$1"
+    prep_chain $_gc filter "$API_CHAIN" OUTPUT
+    IPT_ADD_ERR=0
+    # Only loopback traffic is looked at, and connections the redirect rules sent to a listener
+    # (DNS, HTTPS filtering, SNI check: conntrack DNAT) always pass.
+    $_gc -t filter -A "$API_CHAIN" ! -o lo -j RETURN
+    $_gc -t filter -A "$API_CHAIN" -m conntrack --ctstate DNAT -j RETURN
+    $_gc -t filter -A "$API_CHAIN" -m owner --gid-owner "$BYPASS_GID" -j RETURN
+    # root, system, shell and the other platform UIDs, in every user
+    for _su in $(list_user_ids); do
+        case "$_su" in ''|*[!0-9]*) continue ;; esac
+        $_gc -t filter -A "$API_CHAIN" -m owner --uid-owner "$((_su * 100000))-$((_su * 100000 + 9999))" -j RETURN
+    done
+    for uid in $API_ALLOW_UIDS; do
+        case "$uid" in ''|*[!0-9]*) continue ;; esac
+        $_gc -t filter -A "$API_CHAIN" -m owner --uid-owner "$uid" -j RETURN
+    done
+    # Same fail-open rule as the redirects: if an allow rule did not go in, the rejects are left
+    # out (the ports stay reachable, as before) and the next sync retries.
+    if ! redirect_guard "the local port gate ($2)"; then
+        ensure_jump $_gc filter OUTPUT "$API_CHAIN" 1
+        return 0
+    fi
+    # A direct connection to one of the daemon's ports gets what a closed port answers: a TCP
+    # reset, or ICMP port unreachable for UDP.
+    for _gp in $API_PORT $DNS_PORT $DNS6_PORT $HTTP_PORT $SNI_PORT; do
+        case "$_gp" in ''|0|*[!0-9]*) continue ;; esac
+        $_gc -t filter -A "$API_CHAIN" -p tcp --dport "$_gp" -j REJECT --reject-with tcp-reset
+    done
+    for _gp in $DNS_PORT $DNS6_PORT; do
+        case "$_gp" in ''|0|*[!0-9]*) continue ;; esac
+        $_gc -t filter -A "$API_CHAIN" -p udp --dport "$_gp" -j REJECT
+    done
+    ensure_jump $_gc filter OUTPUT "$API_CHAIN" 1
+}
+
+# start_api_gate <0|1>: the local port gate (issue #28). Apps cannot open the daemon's
+# loopback ports (WebUI API, DNS, HTTPS filtering, SNI check) directly; only traffic the
+# redirect rules send there, root / system and the allowed apps reach them.
+start_api_gate() {
+    if [ "$1" -ne 1 ]; then
+        cleanup_chain ipt4 filter "$API_CHAIN" OUTPUT
+        command -v ip6tables >/dev/null 2>&1 && cleanup_chain ipt6 filter "$API_CHAIN" OUTPUT
+        return 0
+    fi
+    api_gate_chain ipt4 v4
+    if has_ip6_filter; then
+        api_gate_chain ipt6 v6
     fi
 }
 
@@ -1248,7 +1577,9 @@ start_rules() {
     [ "$W_DOT" -eq 1 ] && start_dot_block 1
     start_quic_block "$W_QUIC"
     start_http_mitm "$W_HTTP4" "$W_HTTP6"
+    start_sni_block "$W_SNI4" "$W_SNI6"
     start_firewall "$W_FW"
+    start_api_gate "$W_API"
     if [ "$ENABLED" = "true" ]; then
         start_hotspot_mangle 1
     else
@@ -1267,7 +1598,7 @@ start_rules() {
     elif [ "$PDNS_MODE" = "unknown" ]; then
         echo "[ihateads-iptables] Could not read the Private DNS mode; port 853 left open (fail open)." >&2
     fi
-    echo "[ihateads-iptables] Rules applied (${DESIRED_SIG}, dns4=${DNS_PORT}, dns6=${DNS6_PORT}, http=${HTTP_PORT}, mitm=${HTTPS_MITM_ENABLED}, ca_trust=${CA_TRUST}, bypass_gid=${BYPASS_GID})."
+    echo "[ihateads-iptables] Rules applied (${DESIRED_SIG}, dns4=${DNS_PORT}, dns6=${DNS6_PORT}, http=${HTTP_PORT}, sni=${SNI_PORT}, mitm=${HTTPS_MITM_ENABLED}, ca_trust=${CA_TRUST}, bypass_gid=${BYPASS_GID})."
 }
 
 # Exit 0 when every recorded hook (and the IPv6 TPROXY ip rule) is present.
@@ -1325,8 +1656,12 @@ show_status() {
     ipt4 -t filter -L "$DOT_CHAIN" -n -v 2>/dev/null || echo "(inactive)"
     echo "=== IHateAds IPv4 FILTER (${QUIC_CHAIN} opt-in QUIC/DoH3 reject) ==="
     ipt4 -t filter -L "$QUIC_CHAIN" -n -v 2>/dev/null || echo "(inactive)"
+    echo "=== IHateAds IPv4 NAT (${SNI_CHAIN} opt-in SNI check) ==="
+    ipt4 -t nat -L "$SNI_CHAIN" -n -v 2>/dev/null || echo "(inactive)"
     echo "=== IHateAds IPv4 FILTER (${FW_CHAIN} Per-App Firewall) ==="
     ipt4 -t filter -L "$FW_CHAIN" -n -v 2>/dev/null || echo "(inactive)"
+    echo "=== IHateAds IPv4 FILTER (${API_CHAIN} local port gate) ==="
+    ipt4 -t filter -L "$API_CHAIN" -n -v 2>/dev/null || echo "(inactive)"
     echo "=== IHateAds IPv4 NAT (${HTTP_CHAIN}) ==="
     ipt4 -t nat -L "$HTTP_CHAIN" -n -v 2>/dev/null || echo "(inactive)"
     echo "=== IHateAds IPv4 FILTER (${HTTP_CHAIN} QUIC reject) ==="
@@ -1343,12 +1678,19 @@ show_status() {
         ipt6 -t filter -L "$DNS6IN_CHAIN" -n -v 2>/dev/null || echo "(inactive)"
         echo "=== IHateAds IPv6 FILTER (${DOT_CHAIN} DoT/DoQ 853 reject) ==="
         ipt6 -t filter -L "$DOT_CHAIN" -n -v 2>/dev/null || echo "(inactive)"
+        echo "=== IHateAds IPv6 NAT (${SNI_CHAIN} opt-in SNI check) ==="
+        ipt6 -t nat -L "$SNI_CHAIN" -n -v 2>/dev/null || echo "(inactive / no ip6table_nat)"
         echo "=== IHateAds IPv6 NAT (${HTTP_CHAIN}) ==="
         ipt6 -t nat -L "$HTTP_CHAIN" -n -v 2>/dev/null || echo "(inactive)"
         echo "=== IHateAds IPv6 FILTER (${HTTP_CHAIN} QUIC reject) ==="
         ipt6 -t filter -L "$HTTP_CHAIN" -n -v 2>/dev/null || echo "(inactive)"
     fi
 }
+
+# Off-device tests source this file for its functions only.
+if [ -n "${IHATEADS_IPT_LIB:-}" ]; then
+    return 0 2>/dev/null || exit 0
+fi
 
 # Serialize concurrent runs (watchdog, config reload, service.sh, daemon shutdown,
 # uninstall). Without this, a stop interleaved with a start can leave a chain with no
@@ -1401,6 +1743,9 @@ case "${1:-status}" in
     sync)
         acquire_lock || exit 2
         ;;
+    grant|grant-package|grant-foreground)
+        acquire_lock || { echo "[ihateads-iptables] lock busy for 30s; grant not applied" >&2; exit 2; }
+        ;;
 esac
 
 case "${1:-status}" in
@@ -1419,11 +1764,35 @@ case "${1:-status}" in
         check_hooks
         exit $?
         ;;
+    grant)
+        # grant <uid> [seconds]: short WebUI access for one app (Magisk Action button browser).
+        api_grant_add "$2" "$3" || exit 1
+        start_rules
+        ;;
+    grant-package)
+        # grant-package <package> [seconds]
+        _gp_uid="$(package_uid "$2")"
+        [ -n "$_gp_uid" ] || { echo "[ihateads-iptables] grant: unknown package: $2" >&2; exit 1; }
+        api_grant_add "$_gp_uid" "$3" || exit 1
+        start_rules
+        ;;
+    grant-foreground)
+        # grant-foreground [seconds]: the app on screen, i.e. the root manager whose WebUI asks
+        # through its root bridge (a manager that is not in API_TRUSTED_PACKAGES).
+        _gf_pkg="$(foreground_package)"
+        case "$_gf_pkg" in
+            ''|android|com.android.systemui) echo "[ihateads-iptables] grant: no app on screen" >&2; exit 1 ;;
+        esac
+        _gf_uid="$(package_uid "$_gf_pkg")"
+        [ -n "$_gf_uid" ] || { echo "[ihateads-iptables] grant: unknown package: $_gf_pkg" >&2; exit 1; }
+        api_grant_add "$_gf_uid" "$2" || exit 1
+        start_rules
+        ;;
     status)
         show_status
         ;;
     *)
-        echo "Usage: $0 {start|stop|reload|sync|check|status}" >&2
+        echo "Usage: $0 {start|stop|reload|sync|check|status|grant <uid> [s]|grant-package <pkg> [s]|grant-foreground [s]}" >&2
         exit 1
         ;;
 esac

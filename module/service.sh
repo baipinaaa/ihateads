@@ -67,6 +67,19 @@ restore_from_backup() {
     sh "$MODDIR/scripts/backup.sh" restore >&2 || true
 }
 
+# Start the supervisor (fails open + respawns if the daemon dies or stops answering).
+# Also called on the failure exits below: stop_supervisor killed the old one, and without a
+# supervisor a failed start (START_FAILED_MARKER) would never be retried until reboot.
+start_supervisor() {
+    [ "${IHATEADS_FROM_SUPERVISOR:-0}" != "1" ] || return 0
+    [ -f "$MODDIR/scripts/supervise.sh" ] || return 0
+    if command -v setsid >/dev/null 2>&1; then
+        setsid sh "$MODDIR/scripts/supervise.sh" </dev/null >/dev/null 2>&1 &
+    else
+        nohup sh "$MODDIR/scripts/supervise.sh" </dev/null >/dev/null 2>&1 &
+    fi
+}
+
 # Wait for Android boot completion unless invoked in zero-reboot immediate mode
 if [ "${IHATEADS_IMMEDIATE:-0}" != "1" ]; then
     while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ]; do
@@ -118,6 +131,16 @@ touch "$RESTART_MARKER" 2>/dev/null || true
 trap 'rm -f "$RESTART_MARKER" 2>/dev/null; rm -rf "$SVC_LOCK_DIR" 2>/dev/null' EXIT
 trap 'exit 1' INT TERM HUP
 
+# Fail open during the restart, BEFORE the old daemon is killed (review a5 #1): the old
+# daemon sees RESTART_MARKER and keeps its rules on SIGTERM, so killing it first left DNS
+# redirected to dead ports for 1 s + the iptables lock wait. Also: the new daemon
+# needs a few seconds to load filter lists before its DNS listeners bind. Leaving the redirect rules in place pointed
+# DNS at closed ports for 3-10 s (IPv4: instant errors, IPv6 TPROXY: silent drops =
+# full resolver timeouts). Rules are re-applied once the listeners are up.
+if [ -f "$MODDIR/scripts/iptables.sh" ]; then
+    sh "$MODDIR/scripts/iptables.sh" stop </dev/null >/dev/null 2>&1
+fi
+
 # Stop any running ihateadsd instance from this boot (boot_id guard prevents killing unrelated
 # processes if Android reused an old PID across reboots).
 if [ -f "$PID_FILE" ]; then
@@ -127,16 +150,13 @@ if [ -f "$PID_FILE" ]; then
         kill "$OLD_PID" 2>/dev/null || true
         sleep 1
         kill -9 "$OLD_PID" 2>/dev/null || true
+        # The old daemon's own 30 s `iptables.sh sync` may have re-applied rules between the
+        # stop above and its death: remove them again (idempotent, fail open).
+        if [ -f "$MODDIR/scripts/iptables.sh" ]; then
+            sh "$MODDIR/scripts/iptables.sh" stop </dev/null >/dev/null 2>&1
+        fi
     fi
     rm -f "$PID_FILE" "$BOOT_FILE"
-fi
-
-# Fail open during the restart: the new daemon needs a few seconds to load filter
-# lists before its DNS listeners bind. Leaving the redirect rules in place pointed
-# DNS at closed ports for 3-10 s (IPv4: instant errors, IPv6 TPROXY: silent drops =
-# full resolver timeouts). Rules are re-applied once the listeners are up.
-if [ -f "$MODDIR/scripts/iptables.sh" ]; then
-    sh "$MODDIR/scripts/iptables.sh" stop </dev/null >/dev/null 2>&1
 fi
 
 if [ ! -x "$DAEMON" ]; then
@@ -150,6 +170,7 @@ if [ ! -x "$DAEMON" ]; then
     if [ -f "$MODDIR/scripts/iptables.sh" ]; then
         sh "$MODDIR/scripts/iptables.sh" stop </dev/null >/dev/null 2>&1
     fi
+    start_supervisor
     exit 1
 fi
 
@@ -212,6 +233,7 @@ if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
     if [ -f "$MODDIR/scripts/iptables.sh" ]; then
         sh "$MODDIR/scripts/iptables.sh" stop </dev/null >/dev/null 2>&1
     fi
+    start_supervisor
     exit 1
 fi
 
@@ -258,11 +280,4 @@ if [ -f "$MODDIR/scripts/iptables.sh" ]; then
 fi
 rm -f "$START_FAILED_MARKER" 2>/dev/null
 
-# Start the supervisor (fails open + respawns if the daemon dies or stops answering).
-if [ "${IHATEADS_FROM_SUPERVISOR:-0}" != "1" ] && [ -f "$MODDIR/scripts/supervise.sh" ]; then
-    if command -v setsid >/dev/null 2>&1; then
-        setsid sh "$MODDIR/scripts/supervise.sh" </dev/null >/dev/null 2>&1 &
-    else
-        nohup sh "$MODDIR/scripts/supervise.sh" </dev/null >/dev/null 2>&1 &
-    fi
-fi
+start_supervisor

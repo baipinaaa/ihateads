@@ -11,7 +11,7 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const SO_ORIGINAL_DST: libc::c_int = 80;
@@ -234,7 +234,7 @@ async fn accept_loop(
 
 /// Out of file descriptors: back off long enough for connections to close instead of
 /// spinning on `accept` (F7). Other accept errors are transient (e.g. ECONNABORTED).
-fn accept_error_backoff(e: &std::io::Error) -> Duration {
+pub(crate) fn accept_error_backoff(e: &std::io::Error) -> Duration {
     match e.raw_os_error() {
         Some(libc::EMFILE) | Some(libc::ENFILE) | Some(libc::ENOBUFS) | Some(libc::ENOMEM) => {
             Duration::from_millis(100)
@@ -244,7 +244,7 @@ fn accept_error_backoff(e: &std::io::Error) -> Duration {
 }
 
 /// Raises the soft open-file limit to the hard limit so busy browsing does not hit EMFILE.
-fn raise_nofile_limit() {
+pub(crate) fn raise_nofile_limit() {
     let mut lim = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -529,7 +529,7 @@ async fn handle_client(
             if let Some(ref host) = sni {
                 stats.record_country(orig_dst.map(|d| d.ip()), host);
             }
-            return passthrough_tcp(client, &config, orig_dst, sni.as_deref(), 443).await;
+            return passthrough_tcp(client, &config, orig_dst, sni.as_deref(), 443, client_uid).await;
         }
         handle_https_mitm(
             client,
@@ -545,15 +545,11 @@ async fn handle_client(
     } else if is_http_request(head) && enabled {
         handle_plain_http(client, orig_dst, config, filter, stats).await
     } else {
-        if let Some(uid) = client
-            .peer_addr()
-            .ok()
-            .and_then(lookup_local_tcp_uid)
-            .filter(|&u| u >= 10000)
-        {
+        let raw_uid = client.peer_addr().ok().and_then(lookup_local_tcp_uid);
+        if let Some(uid) = raw_uid.filter(|&u| u >= 10000) {
             stats.record_app_hit(uid, false);
         }
-        passthrough_tcp(client, &config, orig_dst, None, 80).await
+        passthrough_tcp(client, &config, orig_dst, None, 80, raw_uid).await
     }
 }
 
@@ -563,8 +559,10 @@ async fn passthrough_tcp(
     orig_dst: Option<SocketAddr>,
     fallback_host: Option<&str>,
     default_port: u16,
+    client_uid: Option<u32>,
 ) -> std::io::Result<()> {
-    let mut upstream = connect_upstream_tcp(config, orig_dst, fallback_host, default_port).await?;
+    let mut upstream =
+        connect_upstream_tcp(config, orig_dst, fallback_host, default_port, client_uid).await?;
     tunnel_bidirectional(&mut client, &mut upstream, PASSTHROUGH_IDLE_TIMEOUT).await;
     Ok(())
 }
@@ -594,6 +592,7 @@ async fn connect_upstream_tcp(
     orig_dst: Option<SocketAddr>,
     fallback_host: Option<&str>,
     default_port: u16,
+    client_uid: Option<u32>,
 ) -> std::io::Result<TcpStream> {
     // LAN / link-local / ULA / CGNAT destinations are always dialed directly, never through the
     // remote SOCKS/HTTP proxy (finding 4): the router / NAS / printer is on the phone's network.
@@ -601,10 +600,18 @@ async fn connect_upstream_tcp(
         || fallback_host
             .and_then(|h| h.trim().trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok())
             .is_some_and(is_lan_ip);
-    let proxy_cfg = {
+    let (proxy_cfg, direct_mark) = {
         let cfg = config.read().await;
         let proto = cfg.proxy.protocol.to_ascii_lowercase();
-        if !local_dst
+        // Apps kept out of WireGuard (VPN off, filtering on): what IHateAds fetches for them
+        // is dialed with a socket owned by the app, so it leaves the way the app's own traffic
+        // does (outside the tunnel) instead of the way the daemon's traffic does.
+        let direct_mark = if wg_excluded_app(&cfg.proxy, client_uid) && crate::proxy::is_wg_active() {
+            client_uid
+        } else {
+            None
+        };
+        let proxy_cfg = if !local_dst
             && cfg.proxy.enabled
             && cfg.proxy.route_https
             && (proto == "socks5" || proto == "http")
@@ -612,7 +619,8 @@ async fn connect_upstream_tcp(
             Some(cfg.proxy.clone())
         } else {
             None
-        }
+        };
+        (proxy_cfg, direct_mark)
     };
 
     let stream = if let Some(ref pcfg) = proxy_cfg {
@@ -640,9 +648,9 @@ async fn connect_upstream_tcp(
             .map(str::trim)
             .filter(|h| !h.is_empty() && h.parse::<IpAddr>().is_err())
         {
-            connect_with_happy_eyeballs(dst, host).await?
+            connect_with_happy_eyeballs(dst, host, direct_mark).await?
         } else {
-            tokio::time::timeout(NO_SNI_CONNECT_TIMEOUT, TcpStream::connect(dst))
+            tokio::time::timeout(NO_SNI_CONNECT_TIMEOUT, tcp_connect_marked(dst, direct_mark))
                 .await
                 .map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream connect timeout")
@@ -657,7 +665,7 @@ async fn connect_upstream_tcp(
             ));
         }
         let addr = format!("{}:{}", host_only, host_port.unwrap_or(default_port));
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(&addr))
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, tcp_connect_host_marked(&addr, direct_mark))
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream connect timeout"))??
     } else {
@@ -669,6 +677,60 @@ async fn connect_upstream_tcp(
     let _ = stream.set_nodelay(true);
     set_tcp_keepalive(&stream);
     Ok(stream)
+}
+
+/// True when `uid` is on the WireGuard-only exclude list (`proxy.vpn_exclude_uids`) of an
+/// enabled WireGuard proxy. Matched by app id, so clones and work-profile copies count too.
+pub(crate) fn wg_excluded_app(proxy: &crate::config::ProxyConfig, uid: Option<u32>) -> bool {
+    let Some(uid) = uid else {
+        return false;
+    };
+    if uid % 100_000 < 10_000
+        || !proxy.enabled
+        || !proxy.protocol.eq_ignore_ascii_case("wireguard")
+        || proxy.vpn_mode == "include"
+    {
+        return false;
+    }
+    proxy
+        .vpn_exclude_uids
+        .iter()
+        .any(|&u| u % 100_000 == uid % 100_000)
+}
+
+/// `TcpStream::connect`, or with `owner` set, through a socket created under that app UID
+/// (`sniblock::FsUidGuard`; the GID stays the daemon's, so no IHateAds redirect applies to
+/// it). Its traffic then follows the app's routing, e.g. outside the WireGuard tunnel for an
+/// app on the "No VPN" list. (A socket mark would not do: Android's netd rewrites the
+/// network part of the mark on `connect`.)
+async fn tcp_connect_marked(addr: SocketAddr, owner: Option<u32>) -> std::io::Result<TcpStream> {
+    if owner.is_none() {
+        return TcpStream::connect(addr).await;
+    }
+    let sock = {
+        let _owner = crate::sniblock::FsUidGuard::enter(owner);
+        if addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        }
+    };
+    sock.connect(addr).await
+}
+
+/// `host:port` variant of `tcp_connect_marked`: resolves, then tries each address in turn.
+async fn tcp_connect_host_marked(addr: &str, mark: Option<u32>) -> std::io::Result<TcpStream> {
+    if mark.is_none() {
+        return TcpStream::connect(addr).await;
+    }
+    let mut last_err = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no address");
+    for a in tokio::net::lookup_host(addr).await? {
+        match tcp_connect_marked(a, mark).await {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 /// Delay between starting successive connection attempts (RFC 8305 "connection attempt delay").
@@ -739,7 +801,11 @@ fn order_happy_eyeballs_alts(dst: SocketAddr, addrs: Vec<SocketAddr>) -> Vec<Soc
 /// (net-mitm audit F6). The browser's own Happy Eyeballs cannot help here: its connect to
 /// us always succeeds at once. DNS starts immediately, attempts are staggered by 250 ms,
 /// and a broken IPv6 path is remembered for 10 minutes so later connections try IPv4 first.
-async fn connect_with_happy_eyeballs(dst: SocketAddr, host: &str) -> std::io::Result<TcpStream> {
+async fn connect_with_happy_eyeballs(
+    dst: SocketAddr,
+    host: &str,
+    mark: Option<u32>,
+) -> std::io::Result<TcpStream> {
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let host_owned = host.to_string();
     let port = dst.port();
@@ -760,7 +826,7 @@ async fn connect_with_happy_eyeballs(dst: SocketAddr, host: &str) -> std::io::Re
         tokio::task::JoinSet::new();
     let start_attempt = |set: &mut tokio::task::JoinSet<_>, addr: SocketAddr| {
         set.spawn(async move {
-            let r = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
+            let r = tokio::time::timeout_at(deadline, tcp_connect_marked(addr, mark))
                 .await
                 .unwrap_or_else(|_| {
                     Err(std::io::Error::new(
@@ -879,7 +945,7 @@ async fn handle_https_mitm(
         Ok(c) => c,
         Err(_) => {
             // Cannot sign cert for this host; fall back to raw TCP passthrough.
-            return passthrough_tcp(client, &config, orig_dst, Some(&target_host), 443).await;
+            return passthrough_tcp(client, &config, orig_dst, Some(&target_host), 443, client_uid).await;
         }
     };
 
@@ -914,7 +980,7 @@ async fn handle_https_mitm(
             .map_err(|e| (false, e))
     };
     let upstream_fut = async {
-        let upstream_tcp = connect_upstream_tcp(&config, orig_dst, Some(&target_host), 443)
+        let upstream_tcp = connect_upstream_tcp(&config, orig_dst, Some(&target_host), 443, client_uid)
             .await
             .map_err(|e| (true, e))?;
         tokio::time::timeout(
@@ -987,7 +1053,8 @@ async fn handle_plain_http(
         return Ok(());
     }
     let fallback_host = extract_host_from_raw_http(&cbuf.buf);
-    let upstream = connect_upstream_tcp(&config, orig_dst, fallback_host.as_deref(), 80).await?;
+    let upstream =
+        connect_upstream_tcp(&config, orig_dst, fallback_host.as_deref(), 80, client_uid).await?;
     let mut ubuf = ConnBuf::new(upstream);
 
     proxy_http1(
@@ -2019,8 +2086,36 @@ where
             let initiator_host = origin_host.or(referer_host_opt);
             let is_third_party =
                 compute_is_third_party(&domain, initiator_host, req.get("sec-fetch-site"));
-            let decision =
+            let mut decision =
                 filter.check_https_url(&domain, &full_url, initiator_host, is_third_party);
+            // Then the web filters (network rules of the HTTPS filter engine), unless the
+            // user's allow list or the essential-service list already let this host through.
+            let mut web_redirect: Option<crate::webfilter::Redirect> = None;
+            if !decision.blocked
+                && !matches!(decision.reason, Some("custom_allow") | Some("essential_allow"))
+            {
+                let source_url = req
+                    .get("referer")
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| r.starts_with("http"))
+                    .or_else(|| {
+                        req.get("origin")
+                            .map(|o| o.trim())
+                            .filter(|o| o.starts_with("http"))
+                            .map(|o| format!("{}/", o.trim_end_matches('/')))
+                    })
+                    .unwrap_or_else(|| full_url.clone());
+                let rtype = crate::webfilter::request_type(req.get("sec-fetch-dest"), &target);
+                if let crate::webfilter::NetDecision::Block(r) =
+                    filter.web().check_request(&full_url, &source_url, rtype, &method)
+                {
+                    decision = crate::filter::BlockDecision {
+                        blocked: true,
+                        reason: Some("web_filter"),
+                    };
+                    web_redirect = r;
+                }
+            }
             if decision.blocked {
                 let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
                 stats.record_https_for(&domain, Some(&redact_url_for_log(&full_url)), true, decision.reason, latency_ms, client_uid);
@@ -2042,7 +2137,10 @@ where
                 }
                 // Blocked ad iframe documents get a tiny stub that tells the parent page
                 // (collapse-ads scriptlet) to collapse the now-empty frame box.
-                let resp = if collapse_empty_ads
+                let resp = if let Some(r) = &web_redirect {
+                    can_keepalive = false;
+                    build_redirect_response(r)
+                } else if collapse_empty_ads
                     && is_frame_document_request(req.get("sec-fetch-dest"))
                 {
                     can_keepalive = false;
@@ -2106,12 +2204,21 @@ where
             && !domain.is_empty()
             && !filter.is_collapse_exempt_site(&domain);
         let is_us_store = enabled && !domain.is_empty() && is_userscript_store_domain(&domain);
+        // Web filters (cosmetic filters + scriptlets of the HTTPS filter engine) for this page.
+        let mut web_page = if inject_candidate && web_filters_allowed(&domain, filter) {
+            Some(WebPage {
+                url: full_url.clone(),
+                scripts: web_scripts_allowed(&domain, &target),
+            })
+        } else {
+            None
+        };
         let other_payload = has_userscripts
+            || web_page.is_some()
             || eff_anti_adblock
             || privacy_shield_enabled
             || element_picker_enabled
             || eff_collapse
-            || is_yt
             || is_us_store;
         // Cosmetic CSS is built only for responses that may get injected, and only once the
         // response is known to be injectable, unless it alone decides whether to inject
@@ -2334,10 +2441,11 @@ where
                         && ((enabled
                             && (eff_anti_adblock || privacy_shield_enabled || element_picker_enabled))
                             || eff_collapse
-                            || is_yt
                             || is_us_store
-                            || has_userscripts);
-                    let has_styles = styles_ok && (pipe_css.is_some() || eff_picker);
+                            || has_userscripts
+                            || web_page.as_ref().is_some_and(|w| w.scripts));
+                    let has_styles =
+                        styles_ok && (pipe_css.is_some() || eff_picker || web_page.is_some());
                     let out = run_html_pipeline_offloaded(HtmlPipelineInput {
                         raw_body,
                         is_br,
@@ -2359,6 +2467,11 @@ where
                         csp_nonce: Some(csp_plan.nonce.clone()),
                         meta_csp_scripts: has_scripts,
                         meta_csp_styles: has_styles,
+                        web: web_page.take().map(|w| WebPage {
+                            scripts: w.scripts && scripts_ok,
+                            ..w
+                        }),
+                        web_styles: styles_ok,
                     })
                     .await?;
                     match out {
@@ -2911,11 +3024,11 @@ pub fn is_direct_passthrough_sni(sni: &str, custom_skip: &[String]) -> bool {
 
 /// Returns true if `buf` begins with a TLS ClientHello record (`0x16 0x03 <minor> <len> 0x01`).
 /// Largest ClientHello prefix we peek at before handling a TLS connection.
-const PEEK_MAX: usize = 16 * 1024 + 5;
+pub(crate) const PEEK_MAX: usize = 16 * 1024 + 5;
 
 /// Total length (5-byte header + payload) of the first TLS record in `buf`; `buf.len()` when
 /// the header is incomplete.
-fn tls_first_record_len(buf: &[u8]) -> usize {
+pub(crate) fn tls_first_record_len(buf: &[u8]) -> usize {
     if buf.len() < 5 {
         return buf.len();
     }
@@ -3173,6 +3286,18 @@ pub fn build_blocked_response(target: &str, accept: Option<&str>, anti_adblock: 
         .to_vec()
 }
 
+/// Response for a request a web filter rule redirects to a stand-in resource (`$redirect`).
+pub fn build_redirect_response(r: &crate::webfilter::Redirect) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nX-Blocked-By: IHateAds\r\n\r\n",
+        r.mime,
+        r.body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(&r.body);
+    out
+}
+
 const PRIVACY_SHIELD_SCRIPTLET: &str = r#"<script data-ihateads="privacy-shield">(function(){try{var candRe=/^(?:a=)?candidate:\S+\s+\d+\s+\S+\s+\d+\s+(\S+)\s+\d+\s+typ\s+(host|srflx)\b/i;function hasTurn(cfg){try{var l=cfg&&cfg.iceServers;if(!l||typeof l.length!=='number')return false;for(var i=0;i<l.length;i++){var u=l[i]&&l[i].urls;var a=typeof u==='string'?[u]:(u&&typeof u.length==='number'?u:[]);for(var j=0;j<a.length;j++){if(/^turns?:/i.test(String(a[j])))return true;}}}catch(e){}return false;}function isLeak(c,hideSrflx){if(typeof c!=='string')return false;var m=candRe.exec(c.trim());if(!m)return false;if(m[2].toLowerCase()==='srflx')return hideSrflx;return!/\.local\.?$/i.test(m[1]);}function scrubSdp(d,hideSrflx){if(d&&typeof d.sdp==='string'){d={type:d.type,sdp:d.sdp.split(/\r?\n/).filter(function(l){return!isLeak(l,hideSrflx);}).map(function(l){return l.indexOf('c=IN IP4 ')===0?'c=IN IP4 0.0.0.0':l;}).join('\r\n')};}return d;}function wrapRtc(name){var Orig=window[name];if(typeof Orig!=='function')return;function SafeRTC(cfg,constraints){var hideSrflx=hasTurn(cfg);var pc=arguments.length===0?new Orig():(constraints!==undefined?new Orig(cfg,constraints):new Orig(cfg));var origAddEL=pc.addEventListener?pc.addEventListener.bind(pc):null;if(origAddEL){pc.addEventListener=function(t,fn,opts){if(t==='icecandidate'&&typeof fn==='function'){return origAddEL(t,function(e){if(e&&e.candidate&&isLeak(e.candidate.candidate,hideSrflx))return;return fn.call(this,e);},opts);}return origAddEL(t,fn,opts);};}try{var onIce=null;Object.defineProperty(pc,'onicecandidate',{configurable:true,get:function(){return onIce;},set:function(fn){onIce=typeof fn==='function'?fn:null;if(origAddEL&&onIce){origAddEL('icecandidate',function(e){if(e&&e.candidate&&isLeak(e.candidate.candidate,hideSrflx))return;try{onIce.call(pc,e);}catch(err){}});}}});}catch(e){}if(typeof pc.createOffer==='function'){var _co=pc.createOffer.bind(pc);pc.createOffer=function(){return Promise.resolve(_co.apply(pc,arguments)).then(function(d){return scrubSdp(d,hideSrflx);});};}if(typeof pc.createAnswer==='function'){var _ca=pc.createAnswer.bind(pc);pc.createAnswer=function(){return Promise.resolve(_ca.apply(pc,arguments)).then(function(d){return scrubSdp(d,hideSrflx);});};}return pc;}SafeRTC.prototype=Orig.prototype;try{Object.setPrototypeOf(SafeRTC,Orig);}catch(e){}window[name]=SafeRTC;}['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection'].forEach(wrapRtc);if(typeof navigator==='object'&&navigator&&typeof navigator.getBattery==='function'){navigator.getBattery=function(){return Promise.resolve({charging:true,chargingTime:0,dischargingTime:Infinity,level:1,onchargingchange:null,onchargingtimechange:null,ondischargingtimechange:null,onlevelchange:null,addEventListener:function(){},removeEventListener:function(){}});};}if(typeof document==='object'&&document&&typeof document.addEventListener==='function'){var stripPing=function(e){try{var el=e&&e.target&&e.target.closest?e.target.closest('a[ping]'):null;if(el)el.removeAttribute('ping');}catch(err){}};document.addEventListener('click',stripPing,true);document.addEventListener('auxclick',stripPing,true);}}catch(e){}})();</script>"#;
 
 const DESKTOP_CHROME_UA: &str =
@@ -3295,6 +3420,27 @@ pub fn should_strip_tracking_for_request(domain: &str, target: &str, wants_html:
         .to_ascii_lowercase();
     const AUTH_EXEMPT: &[&str] = &["/oauth", "/auth", "/login", "/signin", "/callback"];
     !AUTH_EXEMPT.iter().any(|p| path_lower.contains(p))
+}
+
+/// The web filters (cosmetic filters and scriptlets) apply to an HTML page unless its site is
+/// on the user's allow list or the essential-service list, or no web filter engine is loaded.
+fn web_filters_allowed(domain: &str, filter: &FilterEngine) -> bool {
+    !domain.is_empty() && filter.web().is_loaded() && !filter.is_collapse_exempt_site(domain)
+}
+
+/// Scriptlets run on HTML documents except on sign-in / OAuth paths (the same exemption
+/// tracking-parameter stripping uses).
+fn web_scripts_allowed(domain: &str, target: &str) -> bool {
+    should_strip_tracking_for_request(domain, target, true)
+}
+
+/// An HTML page that gets the web filters.
+#[derive(Debug, Clone)]
+struct WebPage {
+    /// Full page URL (the cosmetic filters are looked up for its host).
+    url: String,
+    /// Scriptlets may run on it (not a sign-in page, the CSP allows our scripts).
+    scripts: bool,
 }
 
 /// Strips known tracking query parameters from an HTTP request target (`path?query#frag` or full URL)
@@ -4317,6 +4463,10 @@ struct HtmlPipelineInput {
     /// Add `csp_nonce` to `<meta http-equiv="Content-Security-Policy">` script / style policies.
     meta_csp_scripts: bool,
     meta_csp_styles: bool,
+    /// Web filters for this page (stylesheet + scriptlets, `webfilter::WebFilter::page_payload`).
+    web: Option<WebPage>,
+    /// The page's CSP accepts our `<style>` element.
+    web_styles: bool,
 }
 
 enum HtmlPipelineOutput {
@@ -4349,6 +4499,8 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
         csp_nonce,
         meta_csp_scripts,
         meta_csp_styles,
+        web,
+        web_styles,
     } = inp;
     let plain = if is_br {
         try_decompress_br_bounded(&raw_body, MAX_COSMETIC_HTML_BYTES)
@@ -4380,11 +4532,6 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
     } else {
         body
     };
-    let body = if strip_scripts && meta_csp_scripts && is_youtube_domain(&domain) {
-        inject_head_scriptlet_checked(&body, YOUTUBE_AD_PRUNE_SCRIPTLET, csp_nonce.as_deref())
-    } else {
-        body
-    };
     let body = if strip_scripts && meta_csp_scripts && is_userscript_store_domain(&domain) {
         inject_head_scriptlet_checked(&body, USERSCRIPT_INSTALLER_SCRIPTLET, csp_nonce.as_deref())
     } else {
@@ -4393,6 +4540,15 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
     let script_refs: Vec<&UserScript> = userscripts.iter().collect();
     // Generic cosmetic selectors whose class/id occurs in this page (filter review #2).
     let css = css.and_then(|c| filter.page_cosmetic_css(&domain, Some(&*c), &body));
+    // Web filters: their stylesheet joins the page's `<style>`; their scriptlets go first.
+    let web_payload = web
+        .as_ref()
+        .map(|w| filter.web().page_payload(&w.url, &body, w.scripts, web_styles))
+        .unwrap_or_default();
+    let css = match (css, web_payload.css) {
+        (Some(a), Some(b)) => Some(format!("{}\n{}", a, b)),
+        (a, b) => a.or(b),
+    };
     let out = inject_html_payload_checked(
         &body,
         css.as_deref(),
@@ -4403,6 +4559,21 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
         element_picker,
         !is_youtube_domain(&domain) && !is_reddit_domain(&domain),
     );
+    // Scriptlets go in last at the start of `<head>`, so they run before every other script.
+    let out = match web_payload.script.as_deref() {
+        Some(code) => inject_head_scriptlet_checked(
+            &out,
+            &crate::webfilter::script_tag(code),
+            csp_nonce.as_deref(),
+        ),
+        None => out,
+    };
+    // YouTube fast start goes in first of all (it must wrap `fetch` before the player loads).
+    let out = if web.as_ref().map(|w| w.scripts).unwrap_or(false) && yt_fast_start_applies(&domain) {
+        inject_head_scriptlet_checked(&out, YT_FAST_START_SCRIPTLET, csp_nonce.as_deref())
+    } else {
+        out
+    };
     let out = match csp_nonce.as_deref() {
         Some(n) if !n.is_empty() => patch_meta_csp(out, n, meta_csp_scripts, meta_csp_styles),
         _ => out,
@@ -4425,6 +4596,21 @@ async fn run_html_pipeline_offloaded(inp: HtmlPipelineInput) -> std::io::Result<
         .map_err(|_| std::io::Error::other("html pipeline task failed"))
 }
 
+/// YouTube fast start (source: `src/yt_fast_start.js`, tests: `tests/js/yt_fast_start.test.js`).
+/// A video opened inside the page waits for a server backoff when its ad data was removed;
+/// a full page load does not. Video links become full loads, and a backoff before playback
+/// reloads the page once.
+const YT_FAST_START_SCRIPTLET: &str = concat!(
+    "<script data-ihateads=\"yt-fast-start\">",
+    include_str!("yt_fast_start.js"),
+    "</script>"
+);
+
+/// Pages that get the YouTube fast start script (mobile site only for now).
+pub fn yt_fast_start_applies(domain: &str) -> bool {
+    domain.trim_end_matches('.').eq_ignore_ascii_case("m.youtube.com")
+}
+
 /// "Collapse Empty Ad Space" scriptlet (source: `src/collapse_ads.js`, tests: `tests/js/`).
 /// Hides ad-labelled boxes that are left empty after their ads were blocked, plus the
 /// now-empty wrappers / "Advertisement" labels around them, and dead ad iframes/images.
@@ -4441,8 +4627,6 @@ const SCROLL_UNLOCK_SCRIPTLET: &str = concat!(
     include_str!("scroll_unlock.js"),
     "</script>"
 );
-
-const YOUTUBE_AD_PRUNE_SCRIPTLET: &str = r#"<script data-ihateads="yt-ad-prune">(function(){try{function pruneObj(o){if(!o||typeof o!=='object')return o;if(Array.isArray(o)){for(var i=0;i<o.length;i++){pruneObj(o[i]);}return o;}if(o.videoDetails||o.playabilityStatus||o.streamingData){delete o.adPlacements;delete o.playerAds;delete o.adSlots;delete o.adBreakHeartbeatParams;}if(o.playerResponse&&typeof o.playerResponse==='object'){pruneObj(o.playerResponse);}return o;}var _ytr=window.ytInitialPlayerResponse?pruneObj(window.ytInitialPlayerResponse):undefined;try{Object.defineProperty(window,'ytInitialPlayerResponse',{configurable:true,enumerable:true,get:function(){return _ytr;},set:function(v){try{_ytr=pruneObj(v);}catch(e){_ytr=v;}}});}catch(e){}if(typeof JSON==='object'&&typeof JSON.parse==='function'){var _jp=JSON.parse;JSON.parse=function(){var res=_jp.apply(this,arguments);try{return pruneObj(res);}catch(e){return res;}};}if(typeof Response==='function'&&Response.prototype&&typeof Response.prototype.json==='function'){var _rj=Response.prototype.json;Response.prototype.json=function(){return _rj.apply(this,arguments).then(function(d){try{return pruneObj(d);}catch(e){return d;}});};}if(typeof XMLHttpRequest==='function'&&XMLHttpRequest.prototype){var _xr=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,'response');if(_xr&&typeof _xr.get==='function'){Object.defineProperty(XMLHttpRequest.prototype,'response',{configurable:true,enumerable:_xr.enumerable,get:function(){var v=_xr.get.call(this);try{if(this.readyState===4&&this.responseType==='json'&&v&&typeof v==='object'){if(this._ihaPruned!==v){this._ihaPruned=pruneObj(v);}return this._ihaPruned;}}catch(e){}return v;}});}}}catch(e){}})();</script>"#;
 
 /// In-Browser 1-Click UserScript Installer (source: `src/us_installer.js`).
 const USERSCRIPT_INSTALLER_SCRIPTLET: &str = concat!(
@@ -4838,7 +5022,7 @@ pub fn parse_host_header(raw: &str) -> (String, Option<u16>) {
     (t.to_ascii_lowercase(), None)
 }
 
-fn extract_host_from_raw_http(buf: &[u8]) -> Option<String> {
+pub(crate) fn extract_host_from_raw_http(buf: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(buf);
     for line in text.split("\r\n").skip(1) {
         if line.is_empty() {
@@ -4854,6 +5038,22 @@ fn extract_host_from_raw_http(buf: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+/// Test-only entry points into this module's private parsers for `crate::fuzz_smoke_tests`.
+#[cfg(test)]
+pub(crate) mod fuzz_hooks {
+    pub(crate) fn parse_chunk_size_line(line: &[u8]) -> Option<usize> {
+        super::parse_chunk_size_line(line).ok()
+    }
+
+    pub(crate) fn redact_url_for_log(url: &str) -> String {
+        super::redact_url_for_log(url)
+    }
+
+    pub(crate) fn extract_host_from_raw_http(buf: &[u8]) -> Option<String> {
+        super::extract_host_from_raw_http(buf)
+    }
 }
 
 #[cfg(test)]
@@ -4924,6 +5124,28 @@ mod tests {
         record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
         record.extend_from_slice(&handshake);
         record
+    }
+
+    #[test]
+    fn v130_wg_excluded_app_matches_app_id_in_exclude_mode_only() {
+        let mut p = crate::config::ProxyConfig {
+            enabled: true,
+            protocol: "wireguard".to_string(),
+            vpn_exclude_uids: vec![10189],
+            ..Default::default()
+        };
+        assert!(wg_excluded_app(&p, Some(10189)));
+        assert!(wg_excluded_app(&p, Some(1_010_189)), "clone / work profile copy");
+        assert!(!wg_excluded_app(&p, Some(10190)));
+        assert!(!wg_excluded_app(&p, None));
+        p.vpn_mode = "include".to_string();
+        assert!(!wg_excluded_app(&p, Some(10189)));
+        p.vpn_mode = "exclude".to_string();
+        p.protocol = "socks5".to_string();
+        assert!(!wg_excluded_app(&p, Some(10189)));
+        p.protocol = "wireguard".to_string();
+        p.enabled = false;
+        assert!(!wg_excluded_app(&p, Some(10189)));
     }
 
     #[test]
@@ -5985,14 +6207,7 @@ mod tests {
         assert!(ANTI_ADBLOCK_SCRIPTLET.contains("textarea"));
         assert!(!ANTI_ADBLOCK_SCRIPTLET.contains("zi>=9999"));
 
-        let scripts = crate::config::default_userscripts();
-        assert_eq!(scripts.len(), 3);
-        assert!(scripts.iter().any(|s| s.id == "adguard-extra" && s.enabled));
-        assert!(scripts.iter().any(|s| s.id == "adguard-popup-blocker" && s.enabled));
-        assert!(scripts.iter().any(|s| s.id == "adguard-disable-amp" && s.enabled));
-        for removed in ["ad-space-cleaner", "social-web-clean", "youtube-clean", "reddit-web-clean"] {
-            assert!(!scripts.iter().any(|s| s.id == removed));
-        }
+        assert!(crate::config::default_userscripts().is_empty());
     }
 
     #[test]
@@ -6169,7 +6384,22 @@ mod tests {
     }
 
     #[test]
-    fn test_youtube_domain_exempts_anti_adblock_and_injects_yt_ad_prune() {
+    fn v131_yt_fast_start_only_on_mobile_youtube() {
+        assert!(yt_fast_start_applies("m.youtube.com"));
+        assert!(yt_fast_start_applies("M.YouTube.com."));
+        assert!(!yt_fast_start_applies("www.youtube.com"));
+        assert!(!yt_fast_start_applies("music.youtube.com"));
+        assert!(!yt_fast_start_applies("m.youtube.com.evil.example"));
+        assert!(YT_FAST_START_SCRIPTLET.starts_with("<script data-ihateads=\"yt-fast-start\">"));
+        assert!(YT_FAST_START_SCRIPTLET.ends_with("</script>"));
+        assert_eq!(YT_FAST_START_SCRIPTLET.matches("</script").count(), 1);
+        let html = b"<html><head><title>x</title></head><body></body></html>";
+        let out = String::from_utf8(inject_head_scriptlet_checked(html, YT_FAST_START_SCRIPTLET, Some("n0nce"))).unwrap();
+        assert!(out.starts_with("<html><head><script nonce=\"n0nce\" data-ihateads=\"yt-fast-start\">"), "{}", &out[..80]);
+    }
+
+    #[test]
+    fn test_youtube_domain_exempts_anti_adblock_and_gets_no_own_player_script() {
         assert!(is_youtube_domain("m.youtube.com"));
         assert!(is_youtube_domain("www.youtube.com"));
         assert!(is_youtube_domain("youtube.com"));
@@ -6180,7 +6410,7 @@ mod tests {
         let filter = FilterEngine::new();
         let html = b"<html><head><title>YT</title></head><body>ok</body></html>";
 
-        // YouTube: yt-ad-prune injected with nonce; anti-adblock and scroll-unlock NOT injected
+        // YouTube: no own player script (the web filters handle it); anti-adblock and scroll-unlock NOT injected
         let yt_out = match run_html_pipeline(HtmlPipelineInput {
             raw_body: html.to_vec(),
             is_br: false,
@@ -6198,17 +6428,19 @@ mod tests {
             csp_nonce: Some("yt123".to_string()),
             meta_csp_scripts: true,
             meta_csp_styles: true,
+            web: None,
+            web_styles: false,
         }) {
             HtmlPipelineOutput::Injected(b) => String::from_utf8(b).unwrap(),
             _ => panic!("expected Injected output for m.youtube.com"),
         };
-        assert!(yt_out.contains("nonce=\"yt123\" data-ihateads=\"yt-ad-prune\""));
+        assert!(!yt_out.contains("yt-ad-prune"));
         assert!(yt_out.contains("data-ihateads=\"1\">.ad-banner { display: none; }</style>"));
         assert!(!yt_out.contains("data-ihateads=\"anti-adblock\""));
         assert!(!yt_out.contains("data-ihateads=\"scroll-unlock\""));
         assert!(!yt_out.contains("data-ihateads=\"collapse-ads\""));
 
-        // Non-YouTube: anti-adblock injected, yt-ad-prune NOT injected
+        // Non-YouTube: anti-adblock injected
         let other_out = match run_html_pipeline(HtmlPipelineInput {
             raw_body: html.to_vec(),
             is_br: false,
@@ -6226,6 +6458,8 @@ mod tests {
             csp_nonce: None,
             meta_csp_scripts: true,
             meta_csp_styles: false,
+            web: None,
+            web_styles: false,
         }) {
             HtmlPipelineOutput::Injected(b) => String::from_utf8(b).unwrap(),
             _ => panic!("expected Injected output for forbes.com"),
@@ -6293,6 +6527,8 @@ mod tests {
             csp_nonce: Some("gf123".to_string()),
             meta_csp_scripts: true,
             meta_csp_styles: false,
+            web: None,
+            web_styles: false,
         }) {
             HtmlPipelineOutput::Injected(b) => String::from_utf8(b).unwrap(),
             _ => panic!("expected Injected output for greasyfork.org"),
@@ -6316,6 +6552,8 @@ mod tests {
             csp_nonce: None,
             meta_csp_scripts: true,
             meta_csp_styles: false,
+            web: None,
+            web_styles: false,
         }) {
             HtmlPipelineOutput::Injected(b) => String::from_utf8(b).unwrap(),
             _ => panic!("expected Injected output for example.com"),
@@ -6372,6 +6610,8 @@ mod tests {
             csp_nonce: Some("rd123".to_string()),
             meta_csp_scripts: true,
             meta_csp_styles: true,
+            web: None,
+            web_styles: false,
         }) {
             HtmlPipelineOutput::Injected(b) => String::from_utf8(b).unwrap(),
             _ => panic!("expected Injected output for www.reddit.com"),
