@@ -3741,7 +3741,7 @@ fn count_non_comment_lines(content: &str) -> usize {
 
 /// Resolve IPv4 A records directly via UDP/53 (bypassing Android `netd` so list updates
 /// never stall or loop through local DNS interception).
-async fn resolve_ipv4_udp(host: &str) -> Vec<std::net::Ipv4Addr> {
+pub(crate) async fn resolve_ipv4_udp(host: &str) -> Vec<std::net::Ipv4Addr> {
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
         return vec![ip];
     }
@@ -3903,6 +3903,25 @@ pub(crate) async fn fetch_url_limited(
     max_redirects: usize,
     max_bytes: usize,
 ) -> Result<String, String> {
+    fetch_url_with_headers(url, max_redirects, max_bytes, &[]).await
+}
+
+/// `fetch_url_limited` with extra request headers. The headers go only to the first host:
+/// a redirect to another host is refused while any are set (no credentials leak).
+pub(crate) async fn fetch_url_with_headers(
+    url: &str,
+    max_redirects: usize,
+    max_bytes: usize,
+    extra: &[(&str, &str)],
+) -> Result<String, String> {
+    let mut extra_hdrs = String::new();
+    for (k, v) in extra {
+        if k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n']) {
+            return Err("invalid request header".to_string());
+        }
+        extra_hdrs.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    let first_host = parse_http_url(url)?.1;
     // Headers + chunk framing on top of the body cap.
     let read_cap = (max_bytes as u64).saturating_add(256 * 1024);
     let mut current = url.to_string();
@@ -3914,9 +3933,12 @@ pub(crate) async fn fetch_url_limited(
             format!("{}:{}", host, port)
         };
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ihateadsd/0.1\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
-            path, host_hdr
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ihateadsd/0.1\r\nAccept-Encoding: gzip\r\n{}Connection: close\r\n\r\n",
+            path, host_hdr, extra_hdrs
         );
+        if !extra.is_empty() && !host.eq_ignore_ascii_case(&first_host) {
+            return Err(format!("refusing redirect to another host: {}", host));
+        }
 
         let raw = tokio::time::timeout(Duration::from_secs(25), async {
             let tcp = connect_prefer_ipv4(&host, port).await?;
@@ -4568,7 +4590,7 @@ async fn fetch_list_to_tmp(
 }
 
 /// Resolve a `Location` header against the current request URL, keeping the port.
-fn resolve_redirect(is_https: bool, host: &str, port: u16, path: &str, loc: &str) -> Result<String, String> {
+pub(crate) fn resolve_redirect(is_https: bool, host: &str, port: u16, path: &str, loc: &str) -> Result<String, String> {
     let loc = loc.trim();
     if loc.is_empty() {
         return Err("empty redirect Location".to_string());
@@ -4601,7 +4623,7 @@ fn resolve_redirect(is_https: bool, host: &str, port: u16, path: &str, loc: &str
     Ok(format!("{}://{}{}{}", scheme, authority, dir, loc))
 }
 
-fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
+pub(crate) fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
     let (is_https, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
         (true, r, 443u16)
     } else if let Some(r) = url.strip_prefix("http://") {

@@ -332,6 +332,8 @@ fn max_body_for(method: &str, path: &str) -> usize {
         | ("POST", "/api/proxy/profiles")
         | ("POST", "/api/certs/preview")
         | ("POST", "/api/certs/install") => MAX_REQUEST_BYTES,
+        // Userscript values restored from a backup (each script's store is capped at 4 MB).
+        ("POST", "/api/userscripts/values") => 8 * 1024 * 1024,
         _ => MAX_SMALL_BODY_BYTES,
     }
 }
@@ -504,6 +506,7 @@ async fn handle_connection(
             let cfg = config.read().await.clone();
             let ca_installed = crate::config::data_dir().join("ca.pem").exists();
             let wg_supported = crate::proxy::is_wg_supported().await;
+            let wg_on = cfg.proxy.enabled && cfg.proxy.protocol.eq_ignore_ascii_case("wireguard");
             let proxy_active = if !cfg.proxy.enabled {
                 false
             } else if cfg.proxy.protocol.eq_ignore_ascii_case("wireguard") {
@@ -553,6 +556,9 @@ async fn handle_connection(
                     "enabled": cfg.proxy.enabled,
                     "protocol": cfg.proxy.protocol,
                     "active": proxy_active,
+                    "no_response": wg_on && crate::proxy::wg_stalled_secs() >= crate::proxy::WG_STALL_SECS,
+                    "nord_repicks": crate::proxy::nord_repicks(),
+                    "nord_gave_up": crate::proxy::nord_gave_up(),
                     "wg_supported": wg_supported,
                     "active_proxy_id": cfg.active_proxy_id,
                     "kill_switch": cfg.proxy.kill_switch,
@@ -738,6 +744,9 @@ async fn handle_connection(
                         }
                     };
                     stats.set_logging_enabled(updated.query_logging_enabled);
+                    if val.get("userscripts").is_some() {
+                        crate::userscripts::prune_removed(&updated.userscripts);
+                    }
                     if val.get("userscripts").is_some()
                         && crate::userscripts::any_missing(&updated.userscripts)
                     {
@@ -975,6 +984,61 @@ async fn handle_connection(
                 write_json(&mut stream, 500, &json!({ "ok": false, "error": e })).await?;
             }
         },
+        // Recent userscript errors (in memory), shown in Site Scripts -> script options.
+        ("GET", "/api/userscripts/errors") => {
+            write_json(&mut stream, 200, &json!({ "ok": true, "errors": crate::us_errors::snapshot() })).await?;
+        }
+        // Header of each downloaded script (sites, @grant, @connect, version) for the WebUI.
+        ("GET", "/api/userscripts/meta") => {
+            let mut out = serde_json::Map::new();
+            for (id, m) in crate::userscripts::cached_metas() {
+                out.insert(id, crate::https::userscript_meta_json(&m));
+            }
+            write_json(&mut stream, 200, &json!({ "ok": true, "meta": out })).await?;
+        }
+        // Saved values (GM_setValue) of every installed script, for the settings backup.
+        ("GET", "/api/userscripts/values") => {
+            let ids: Vec<String> = config.read().await.userscripts.iter().map(|u| u.id.clone()).collect();
+            let mut out = serde_json::Map::new();
+            for id in ids {
+                if crate::userscripts::safe_id(&id).is_none() {
+                    continue;
+                }
+                let m = crate::gm_values::get_map(&id);
+                if !m.is_empty() {
+                    out.insert(id, serde_json::Value::Object(m));
+                }
+            }
+            write_json(&mut stream, 200, &json!({ "ok": true, "values": out })).await?;
+        }
+        // Restore saved values from a backup: merged into each script's store.
+        ("POST", "/api/userscripts/values") => {
+            let parsed = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(body);
+            match parsed {
+                Err(_) => write_json(&mut stream, 400, &json!({ "ok": false, "error": "invalid JSON body" })).await?,
+                Ok(map) => {
+                    let mut restored = 0usize;
+                    let mut errors = Vec::new();
+                    for (id, v) in map {
+                        let (Some(id), serde_json::Value::Object(set)) = (crate::userscripts::safe_id(&id), v) else {
+                            continue;
+                        };
+                        match crate::gm_values::apply(&crate::gm_values::Update { id: id.clone(), set, del: vec![] }) {
+                            Ok(()) => restored += 1,
+                            Err(e) => errors.push(format!("{}: {}", id, e)),
+                        }
+                    }
+                    write_json(&mut stream, 200, &json!({ "ok": errors.is_empty(), "restored": restored, "errors": errors })).await?;
+                }
+            }
+        }
+        ("POST", "/api/userscripts/errors/clear") => {
+            let id = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(|s| s.to_string()));
+            crate::us_errors::clear(id.as_deref());
+            write_json(&mut stream, 200, &json!({ "ok": true })).await?;
+        }
         // v1.0.127: Settings -> Certificates (custom CAs + user-certificate trust).
         ("GET", "/api/certs") => {
             let payload = {
@@ -1257,6 +1321,87 @@ async fn handle_connection(
         }
         ("POST", "/api/proxy/public/refresh") => {
             let res = crate::proxy::refresh_public_proxy(&config).await;
+            write_json(&mut stream, 200, &res).await?;
+        }
+        ("GET", "/api/proxy/nordvpn/countries") => {
+            let res = match crate::nordvpn::countries().await {
+                Ok(list) => json!({
+                    "ok": true,
+                    "token_page": crate::nordvpn::TOKEN_PAGE,
+                    "countries": list.iter().map(|c| json!({ "id": c.id, "code": c.code, "name": c.name })).collect::<Vec<_>>(),
+                }),
+                Err(e) => json!({ "ok": false, "error": e, "token_page": crate::nordvpn::TOKEN_PAGE }),
+            };
+            write_json(&mut stream, 200, &res).await?;
+        }
+        // NordVPN: the access token is used once (login) to read the account's NordLynx key;
+        // only that key is kept (root-only file). Connect picks a fresh server each time.
+        ("GET", "/api/proxy/nordvpn/status") => {
+            write_json(
+                &mut stream,
+                200,
+                &json!({ "ok": true, "signed_in": crate::nordvpn::saved_key().is_some(), "token_page": crate::nordvpn::TOKEN_PAGE }),
+            )
+            .await?;
+        }
+        ("POST", "/api/proxy/nordvpn/login") => {
+            let val: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+            let token = val.get("token").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
+            let res = match crate::nordvpn::private_key(&token).await {
+                Err(e) => json!({ "ok": false, "error": e }),
+                Ok(key) => match crate::nordvpn::save_key(&key) {
+                    Ok(()) => json!({ "ok": true, "signed_in": true }),
+                    Err(e) => json!({ "ok": false, "error": e }),
+                },
+            };
+            write_json(&mut stream, 200, &res).await?;
+        }
+        ("POST", "/api/proxy/nordvpn/logout") => {
+            // Sign out removes every copy of the key: the key file, the NordVPN profile, the
+            // live tunnel config, the config backup and the tunnel file.
+            let key = crate::nordvpn::saved_key().unwrap_or_default();
+            crate::nordvpn::forget_key();
+            let (was_live, proxy_now, cfg_now) = {
+                let mut cfg = config.write().await;
+                let live = crate::nordvpn::scrub_config(&mut cfg, &key);
+                // Twice: the first save moves the old config (with the key) to the backup,
+                // the second replaces that backup with the clean one.
+                let _ = cfg.save();
+                let _ = cfg.save();
+                (live, cfg.proxy.clone(), cfg.clone())
+            };
+            if was_live {
+                let _ = crate::proxy::sync_wireguard(&proxy_now).await;
+            }
+            let wg_file = crate::proxy::wg_config_path();
+            let stale = key.is_empty()
+                || std::fs::read_to_string(&wg_file).map(|t| t.contains(&key)).unwrap_or(false);
+            if stale && !crate::proxy::is_wg_active() {
+                let _ = std::fs::remove_file(&wg_file);
+            }
+            write_json(&mut stream, 200, &json!({ "ok": true, "signed_in": false, "config": cfg_now })).await?;
+        }
+        ("POST", "/api/proxy/nordvpn/connect") => {
+            let val: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+            let country_id = val
+                .get("country_id")
+                .and_then(|c| c.as_u64())
+                .and_then(|c| u32::try_from(c).ok())
+                .filter(|c| *c > 0);
+            let res = match crate::nordvpn::saved_key() {
+                None => json!({ "ok": false, "error": "not signed in" }),
+                Some(key) => match crate::nordvpn::best_server(country_id).await {
+                    Err(e) => json!({ "ok": false, "error": e }),
+                    Ok(srv) => json!({
+                        "ok": true,
+                        "wg_config": crate::nordvpn::wg_config(&key, &srv),
+                        "name": format!("NordVPN {}", srv.country).trim().to_string(),
+                        "country": srv.country,
+                        "country_code": srv.country_code,
+                        "server": srv.hostname,
+                    }),
+                },
+            };
             write_json(&mut stream, 200, &res).await?;
         }
         ("POST", "/api/proxy/test") => {
@@ -1755,7 +1900,7 @@ fn custom_rule_domain(rule: &str) -> Option<String> {
 }
 
 /// Minimal %XX decoder for query-string values.
-fn url_decode(s: &str) -> String {
+pub(crate) fn url_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

@@ -1623,6 +1623,365 @@ impl ParsedHeaders {
     }
 }
 
+/// `POST /__ihateads_us__/xhr`: a remote UserScript's cross-origin request (see `gm_xhr`).
+/// Returns whether the connection must close.
+async fn us_xhr_endpoint<C>(
+    client: &mut ConnBuf<C>,
+    req: &ParsedHeaders,
+    domain: &str,
+    config: &SharedConfig,
+) -> std::io::Result<bool>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let req_close = req.wants_close();
+    let send_json = |status: &str, msg: &str| {
+        let body = serde_json::json!({ "ok": false, "error": msg }).to_string();
+        format!(
+            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+            status,
+            body.len(),
+            body
+        )
+    };
+    // Same-origin page requests only (a fetch from the page always sends Origin on POST).
+    let origin_ok = match req.get("origin") {
+        Some(o) => {
+            let o = o.trim().trim_end_matches('/').to_ascii_lowercase();
+            o == format!("https://{}", domain.to_ascii_lowercase())
+        }
+        None => false,
+    } && req
+        .get("sec-fetch-site")
+        .map(|v| v.trim().eq_ignore_ascii_case("same-origin"))
+        .unwrap_or(true);
+    let req_content_len = req.content_length().unwrap_or(0);
+    if !origin_ok || req.is_chunked() || req_content_len > crate::gm_xhr::MAX_REQ_BYTES {
+        let resp = send_json(
+            if origin_ok { "413 Payload Too Large" } else { "403 Forbidden" },
+            if origin_ok { "payload too large" } else { "forbidden" },
+        );
+        client.inner.write_all(resp.as_bytes()).await?;
+        client.inner.flush().await?;
+        return Ok(true);
+    }
+    let body_bytes = if req_content_len > 0 {
+        client.read_exact_vec(req_content_len).await?
+    } else {
+        Vec::new()
+    };
+    let parsed = serde_json::from_slice::<crate::gm_xhr::XhrReq>(&body_bytes);
+    let ua = req.get("user-agent").map(|s| s.to_string());
+    let resp: Vec<u8> = match parsed {
+        Err(_) => send_json("400 Bad Request", "invalid JSON body").into_bytes(),
+        Ok(xr) => {
+            let connects = {
+                let cfg = config.read().await;
+                let runs_here = matching_userscripts(&cfg.userscripts, domain)
+                    .iter()
+                    .any(|s| s.id == xr.id);
+                if runs_here {
+                    crate::userscripts::cached_connects(&xr.id)
+                } else {
+                    None
+                }
+            };
+            match connects {
+                None => send_json("403 Forbidden", "script does not run on this site").into_bytes(),
+                Some(c) => match crate::gm_xhr::perform(&xr, domain, &c, ua.as_deref()).await {
+                    Err(e) => send_json("502 Bad Gateway", &e).into_bytes(),
+                    Ok(r) => {
+                        let clean = |v: &str| -> String {
+                            v.chars().filter(|c| (' '..='~').contains(c)).take(2048).collect()
+                        };
+                        let mut head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Iha-Status: {}\r\nX-Iha-Status-Text: {}\r\nX-Iha-Final-Url: {}\r\nX-Iha-Headers: {}\r\nConnection: {}\r\n\r\n",
+                            r.body.len(),
+                            r.status,
+                            clean(&r.status_text),
+                            clean(&r.final_url),
+                            crate::gm_xhr::headers_b64(&r.headers),
+                            if req_close { "close" } else { "keep-alive" }
+                        )
+                        .into_bytes();
+                        head.extend_from_slice(&r.body);
+                        head
+                    }
+                },
+            }
+        }
+    };
+    let closes = req_close || !resp.starts_with(b"HTTP/1.1 200");
+    client.inner.write_all(&resp).await?;
+    client.inner.flush().await?;
+    Ok(closes)
+}
+
+/// `GET|POST /__ihateads_us__/kv`: a remote UserScript's shared values (see `gm_values`).
+/// Returns whether the connection must close.
+/// A userscript endpoint request comes from the page itself (same origin, fetch/XHR).
+fn us_endpoint_same_origin(req: &ParsedHeaders, domain: &str, method: &str) -> bool {
+    let page_origin = format!("https://{}", domain.to_ascii_lowercase());
+    req.get("sec-fetch-site")
+        .map(|v| v.trim().eq_ignore_ascii_case("same-origin"))
+        .unwrap_or(true)
+        && req
+            .get("origin")
+            .map(|o| o.trim().trim_end_matches('/').eq_ignore_ascii_case(&page_origin))
+            .unwrap_or(!method.eq_ignore_ascii_case("POST"))
+        && req
+            .get("sec-fetch-dest")
+            .map(|v| v.trim().eq_ignore_ascii_case("empty"))
+            .unwrap_or(true)
+}
+
+/// `POST /__ihateads_us__/dl`: `GM_download` saves a file in the Download folder.
+async fn us_dl_endpoint<C>(
+    client: &mut ConnBuf<C>,
+    req: &ParsedHeaders,
+    domain: &str,
+    method: &str,
+    config: &SharedConfig,
+) -> std::io::Result<bool>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let n = req.content_length().unwrap_or(0);
+    let origin_ok = req
+        .get("origin")
+        .map(|o| o.trim().trim_end_matches('/').eq_ignore_ascii_case(&format!("https://{}", domain)))
+        .unwrap_or(false)
+        && us_endpoint_same_origin(req, domain, method);
+    let (status, body): (&str, serde_json::Value) = if !method.eq_ignore_ascii_case("POST") {
+        ("405 Method Not Allowed", serde_json::json!({"ok": false, "error": "method"}))
+    } else if !origin_ok {
+        ("403 Forbidden", serde_json::json!({"ok": false, "error": "forbidden"}))
+    } else if req.is_chunked() || n > 64 * 1024 {
+        ("413 Payload Too Large", serde_json::json!({"ok": false, "error": "payload too large"}))
+    } else {
+        let bytes = if n > 0 { client.read_exact_vec(n).await? } else { Vec::new() };
+        match serde_json::from_slice::<crate::us_download::DlReq>(&bytes) {
+            Err(_) => ("400 Bad Request", serde_json::json!({"ok": false, "error": "invalid JSON body"})),
+            Ok(dr) => {
+                let connects = {
+                    let cfg = config.read().await;
+                    let runs_here = matching_userscripts(&cfg.userscripts, domain).iter().any(|s| s.id == dr.id);
+                    if runs_here && crate::userscripts::cached_can_download(&dr.id) {
+                        crate::userscripts::cached_connects(&dr.id)
+                    } else {
+                        None
+                    }
+                };
+                match connects {
+                    None => ("403 Forbidden", serde_json::json!({"ok": false, "error": "script may not download here"})),
+                    Some(mut c) => {
+                        // The page's own host is always allowed, as for a browser download.
+                        c.push("self".into());
+                        let ua = req.get("user-agent").map(|s| s.to_string());
+                        match crate::us_download::save(&dr, domain, &c, ua.as_deref()).await {
+                            Ok((name, bytes)) => ("200 OK", serde_json::json!({"ok": true, "name": name, "bytes": bytes})),
+                            Err(e) => ("502 Bad Gateway", serde_json::json!({"ok": false, "error": e})),
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let body = body.to_string();
+    let resp = format!(
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{}",
+        status,
+        body.len(),
+        body
+    );
+    client.inner.write_all(resp.as_bytes()).await?;
+    client.inner.flush().await?;
+    Ok(true)
+}
+
+/// `POST /__ihateads_us__/inspect` (script store pages): what a `.user.js` asks for, shown by
+/// the in-page installer before the user installs it (sites, `@grant`, `@connect`, libraries).
+async fn us_inspect_endpoint<C>(
+    client: &mut ConnBuf<C>,
+    req: &ParsedHeaders,
+    domain: &str,
+    method: &str,
+) -> std::io::Result<bool>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    #[derive(serde::Deserialize)]
+    struct InspectReq {
+        url: String,
+    }
+    let n = req.content_length().unwrap_or(0);
+    let (status, body): (&str, serde_json::Value) = if !method.eq_ignore_ascii_case("POST")
+        || !us_endpoint_same_origin(req, domain, method)
+    {
+        ("403 Forbidden", serde_json::json!({"ok": false, "error": "forbidden"}))
+    } else if req.is_chunked() || n > 4096 {
+        ("413 Payload Too Large", serde_json::json!({"ok": false, "error": "payload too large"}))
+    } else {
+        let bytes = if n > 0 { client.read_exact_vec(n).await? } else { Vec::new() };
+        match serde_json::from_slice::<InspectReq>(&bytes)
+            .map_err(|_| "invalid JSON body".to_string())
+            .and_then(|r| validate_userscript_install_url(&r.url).map_err(|e| e.to_string()))
+        {
+            Err(e) => ("400 Bad Request", serde_json::json!({"ok": false, "error": e})),
+            Ok(url) => match crate::filter::fetch_url_limited(&url, 5, 4 * 1024 * 1024).await {
+                Ok(src) if src.contains("==UserScript==") => {
+                    let m = crate::userscripts::parse_meta(&src);
+                    ("200 OK", userscript_meta_json(&m))
+                }
+                Ok(_) => ("422 Unprocessable Entity", serde_json::json!({"ok": false, "error": "not a userscript"})),
+                Err(e) => ("502 Bad Gateway", serde_json::json!({"ok": false, "error": e})),
+            },
+        }
+    };
+    let body = body.to_string();
+    let resp = format!(
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{}",
+        status,
+        body.len(),
+        body
+    );
+    client.inner.write_all(resp.as_bytes()).await?;
+    client.inner.flush().await?;
+    Ok(true)
+}
+
+/// The parts of a script header the WebUI and the installer show.
+pub fn userscript_meta_json(m: &crate::userscripts::Meta) -> serde_json::Value {
+    let sites: Vec<&String> = m.matches.iter().chain(m.includes.iter()).collect();
+    serde_json::json!({
+        "ok": true,
+        "name": m.name,
+        "version": m.version,
+        "author": m.author,
+        "description": m.description,
+        "sites": sites,
+        "excludes": m.excludes.iter().chain(m.exclude_matches.iter()).collect::<Vec<_>>(),
+        "grants": m.grants,
+        "connects": m.connects,
+        "requires": m.requires,
+        "run_at": m.run_at,
+        "update_url": m.update_url,
+    })
+}
+
+/// `POST /__ihateads_us__/err`: a userscript reports an error (kept in memory for the WebUI).
+async fn us_err_endpoint<C>(
+    client: &mut ConnBuf<C>,
+    req: &ParsedHeaders,
+    domain: &str,
+    method: &str,
+) -> std::io::Result<bool>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let n = req.content_length().unwrap_or(0);
+    let status = if !method.eq_ignore_ascii_case("POST") {
+        "405 Method Not Allowed"
+    } else if !us_endpoint_same_origin(req, domain, method) {
+        "403 Forbidden"
+    } else if req.is_chunked() || n > crate::us_errors::MAX_BODY {
+        "413 Payload Too Large"
+    } else {
+        let bytes = if n > 0 { client.read_exact_vec(n).await? } else { Vec::new() };
+        match serde_json::from_slice::<crate::us_errors::Report>(&bytes) {
+            Ok(r) => match crate::userscripts::safe_id(&r.id) {
+                Some(id) if crate::userscripts::cached_version(&id).is_some() => {
+                    crate::us_errors::record(&id, domain, &r.message, crate::stats::unix_now());
+                    "204 No Content"
+                }
+                _ => "403 Forbidden",
+            },
+            Err(_) => "400 Bad Request",
+        }
+    };
+    let closes = req.wants_close() || !status.starts_with("204");
+    let resp = format!(
+        "HTTP/1.1 {}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: {}\r\n\r\n",
+        status,
+        if closes { "close" } else { "keep-alive" }
+    );
+    client.inner.write_all(resp.as_bytes()).await?;
+    client.inner.flush().await?;
+    Ok(closes)
+}
+
+async fn us_kv_endpoint<C>(
+    client: &mut ConnBuf<C>,
+    req: &ParsedHeaders,
+    domain: &str,
+    method: &str,
+    target: &str,
+    config: &SharedConfig,
+) -> std::io::Result<bool>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let is_get = method.eq_ignore_ascii_case("GET");
+    let req_close = req.wants_close();
+    let same_site = us_endpoint_same_origin(req, domain, method);
+    let runs_here = |cfg: &crate::config::Config, id: &str| {
+        crate::userscripts::safe_id(id).is_some()
+            && matching_userscripts(&cfg.userscripts, domain).iter().any(|s| s.id == id)
+    };
+    let (status, body): (&str, String) = if !same_site {
+        ("403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}".into())
+    } else if is_get {
+        let id = target
+            .split_once('?')
+            .map(|(_, q)| q)
+            .unwrap_or("")
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("id="))
+            .map(|v| v.replace("%2D", "-").replace("%5F", "_"))
+            .unwrap_or_default();
+        let ok = { let cfg = config.read().await; runs_here(&cfg, &id) };
+        if ok {
+            ("200 OK", crate::gm_values::get_json(&id))
+        } else {
+            ("403 Forbidden", "{\"ok\":false,\"error\":\"script does not run on this site\"}".into())
+        }
+    } else if method.eq_ignore_ascii_case("POST") {
+        let n = req.content_length().unwrap_or(0);
+        if req.is_chunked() || n > crate::gm_values::MAX_UPDATE_BYTES {
+            ("413 Payload Too Large", "{\"ok\":false,\"error\":\"payload too large\"}".into())
+        } else {
+            let bytes = if n > 0 { client.read_exact_vec(n).await? } else { Vec::new() };
+            match serde_json::from_slice::<crate::gm_values::Update>(&bytes) {
+                Err(_) => ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid JSON body\"}".into()),
+                Ok(up) => {
+                    let ok = { let cfg = config.read().await; runs_here(&cfg, &up.id) };
+                    if !ok {
+                        ("403 Forbidden", "{\"ok\":false,\"error\":\"script does not run on this site\"}".into())
+                    } else {
+                        match crate::gm_values::apply(&up) {
+                            Ok(()) => ("200 OK", "{\"ok\":true}".into()),
+                            Err(e) => ("507 Insufficient Storage", serde_json::json!({"ok": false, "error": e}).to_string()),
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        ("405 Method Not Allowed", "{\"ok\":false}".into())
+    };
+    let closes = req_close || !status.starts_with("200") && !is_get;
+    let resp = format!(
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: {}\r\n\r\n{}",
+        status,
+        body.len(),
+        if closes { "close" } else { "keep-alive" },
+        body
+    );
+    client.inner.write_all(resp.as_bytes()).await?;
+    client.inner.flush().await?;
+    Ok(closes)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn proxy_http1<C, U>(
     client: &mut ConnBuf<C>,
@@ -1726,6 +2085,10 @@ where
             None => wants_html,
         };
         let match_html_scripts = is_get && !is_range && !is_media && wants_html && is_document_request;
+        let is_frame_request = req
+            .get("sec-fetch-dest")
+            .map(|d| d.trim().eq_ignore_ascii_case("iframe") || d.trim().eq_ignore_ascii_case("frame"))
+            .unwrap_or(false);
 
         let is_yt = !domain.is_empty() && is_youtube_domain(&domain);
         let is_reddit = !domain.is_empty() && is_reddit_domain(&domain);
@@ -1737,6 +2100,7 @@ where
             element_picker_enabled,
             collapse_empty_ads,
             fb_desktop_ua,
+            us_desktop,
             mut matched_scripts,
         ) = {
             let cfg = config.read().await;
@@ -1747,6 +2111,11 @@ where
                         (!is_yt && !is_reddit)
                             || (s.id != "adguard-extra" && s.id != "adguard-popup-blocker")
                     })
+                    // Only pages the script can run on get its `<script src>` (the in-page
+                    // guard still has the final word).
+                    .filter(|s| userscript_may_run(s, &full_url))
+                    // `@noframes` scripts are not added to iframe documents.
+                    .filter(|s| !(is_frame_request && userscript_noframes(s)))
                     .cloned()
                     .collect::<Vec<_>>()
             } else {
@@ -1755,6 +2124,9 @@ where
             let fb_ua = cfg.enabled
                 && !domain.is_empty()
                 && should_rewrite_fb_desktop_ua(&domain, &target, &cfg.userscripts);
+            let us_desktop = cfg.enabled
+                && !domain.is_empty()
+                && userscript_desktop_site(&cfg.userscripts, &domain);
             (
                 cfg.enabled,
                 cfg.anti_adblock_enabled,
@@ -1763,6 +2135,7 @@ where
                 cfg.element_picker_enabled,
                 cfg.collapse_empty_ads,
                 fb_ua,
+                us_desktop,
                 matched,
             )
         };
@@ -1774,6 +2147,47 @@ where
             && !is_youtube_domain(referer_host)
             && !is_reddit
             && !is_reddit_domain(referer_host);
+
+        // Same-origin virtual endpoint for a remote UserScript's shared values (GM_getValue /
+        // GM_setValue), answered only on sites where that script runs.
+        if enabled
+            && !domain.is_empty()
+            && (target == crate::gm_values::KV_PATH
+                || target.starts_with(&format!("{}?", crate::gm_values::KV_PATH)))
+        {
+            if Box::pin(us_kv_endpoint(client, &req, &domain, &method, &target, config)).await? {
+                return Ok(());
+            }
+            continue;
+        }
+
+        // Store pages: what a script asks for, shown before it is installed.
+        if enabled
+            && !domain.is_empty()
+            && is_userscript_store_domain(&domain)
+            && target == "/__ihateads_us__/inspect"
+        {
+            if Box::pin(us_inspect_endpoint(client, &req, &domain, &method)).await? {
+                return Ok(());
+            }
+            continue;
+        }
+
+        // Same-origin endpoint where `GM_download` saves a file in the Download folder.
+        if enabled && !domain.is_empty() && target == crate::us_download::DL_PATH {
+            if Box::pin(us_dl_endpoint(client, &req, &domain, &method, config)).await? {
+                return Ok(());
+            }
+            continue;
+        }
+
+        // Same-origin endpoint where a remote UserScript reports its errors (WebUI error log).
+        if enabled && !domain.is_empty() && target == crate::us_errors::ERR_PATH {
+            if Box::pin(us_err_endpoint(client, &req, &domain, &method)).await? {
+                return Ok(());
+            }
+            continue;
+        }
 
         // Same-origin virtual endpoint serving cached remote UserScripts.
         if (is_get || is_head) && target.starts_with(crate::userscripts::VIRTUAL_PREFIX) {
@@ -1900,6 +2314,47 @@ where
             continue;
         }
 
+        // Opening a `.user.js` link on a script store shows an install page instead of raw code.
+        if enabled
+            && !domain.is_empty()
+            && is_get
+            && req
+                .get("sec-fetch-dest")
+                .map(|d| d.trim().eq_ignore_ascii_case("document"))
+                .unwrap_or(false)
+        {
+            if let Some(page) = build_userscript_install_page(&domain, &target) {
+                let req_close = req.wants_close();
+                let conn_hdr = if req_close { "close" } else { "keep-alive" };
+                let mut resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'\r\nX-Content-Type-Options: nosniff\r\nConnection: {}\r\n\r\n",
+                    page.len(),
+                    conn_hdr
+                )
+                .into_bytes();
+                resp.extend_from_slice(page.as_bytes());
+                client.inner.write_all(&resp).await?;
+                client.inner.flush().await?;
+                if req_close {
+                    return Ok(());
+                }
+                continue;
+            }
+        }
+
+        // Same-origin virtual endpoint for GM_xmlhttpRequest of remote UserScripts: the daemon
+        // makes the script's cross-origin request, only to its `@connect` hosts, without cookies.
+        if enabled
+            && !domain.is_empty()
+            && method.eq_ignore_ascii_case("POST")
+            && target == crate::gm_xhr::XHR_PATH
+        {
+            if Box::pin(us_xhr_endpoint(client, &req, &domain, config)).await? {
+                return Ok(());
+            }
+            continue;
+        }
+
         // Same-origin virtual endpoint for In-Browser 1-Click UserScript Installer.
         if enabled
             && !domain.is_empty()
@@ -1998,6 +2453,7 @@ where
                                     source,
                                     version: String::new(),
                                     updated: 0,
+                                    ..Default::default()
                                 });
                                 let _ = cfg.save();
                                 new_id = Some(id);
@@ -2183,7 +2639,7 @@ where
 
         // Force Desktop Chrome UA on Facebook /messages, /t/, and messenger.com when
         // facebook-web-clean is enabled so Meta serves the web inbox instead of app-nag redirect.
-        if fb_desktop_ua {
+        if fb_desktop_ua || us_desktop {
             apply_desktop_ua_headers(&mut req.headers);
         }
 
@@ -2213,7 +2669,9 @@ where
         } else {
             None
         };
+        let us_desktop_page = us_desktop && inject_candidate;
         let other_payload = has_userscripts
+            || us_desktop_page
             || web_page.is_some()
             || eff_anti_adblock
             || privacy_shield_enabled
@@ -2443,6 +2901,7 @@ where
                             || eff_collapse
                             || is_us_store
                             || has_userscripts
+                            || us_desktop_page
                             || web_page.as_ref().is_some_and(|w| w.scripts));
                     let has_styles =
                         styles_ok && (pipe_css.is_some() || eff_picker || web_page.is_some());
@@ -2455,6 +2914,7 @@ where
                         filter: filter.clone(),
                         strip_scripts: enabled,
                         collapse: eff_collapse && scripts_ok,
+                        desktop: us_desktop_page && scripts_ok,
                         css: pipe_css,
                         anti_adblock: enabled && eff_anti_adblock && scripts_ok,
                         privacy_shield: enabled && privacy_shield_enabled && scripts_ok,
@@ -2482,6 +2942,9 @@ where
                                 has_scripts,
                                 has_styles,
                             );
+                            if has_userscripts && scripts_ok {
+                                apply_userscript_csp(&mut resp_hdrs.headers);
+                            }
                             resp_hdrs.headers.retain(|(k, _)| {
                                 !k.eq_ignore_ascii_case("content-length")
                                     && !k.eq_ignore_ascii_case("transfer-encoding")
@@ -3489,6 +3952,47 @@ pub fn strip_tracking_params_from_target(target: &str) -> String {
     out
 }
 
+/// The daemon's own check of a remote script's `@match` / `@include` / `@exclude` for a
+/// page URL. Scripts with inline code (no patterns) and scripts not downloaded yet pass.
+pub fn userscript_may_run(s: &UserScript, url: &str) -> bool {
+    if !crate::userscripts::is_remote(s) {
+        return true;
+    }
+    match crate::userscripts::cached_rule(&s.id) {
+        Some(r) => r.may_run(url, s.mobile_hosts),
+        None => true,
+    }
+}
+
+/// A remote script declared `@noframes`.
+pub fn userscript_noframes(s: &UserScript) -> bool {
+    crate::userscripts::is_remote(s)
+        && crate::userscripts::cached_rule(&s.id).map(|r| r.noframes).unwrap_or(false)
+}
+
+/// True when an enabled script in desktop mode names this host: its sites load as the
+/// desktop site. Scripts that run on all sites never switch every site.
+pub fn userscript_desktop_site(scripts: &[UserScript], domain: &str) -> bool {
+    let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    scripts.iter().any(|s| {
+        s.enabled
+            && s.desktop_mode
+            && if crate::userscripts::is_remote(s) {
+                crate::userscripts::cached_rule(&s.id)
+                    .map(|r| r.names_host(&norm, s.mobile_hosts))
+                    .unwrap_or(false)
+            } else {
+                s.domains
+                    .iter()
+                    .any(|p| p.trim() != "*" && userscript_domain_matches(&norm, p))
+            }
+    })
+}
+
+/// Page scripts on a desktop-mode site see a desktop browser, matching the desktop
+/// `User-Agent` the site's requests carry.
+const DESKTOP_NAV_SCRIPTLET: &str = "<script data-ihateads=\"desktop\">(function(){try{var ua=\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\";var P=Navigator.prototype;function d(o,k,v){try{Object.defineProperty(o,k,{get:function(){return v},configurable:true})}catch(e){}}d(P,'userAgent',ua);d(P,'appVersion',ua.slice(8));d(P,'platform','Linux x86_64');var u=navigator.userAgentData;if(u){var b=u.brands;d(P,'userAgentData',{brands:b,mobile:false,platform:'Linux',getHighEntropyValues:function(h){return u.getHighEntropyValues(h).then(function(r){r.mobile=false;r.platform='Linux';return r})},toJSON:function(){return{brands:b,mobile:false,platform:'Linux'}}})}}catch(e){}})();</script>";
+
 /// Returns enabled `UserScript` entries matching `domain`.
 pub fn matching_userscripts<'a>(scripts: &'a [UserScript], domain: &str) -> Vec<&'a UserScript> {
     let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -3505,6 +4009,10 @@ pub fn matching_userscripts<'a>(scripts: &'a [UserScript], domain: &str) -> Vec<
                     !s.code.trim().is_empty()
                 })
                 && s.domains.iter().any(|pat| userscript_domain_matches(&norm, pat))
+                && !s
+                    .disabled_sites
+                    .iter()
+                    .any(|pat| pat.trim() != "*" && userscript_domain_matches(&norm, pat))
         })
         .collect()
 }
@@ -3826,6 +4334,56 @@ fn csp_add_nonce_to_policy(policy: &str, nonce: &str, scripts: bool, styles: boo
         changed = true;
     }
     changed.then(|| directives.join("; "))
+}
+
+/// What remote userscripts need from a page's CSP, added (never removed) only on pages that
+/// get a userscript: `'self'` for `connect-src` (their same-origin `/__ihateads_us__/` value,
+/// cross-site request and error endpoints), and the `ihateads-us` Trusted Types policy name
+/// (used by `GM_addElement`). `'none'` directives are left alone.
+fn csp_add_userscript_needs(policy: &str) -> Option<String> {
+    let mut directives: Vec<String> = policy
+        .split(';')
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .collect();
+    let has_tok = |d: &str, t: &str| d.split_whitespace().skip(1).any(|x| x.eq_ignore_ascii_case(t));
+    let open_all = |d: &str| d.split_whitespace().skip(1).any(|x| x == "*" || x.eq_ignore_ascii_case("https:"));
+    let mut changed = false;
+    if let Some(i) = directives.iter().position(|d| csp_directive_name(d) == "connect-src") {
+        let d = directives[i].clone();
+        if !csp_directive_is_none(&d) && !has_tok(&d, "'self'") && !open_all(&d) {
+            directives[i] = format!("{} 'self'", d);
+            changed = true;
+        }
+    } else if let Some(d) = directives.iter().find(|d| csp_directive_name(d) == "default-src").cloned() {
+        if !csp_directive_is_none(&d) && !has_tok(&d, "'self'") && !open_all(&d) {
+            let rest: Vec<&str> = d.split_whitespace().skip(1).collect();
+            directives.push(format!("connect-src {} 'self'", rest.join(" ")).replace("  ", " "));
+            changed = true;
+        }
+    }
+    if let Some(i) = directives.iter().position(|d| csp_directive_name(d) == "trusted-types") {
+        let d = directives[i].clone();
+        let toks: Vec<&str> = d.split_whitespace().skip(1).collect();
+        let none = toks.iter().any(|t| t.eq_ignore_ascii_case("'none'"));
+        if !none && !toks.contains(&"*") && !toks.contains(&"ihateads-us") {
+            directives[i] = format!("{} ihateads-us", d);
+            changed = true;
+        }
+    }
+    changed.then(|| directives.join("; "))
+}
+
+/// Adds `csp_add_userscript_needs` to every CSP header of a page that gets a userscript.
+pub fn apply_userscript_csp(headers: &mut [(String, String)]) {
+    for (k, v) in headers.iter_mut() {
+        if csp_header_kind(k).is_none() {
+            continue;
+        }
+        if let Some(nv) = csp_add_userscript_needs(v) {
+            *v = nv;
+        }
+    }
 }
 
 /// Applies a `CspInjectionPlan` to the response headers: every `Content-Security-Policy` and
@@ -4454,6 +5012,8 @@ struct HtmlPipelineInput {
     filter: Arc<FilterEngine>,
     strip_scripts: bool,
     collapse: bool,
+    /// Site is in desktop mode for a userscript: report a desktop browser to page scripts.
+    desktop: bool,
     css: Option<Arc<str>>,
     anti_adblock: bool,
     privacy_shield: bool,
@@ -4491,6 +5051,7 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
         filter,
         strip_scripts,
         collapse,
+        desktop,
         css,
         anti_adblock,
         privacy_shield,
@@ -4529,6 +5090,11 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
     // the original page, so the anti-adblock scriptlet's `cf-turnstile` text is irrelevant.
     let body = if collapse {
         inject_head_scriptlet_checked(&body, COLLAPSE_ADS_SCRIPTLET, csp_nonce.as_deref())
+    } else {
+        body
+    };
+    let body = if desktop {
+        inject_head_scriptlet_checked(&body, DESKTOP_NAV_SCRIPTLET, csp_nonce.as_deref())
     } else {
         body
     };
@@ -4627,6 +5193,51 @@ const SCROLL_UNLOCK_SCRIPTLET: &str = concat!(
     include_str!("scroll_unlock.js"),
     "</script>"
 );
+
+fn html_esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// Install page for a top-level visit to a `.user.js` file on a script store. `None` when the
+/// page is not one (other hosts, other files, or `ihateads=raw` to see the code).
+pub fn build_userscript_install_page(domain: &str, target: &str) -> Option<String> {
+    let host = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let store = ["greasyfork.org", "sleazyfork.org", "openuserjs.org", "scriptcat.org"]
+        .iter()
+        .any(|d| host_matches_domain(&host, d));
+    if !store || !target.starts_with('/') {
+        return None;
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    if !path.to_ascii_lowercase().ends_with(".user.js") {
+        return None;
+    }
+    if query.map(|q| q.split('&').any(|kv| kv == "ihateads=raw")).unwrap_or(false) {
+        return None;
+    }
+    let url = format!("https://{}{}", host, target);
+    let raw = match query {
+        Some(_) => format!("{}&ihateads=raw", url),
+        None => format!("{}?ihateads=raw", url),
+    };
+    let seg = path.rsplit('/').next().unwrap_or("UserScript");
+    let name = crate::api::url_decode(seg);
+    let name = name.trim_end_matches(".user.js").trim_end_matches(".User.js");
+    let name = if name.trim().is_empty() { "UserScript" } else { name.trim() };
+    let name: String = name.chars().take(120).collect();
+    let (n, u, r) = (html_esc(&name), html_esc(&url), html_esc(&raw));
+    Some(format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{n}</title><style>body{{font:16px system-ui,sans-serif;margin:0;padding:24px;background:#111;color:#eee}}h2{{font-size:20px;word-break:break-word}}a{{display:inline-block;margin:8px 8px 0 0;padding:10px 16px;border-radius:8px;text-decoration:none}}.install-link{{background:#2e7d32;color:#fff}}.raw{{color:#9cf;padding-left:0}}p{{color:#aaa;word-break:break-all;font-size:13px}}</style></head><body><header><h2>{n}</h2></header><p>{u}</p><a class=\"install-link\" href=\"{u}\">Install</a><a class=\"raw\" href=\"{r}\">View code</a>{}</body></html>",
+        USERSCRIPT_INSTALLER_SCRIPTLET
+    ))
+}
 
 /// In-Browser 1-Click UserScript Installer (source: `src/us_installer.js`).
 const USERSCRIPT_INSTALLER_SCRIPTLET: &str = concat!(
@@ -4863,6 +5474,11 @@ fn inject_html_payload_checked(
                     bundle.push_str(&id);
                     bundle.push_str(".js?v=");
                     bundle.push_str(&ver);
+                    bundle.push('.');
+                    bundle.push_str(crate::userscripts::WRAP_REV);
+                    if us.mobile_hosts {
+                        bundle.push_str("&amp;m=1");
+                    }
                     bundle.push_str("\"></script>");
                     continue;
                 }
@@ -5376,6 +5992,102 @@ mod tests {
         let e = out2.find("data-id=\"early\"").unwrap();
         let l = out2.find("data-id=\"late\"").unwrap();
         assert!(e < l && out2.ends_with("</script></body>"), "{}", out2);
+    }
+
+    #[test]
+    fn test_userscript_disabled_sites_and_meta_json() {
+        let mk = |d: Vec<&str>| UserScript {
+            id: "local-x".into(),
+            enabled: true,
+            domains: vec!["*".into()],
+            code: "1".into(),
+            disabled_sites: d.into_iter().map(String::from).collect(),
+            ..Default::default()
+        };
+        let a = vec![mk(vec![])];
+        assert_eq!(matching_userscripts(&a, "www.example.com").len(), 1);
+        let b = vec![mk(vec!["example.com"])];
+        assert!(matching_userscripts(&b, "www.example.com").is_empty());
+        assert!(matching_userscripts(&b, "example.com").is_empty());
+        assert_eq!(matching_userscripts(&b, "example.org").len(), 1);
+        // "*" in the off-list never switches a script off everywhere by accident
+        let c = vec![mk(vec!["*"])];
+        assert_eq!(matching_userscripts(&c, "example.org").len(), 1);
+        let m = crate::userscripts::parse_meta("// ==UserScript==\n// @name N\n// @match *://a.com/*\n// @include https://b.com/*\n// @grant GM_download\n// @connect api.b.com\n// ==/UserScript==\n");
+        let j = userscript_meta_json(&m);
+        assert_eq!(j["name"], "N");
+        assert_eq!(j["sites"].as_array().unwrap().len(), 2);
+        assert_eq!(j["grants"][0], "GM_download");
+        assert_eq!(j["connects"][0], "api.b.com");
+    }
+
+    #[test]
+    fn test_userscript_csp_needs() {
+        // connect-src without 'self' gets it; trusted-types allowlist gets our policy name
+        let p = "default-src 'none'; script-src 'nonce-a'; connect-src https://api.github.com; require-trusted-types-for 'script'; trusted-types github-policy";
+        let out = csp_add_userscript_needs(p).unwrap();
+        assert!(out.contains("connect-src https://api.github.com 'self'"), "{}", out);
+        assert!(out.contains("trusted-types github-policy ihateads-us"), "{}", out);
+        assert!(out.contains("default-src 'none'"));
+        // no connect-src: derived from default-src
+        let out2 = csp_add_userscript_needs("default-src https://cdn.x.com; script-src 'self'").unwrap();
+        assert!(out2.contains("connect-src https://cdn.x.com 'self'"), "{}", out2);
+        // nothing to do
+        assert!(csp_add_userscript_needs("connect-src 'self' https:; trusted-types *").is_none());
+        assert!(csp_add_userscript_needs("connect-src 'none'; trusted-types 'none'").is_none());
+        assert!(csp_add_userscript_needs("default-src 'none'").is_none());
+        let mut h = vec![("Content-Security-Policy".to_string(), "connect-src https://a.com".to_string()), ("X".to_string(), "connect-src https://a.com".to_string())];
+        apply_userscript_csp(&mut h);
+        assert_eq!(h[0].1, "connect-src https://a.com 'self'");
+        assert_eq!(h[1].1, "connect-src https://a.com");
+    }
+
+    #[test]
+    fn test_userscript_server_match_mobile_and_desktop_mode() {
+        let src = "// ==UserScript==\n// @name Spot\n// @version 2\n// @match *://open.spotify.com/*\n// @match https://www.youtube.com/watch*\n// ==/UserScript==\nwindow.__s=1;\n";
+        crate::userscripts::insert_cached_for_test("v137-spot", src);
+        let mut us = UserScript {
+            id: "v137-spot".into(),
+            name: "Spot".into(),
+            enabled: true,
+            domains: vec!["*".into()],
+            source_url: "https://example.org/spot.user.js".into(),
+            ..Default::default()
+        };
+        // daemon-side @match: only pages the script can run on
+        assert!(userscript_may_run(&us, "https://open.spotify.com/track/1"));
+        assert!(userscript_may_run(&us, "https://www.youtube.com/watch?v=1"));
+        assert!(!userscript_may_run(&us, "https://example.com/"));
+        assert!(!userscript_may_run(&us, "https://m.youtube.com/watch?v=1"));
+        assert!(!userscript_noframes(&us));
+        crate::userscripts::insert_cached_for_test("v137-nf", "// ==UserScript==\n// @noframes\n// ==/UserScript==\n1;\n");
+        let nf = UserScript { id: "v137-nf".into(), enabled: true, source_url: "https://e.org/a.user.js".into(), ..Default::default() };
+        assert!(userscript_noframes(&nf));
+        us.mobile_hosts = true;
+        assert!(userscript_may_run(&us, "https://m.youtube.com/watch?v=1"));
+        assert!(!userscript_may_run(&us, "https://m.youtube.com/feed"));
+        // tag carries m=1 so the in-page guard tests the desktop host too
+        let html = b"<html><head></head><body></body></html>";
+        let refs = vec![&us];
+        let out = String::from_utf8(inject_html_payload(html, None, false, false, &refs, None, false)).unwrap();
+        assert!(out.contains("v137-spot.js?v=2.w10&amp;m=1\""), "{}", out);
+        // desktop mode: off by default, then only for hosts the script names
+        let mut list = vec![us.clone()];
+        assert!(!userscript_desktop_site(&list, "open.spotify.com"));
+        list[0].desktop_mode = true;
+        assert!(userscript_desktop_site(&list, "open.spotify.com"));
+        assert!(userscript_desktop_site(&list, "m.youtube.com"));
+        assert!(!userscript_desktop_site(&list, "example.com"));
+        list[0].enabled = false;
+        assert!(!userscript_desktop_site(&list, "open.spotify.com"));
+        // an all-sites inline script never puts every site in desktop mode
+        let all = vec![UserScript { id: "x".into(), enabled: true, desktop_mode: true, domains: vec!["*".into()], code: "1".into(), ..Default::default() }];
+        assert!(!userscript_desktop_site(&all, "open.spotify.com"));
+        let one = vec![UserScript { id: "y".into(), enabled: true, desktop_mode: true, domains: vec!["spotify.com".into()], code: "1".into(), ..Default::default() }];
+        assert!(userscript_desktop_site(&one, "open.spotify.com"));
+        // the desktop scriptlet goes in right after <head>
+        let page = inject_head_scriptlet_checked(b"<html><head><title>t</title></head></html>", DESKTOP_NAV_SCRIPTLET, None);
+        assert!(String::from_utf8(page).unwrap().starts_with("<html><head><script data-ihateads=\"desktop\">"));
     }
 
     #[test]
@@ -6420,6 +7132,7 @@ mod tests {
             filter: filter.clone(),
             strip_scripts: true,
             collapse: false,
+            desktop: false,
             css: Some(".ad-banner { display: none; }".into()),
             anti_adblock: false,
             privacy_shield: false,
@@ -6450,6 +7163,7 @@ mod tests {
             filter,
             strip_scripts: true,
             collapse: false,
+            desktop: false,
             css: None,
             anti_adblock: true,
             privacy_shield: false,
@@ -6519,6 +7233,7 @@ mod tests {
             filter: filter.clone(),
             strip_scripts: true,
             collapse: false,
+            desktop: false,
             css: None,
             anti_adblock: false,
             privacy_shield: false,
@@ -6544,6 +7259,7 @@ mod tests {
             filter,
             strip_scripts: true,
             collapse: false,
+            desktop: false,
             css: None,
             anti_adblock: true,
             privacy_shield: false,
@@ -6602,6 +7318,7 @@ mod tests {
             filter,
             strip_scripts: true,
             collapse: false,
+            desktop: false,
             css: Some(".promotedlink { display: none; }".into()),
             anti_adblock: false,
             privacy_shield: true,
@@ -6622,6 +7339,25 @@ mod tests {
         assert!(!reddit_out.contains("data-ihateads=\"collapse-ads\""));
         assert!(!reddit_out.contains("data-ihateads=\"scroll-unlock\""));
     }
+    #[test]
+    fn userscript_install_page_only_for_store_user_js() {
+        let p = build_userscript_install_page(
+            "update.greasyfork.org",
+            "/scripts/1/Free%20All%20%3Cx%3E.user.js",
+        )
+        .unwrap();
+        assert!(p.contains("Free All &lt;x&gt;"));
+        assert!(p.contains("class=\"install-link\" href=\"https://update.greasyfork.org/scripts/1/Free%20All%20%3Cx%3E.user.js\""));
+        assert!(p.contains("?ihateads=raw"));
+        assert!(p.contains("data-ihateads=\"us-installer\""));
+        assert!(build_userscript_install_page("update.greasyfork.org", "/scripts/1/a.user.js?ihateads=raw").is_none());
+        assert!(build_userscript_install_page("update.greasyfork.org", "/scripts/1/a.js").is_none());
+        assert!(build_userscript_install_page("example.com", "/a.user.js").is_none());
+        assert!(build_userscript_install_page("raw.githubusercontent.com", "/a/b/a.user.js").is_none());
+        let q = build_userscript_install_page("openuserjs.org", "/install/u/a.user.js?x=1").unwrap();
+        assert!(q.contains("?x=1&amp;ihateads=raw"));
+    }
+
 }
 
 #[cfg(test)]

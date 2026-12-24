@@ -2713,6 +2713,43 @@ html[data-ui-theme="material"] .dns-subtab.active { box-shadow: none; }
   flex-direction: column;
   gap: 12px;
 }
+.us-opts-btn { color: var(--muted); background: transparent; border: none; box-shadow: none; }
+.us-opts-btn.active { color: var(--accent); background: var(--accent-soft); }
+.us-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 2px 12px;
+  border-bottom: 1px solid var(--divider);
+}
+.us-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+}
+.us-opt-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.us-opt-title { font-size: 13px; font-weight: 600; }
+.us-errs { display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }
+.us-errs-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.us-err { padding: 6px 8px; border-radius: 8px; background: color-mix(in srgb, var(--danger, #ef4444) 8%, transparent); }
+.us-err-meta { font-size: 11px; color: var(--muted); }
+.us-err-msg { font-size: 12px; word-break: break-word; font-family: ui-monospace, monospace; }
+.us-meta { display: flex; flex-direction: column; gap: 3px; font-size: 12px; word-break: break-word; }
+.us-meta-k { color: var(--muted); margin-right: 4px; }
+.us-off { display: flex; flex-direction: column; gap: 6px; }
+.us-off-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.us-off-chip { display: inline-flex; align-items: center; gap: 4px; }
+.us-chip-x { border: none; background: transparent; color: inherit; font-size: 14px; line-height: 1; padding: 0 2px; cursor: pointer; }
+.us-off-add { display: flex; gap: 6px; }
+.us-off-add input { flex: 1; min-width: 0; }
+.us-edit { display: flex; flex-direction: column; gap: 8px; }
+.us-edit[open] { gap: 8px; }
+.us-edit summary { cursor: pointer; list-style: none; }
+.us-edit summary::-webkit-details-marker { display: none; }
+.us-edit-code, .us-edit-domains { width: 100%; margin-top: 6px; }
+.us-edit-code { font-family: ui-monospace, monospace; font-size: 12px; }
 .us-add-details { cursor: default; }
 .us-add-summary {
   list-style: none;
@@ -2887,3 +2924,23 @@ html[data-ui-theme="material"] .us-subtab.active { box-shadow: none; }
 .orbit-stage { max-width: 100%; }
 .orbit-chip > span:not(.orbit-ico) { max-width: 108px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: plaintext; }
 #rules-badge { display: inline-block; max-width: 44vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* VPN: add-profile actions + NordVPN sign-in card */
+.vpn-add-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.nord-steps { list-style: none; counter-reset: nord; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 12px; }
+.nord-steps li { counter-increment: nord; position: relative; padding-left: 30px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.nord-steps li::before { content: counter(nord); position: absolute; left: 0; top: 0; width: 20px; height: 20px; border-radius: 50%; background: rgba(255, 255, 255, 0.08); color: var(--muted); font-size: 11.5px; font-weight: 600; display: flex; align-items: center; justify-content: center; }
+.nord-steps li label { font-size: 12px; color: var(--muted); font-weight: 500; }
+.nord-steps li .btn { align-self: flex-start; }
+.nord-steps input, #nord-box select { width: 100%; }
+#nord-box .field-hint { text-align: center; }
+.nord-steps li a.btn { text-decoration: none; }
+#nord-box select.select-sm { max-width: none; height: 42px; min-height: 42px; font-size: 14px; padding: 0 12px; border-radius: 14px; }
+#nord-box .field-hint { margin-top: 8px; }
+#nord-box .nord-logout { display: block; margin: 12px auto 0; }
+#nord-state-pill.on { color: var(--accent); border-color: var(--accent); }
+.vpn-add-actions.single { grid-template-columns: 1fr; }
+.nord-conn { display: flex; align-items: center; gap: 12px; padding: 12px; margin-bottom: 12px; border-radius: 14px; border: 1px solid var(--accent); background: var(--accent-soft); }
+.nord-conn .prof-name { color: var(--accent); }
+.nord-warn { display: block; margin: 0 0 12px; padding: 10px 12px; border-radius: 12px; color: #fbbf24; background: var(--amber-bg); }
+#btn-nord-disconnect { margin-top: 8px; }

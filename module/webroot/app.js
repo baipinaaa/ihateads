@@ -66,6 +66,37 @@
     });
   }
 
+  // Links to outside pages (script stores, release notes) open in the phone's default browser
+  // when the page runs inside a root manager: its own WebView is not HTTPS-filtered, so the
+  // in-page script installer cannot run there. Async exec; without a root bridge the link
+  // opens as usual.
+  const EXT_URL_RE = /^https:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?(?:[/?#][A-Za-z0-9._~!$&()*+,;=:@%/?#-]*)?$/;
+  function openExternalCmd(url) {
+    if (typeof url !== 'string' || url.length > 2048 || !EXT_URL_RE.test(url) || url.includes("'")) return '';
+    return `am start -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -f 0x10000000 -d '${url}' >/dev/null 2>&1`;
+  }
+  function openExternal(url) {
+    const bridge = rootBridge();
+    const cmd = openExternalCmd(url);
+    if (!bridge || !cmd) return false;
+    const cb = `__ihaOpen${Date.now()}${Math.floor(Math.random() * 1e6)}`;
+    window[cb] = () => { delete window[cb]; };
+    setTimeout(() => { delete window[cb]; }, 30000);
+    try {
+      bridge.exec(cmd, '{}', cb);
+    } catch {
+      delete window[cb];
+      return false;
+    }
+    return true;
+  }
+  document.addEventListener('click', (ev) => {
+    if (ev.defaultPrevented || ev.button > 0) return;
+    const a = ev.target && ev.target.closest ? ev.target.closest('a[target="_blank"][href^="https://"]') : null;
+    if (!a) return;
+    if (openExternal(a.href)) ev.preventDefault();
+  });
+
   // Issue #28: the API port only answers root / system, the root-manager apps IHateAds knows
   // and apps with a short grant; every other app sees a closed port. A WebUI host it does not
   // know yet (a new KernelSU fork) asks for a grant for the app on screen, i.e. itself, through
@@ -155,6 +186,25 @@
   if (!window.__WEBUI_TOKEN) ensureToken();
 
   const RING_CIRC = 2 * Math.PI * 50; // 314.16
+  const TUNE_SVG =
+    '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>';
+  // Userscript rows whose options panel is open (by id).
+  const usOptsOpen = new Set();
+  // Recent userscript errors from the daemon (memory only), by script id.
+  let usErrors = {};
+  // Header of each downloaded script (sites, @grant, @connect, version), by id.
+  let usMeta = {};
+  async function loadUsErrors() {
+    try {
+      const [r, m] = await Promise.all([api('/api/userscripts/errors'), api('/api/userscripts/meta')]);
+      usErrors = (r && r.errors) || {};
+      usMeta = (m && m.meta) || {};
+    } catch {
+      return;
+    }
+    if (usOptsOpen.size && !document.activeElement?.closest?.('.us-opts')) renderUserScripts();
+  }
+  const usList = (a, none) => (a && a.length ? a.slice(0, 6).join(', ') + (a.length > 6 ? ` (+${a.length - 6})` : '') : none);
   const TRASH_SVG =
     '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>';
 
@@ -606,8 +656,11 @@
   function renderProxyProfiles() {
     const el = $('proxy-profiles-list');
     if (!el) return;
-    const profiles = state.proxyProfiles || [];
+    // The NordVPN connection lives in its own card, not in the profile list. Without a
+    // NordVPN sign-in (e.g. after restoring a backup) it is listed, so it can be seen and removed.
+    const profiles = (state.proxyProfiles || []).filter((p) => p.id !== 'nordvpn' || state.nordSignedIn === false);
     const vpnOn = $('proxy-toggle').checked;
+    if (typeof updateNordCard === 'function') updateNordCard();
     if (!profiles.length) {
       el.innerHTML = '';
       return;
@@ -651,7 +704,16 @@
     const pill = $('proxy-status-pill');
     const accVpn = $('acc-vpn-pill');
     const protoLabel = (p.protocol || 'wireguard').toUpperCase();
-    if (enabled && active) {
+    state.proxyEgressIp = enabled && active ? (p.egress_ip || '') : '';
+    state.proxyNoResponse = enabled && active && !!p.no_response;
+    state.nordRepicks = p.nord_repicks || 0;
+    state.nordGaveUp = !!p.nord_gave_up;
+    if (typeof updateNordCard === 'function') updateNordCard();
+    if (state.proxyNoResponse) {
+      pill.textContent = t('Server not responding');
+      pill.className = 'pill pill-warn';
+      if (accVpn) { accVpn.textContent = `${protoLabel} · ${t('Not responding')}`; accVpn.className = 'badge badge-glow'; }
+    } else if (enabled && active) {
       pill.textContent = p.egress_ip ? `${t('Connected')} · ${p.egress_ip}` : t('Connected');
       pill.className = 'pill pill-on';
       if (accVpn) { accVpn.textContent = `${protoLabel} · ${t('Connected')}`; accVpn.className = 'badge badge-allowed'; }
@@ -2483,6 +2545,7 @@
             <div class="log-meta">${srcChip}${verChip}${remote ? '' : domChips + extra}</div>
           </div>
           <div class="list-actions">
+            <button type="button" class="btn btn-icon us-opts-btn${usOptsOpen.has(u.id) ? ' active' : ''}" data-us-opts="${idx}" aria-expanded="${usOptsOpen.has(u.id)}" aria-label="${esc(t('Script options'))}">${TUNE_SVG}</button>
             <label class="switch switch-sm">
               <input type="checkbox" data-us-toggle="${idx}" ${u.enabled ? 'checked' : ''}>
               <span class="slider"></span>
@@ -2493,10 +2556,58 @@
                 : ''
             }
           </div>
-        </div>`;
+        </div>${usOptsOpen.has(u.id) ? renderUsOpts(u, idx) : ''}`;
       })
       .join('');
     renderDiscoverUserScripts();
+  }
+
+  // Per-script options, shown under the script's row.
+  function renderUsOpts(u, idx) {
+    const opt = (key, title, desc) => `<label class="us-opt">
+        <span class="us-opt-text"><span class="us-opt-title">${esc(title)}</span><span class="setting-desc">${esc(desc)}</span></span>
+        <span class="switch switch-sm"><input type="checkbox" data-us-opt="${key}" data-us-idx="${idx}" ${u[key] ? 'checked' : ''}><span class="slider"></span></span>
+      </label>`;
+    const errs = usErrors[u.id] || [];
+    const errRows = errs
+      .slice(0, 5)
+      .map((e) => `<div class="us-err"><div class="us-err-meta">${esc(fmtWhen(e.time))} · ${esc(e.host || '')}${e.count > 1 ? ` · ×${e.count}` : ''}</div><div class="us-err-msg">${esc(e.message)}</div></div>`)
+      .join('');
+    const errBlock = `<div class="us-errs">
+        <div class="us-errs-head"><span class="us-opt-title">${esc(t('Recent errors'))}</span>${errs.length ? `<button type="button" class="btn btn-xs" data-us-errclear="${esc(u.id)}">${esc(t('Clear'))}</button>` : ''}</div>
+        ${errRows || `<div class="setting-desc">${esc(t('No errors since the daemon started.'))}</div>`}
+      </div>`;
+    const off = u.disabled_sites || [];
+    const offBlock = `<div class="us-off">
+        <span class="us-opt-title">${esc(t('Off on these sites'))}</span>
+        <div class="us-off-chips">${off.map((h, i) => `<span class="badge us-off-chip">${esc(h)}<button type="button" class="us-chip-x" data-us-offdel="${idx}:${i}" aria-label="${esc(t('Remove'))}">×</button></span>`).join('') || `<span class="setting-desc">${esc(t('Runs on every site it matches.'))}</span>`}</div>
+        <div class="us-off-add"><input type="text" class="us-off-input" data-us-offin="${idx}" placeholder="example.com" autocapitalize="off" spellcheck="false"><button type="button" class="btn btn-xs" data-us-offadd="${idx}">${esc(t('Add'))}</button></div>
+      </div>`;
+    const m = usMeta[u.id];
+    const grants = m ? (m.grants || []).filter((g) => g && g !== 'none') : [];
+    const metaBlock = m
+      ? `<div class="us-meta">
+          ${m.version ? `<div><span class="us-meta-k">${esc(t('Version'))}</span> ${esc(m.version)}</div>` : ''}
+          <div><span class="us-meta-k">${esc(t('Runs on'))}</span> ${esc(usList(m.sites, t('All sites')))}</div>
+          <div><span class="us-meta-k">${esc(t('Permissions'))}</span> ${esc(usList(grants, t('None')))}</div>
+          <div><span class="us-meta-k">${esc(t('Connects to'))}</span> ${esc(usList(m.connects, t('Only the site it runs on')))}</div>
+        </div>`
+      : '';
+    const editBlock = u.source_url
+      ? ''
+      : `<details class="us-edit"><summary class="us-opt-title">${esc(t('Edit script'))}</summary>
+          <input type="text" class="us-edit-domains" data-us-editdom="${idx}" value="${esc((u.domains || []).join(', '))}" placeholder="${esc(t('Domains (comma-separated, or *)'))}">
+          <textarea class="us-edit-code" data-us-editcode="${idx}" rows="8" spellcheck="false">${esc(u.code || '')}</textarea>
+          <button type="button" class="btn btn-primary btn-xs" data-us-editsave="${idx}">${esc(t('Save'))}</button>
+        </details>`;
+    return `<div class="us-opts" data-us-opts-for="${esc(u.id)}">
+      ${metaBlock}
+      ${opt('mobile_hosts', t('Mobile sites'), t('Also run on the m. and mobile. versions of the sites this script names.'))}
+      ${opt('desktop_mode', t('Desktop mode'), t('Load the sites this script names as the desktop site.'))}
+      ${offBlock}
+      ${editBlock}
+      ${u.source_url ? errBlock : ''}
+    </div>`;
   }
 
   const POPULAR_USERSCRIPTS = [
@@ -3748,6 +3859,18 @@
 
   // UserScripts events
   $('userscripts-list').addEventListener('change', async (e) => {
+    const optKey = e.target.dataset.usOpt;
+    if (optKey === 'mobile_hosts' || optKey === 'desktop_mode') {
+      const i = Number(e.target.dataset.usIdx);
+      const next = state.userscripts.map((u, j) => (j === i ? { ...u, [optKey]: e.target.checked } : u));
+      try {
+        await savePartialConfig({ userscripts: next }, t('UserScript updated'));
+      } catch (err) {
+        e.target.checked = !e.target.checked;
+        toast(t('Save failed: {msg}', { msg: err.message }));
+      }
+      return;
+    }
     const idx = e.target.dataset.usToggle;
     if (idx === undefined) return;
     const next = state.userscripts.map((u, i) => (i === Number(idx) ? { ...u, enabled: e.target.checked } : u));
@@ -3766,6 +3889,70 @@
   });
 
   $('userscripts-list').addEventListener('click', async (e) => {
+    const ob = e.target.closest('[data-us-opts]');
+    if (ob) {
+      const u = state.userscripts[Number(ob.dataset.usOpts)];
+      if (!u) return;
+      if (usOptsOpen.has(u.id)) usOptsOpen.delete(u.id);
+      else usOptsOpen.add(u.id);
+      renderUserScripts();
+      if (usOptsOpen.has(u.id)) loadUsErrors();
+      return;
+    }
+    const saveUs = async (next, msg) => {
+      try {
+        await savePartialConfig({ userscripts: next }, msg);
+      } catch (err) {
+        toast(t('Save failed: {msg}', { msg: err.message }));
+      }
+    };
+    const offAdd = e.target.closest('[data-us-offadd]');
+    if (offAdd) {
+      const i = Number(offAdd.dataset.usOffadd);
+      const inp = document.querySelector(`[data-us-offin="${i}"]`);
+      let host = String(inp?.value || '').trim().toLowerCase();
+      try { if (/^[a-z]+:\/\//.test(host)) host = new URL(host).hostname; } catch {}
+      host = host.replace(/^\*\./, '').replace(/\/.*$/, '');
+      if (!/^[a-z0-9.-]+\.[a-z0-9-]+$/.test(host)) {
+        toast(t('Enter a site like example.com'));
+        return;
+      }
+      const next = state.userscripts.map((u, j) => (j === i ? { ...u, disabled_sites: [...new Set([...(u.disabled_sites || []), host])] } : u));
+      await saveUs(next, t('UserScript updated'));
+      return;
+    }
+    const offDel = e.target.closest('[data-us-offdel]');
+    if (offDel) {
+      const [i, k] = offDel.dataset.usOffdel.split(':').map(Number);
+      const next = state.userscripts.map((u, j) => (j === i ? { ...u, disabled_sites: (u.disabled_sites || []).filter((_, x) => x !== k) } : u));
+      await saveUs(next, t('UserScript updated'));
+      return;
+    }
+    const edSave = e.target.closest('[data-us-editsave]');
+    if (edSave) {
+      const i = Number(edSave.dataset.usEditsave);
+      const code = document.querySelector(`[data-us-editcode="${i}"]`)?.value || '';
+      const domains = (document.querySelector(`[data-us-editdom="${i}"]`)?.value || '').split(',').map((x) => x.trim()).filter(Boolean);
+      if (!code.trim() || !domains.length) {
+        toast(t('Add a script URL, or code + domains'));
+        return;
+      }
+      const next = state.userscripts.map((u, j) => (j === i ? { ...u, code, domains } : u));
+      await saveUs(next, t('UserScript updated'));
+      return;
+    }
+    const ec = e.target.closest('[data-us-errclear]');
+    if (ec) {
+      const id = ec.dataset.usErrclear;
+      try {
+        await api('/api/userscripts/errors/clear', { method: 'POST', body: { id } });
+        delete usErrors[id];
+        renderUserScripts();
+      } catch (err) {
+        toast(t('Save failed: {msg}', { msg: err.message }));
+      }
+      return;
+    }
     const btn = e.target.closest('[data-us-del]');
     if (!btn) return;
     const idx = Number(btn.dataset.usDel);
@@ -4199,6 +4386,7 @@
           renderListsUpdate(st);
         }
         else if (state.tab === 'logs' && $('logs-autorefresh').checked) await refreshLogs();
+        if (usSheetOpen() && Date.now() - lastUsSync > 4000) syncUserScripts();
       } catch (_) {
         // Errors handled inside refreshDashboard/refreshLogs via setOnline(false)
       } finally {
@@ -4209,13 +4397,46 @@
     if (!document.hidden) pollTimer = setTimeout(runPoll, pollDelayMs);
   }
 
+  // Scripts added from the browser (in-page installer) show up as soon as the WebUI is back on screen.
+  // Some root managers do not report the page as hidden while another app is in front, so the
+  // list is also re-read on focus and every few seconds while Site Scripts is open.
+  let usSyncInFlight = false;
+  let lastUsSync = 0;
+  function usSheetOpen() {
+    const sheet = $('category-sheet');
+    const panel = document.querySelector('#category-sheet-body .sheet-panel[data-sheet-panel="userscripts"]');
+    return !!(sheet && !sheet.classList.contains('hidden') && panel && panel.classList.contains('active'));
+  }
+  async function syncUserScripts() {
+    if (usSyncInFlight) return;
+    usSyncInFlight = true;
+    lastUsSync = Date.now();
+    try {
+      if (usOptsOpen.size) loadUsErrors();
+      const cfg = await api('/api/config');
+      const next = Array.isArray(cfg.userscripts) ? cfg.userscripts : [];
+      if (JSON.stringify(next) !== JSON.stringify(state.userscripts || [])) {
+        state.userscripts = next;
+        renderUserScripts();
+        renderDiscoverUserScripts();
+      }
+    } catch (_) {
+      // Offline: the next poll shows it.
+    } finally {
+      usSyncInFlight = false;
+    }
+  }
+
   document.addEventListener('visibilitychange', () => {
     clearTimeout(pollTimer);
     if (!document.hidden) {
       pollDelayMs = 2500;
       runPoll();
+      syncUserScripts();
     }
   });
+  window.addEventListener('focus', () => syncUserScripts());
+  window.addEventListener('pageshow', () => syncUserScripts());
   pollTimer = setTimeout(runPoll, pollDelayMs);
   // Grace ended with the daemon still down: show the real offline state at once.
   setTimeout(() => {
@@ -4240,6 +4461,194 @@
     }
   });
   $('btn-import-wg').addEventListener('click', () => $('wg-file-input').click());
+  let nordCountriesLoaded = false;
+  const NORD_ID = 'nordvpn';
+  const ccFlag = (cc) => (/^[A-Z]{2}$/.test(cc || '') ? String.fromCodePoint(...[...cc].map((ch) => 0x1f1a5 + ch.charCodeAt(0))) : '🌐');
+  function showNordState(signedIn) {
+    const changed = state.nordSignedIn !== signedIn;
+    state.nordSignedIn = signedIn;
+    if (changed && typeof renderProxyProfiles === 'function') renderProxyProfiles();
+    $('nord-signin').classList.toggle('hidden', signedIn);
+    $('nord-signed').classList.toggle('hidden', !signedIn);
+    const pill = $('nord-state-pill');
+    pill.textContent = signedIn ? t('Signed in') : 'WireGuard';
+    pill.classList.toggle('on', signedIn);
+  }
+  async function loadNordCountries() {
+    if (nordCountriesLoaded) return;
+    try {
+      const res = await api('/api/proxy/nordvpn/countries', { timeout: 30000 });
+      if (!res || !res.ok || !Array.isArray(res.countries)) return;
+      const sel = $('nord-country');
+      const nord = state.proxyProfiles.find((p) => p.id === NORD_ID);
+      for (const c of res.countries) {
+        const o = document.createElement('option');
+        o.value = String(c.id);
+        o.textContent = `${ccFlag(c.code)} ${c.name}`;
+        o.dataset.cc = c.code;
+        sel.appendChild(o);
+      }
+      if (nord && nord.country) {
+        const o = [...sel.options].find((x) => x.dataset.cc === nord.country);
+        if (o) sel.value = o.value;
+      }
+      nordCountriesLoaded = true;
+    } catch (_) { /* list stays at Fastest server */ }
+  }
+  // Signed in: the NordVPN card stays open in Profiles and shows the live connection.
+  function updateNordCard() {
+    const box = $('nord-box');
+    if (!box || state.nordSignedIn === undefined) return;
+    const signed = !!state.nordSignedIn;
+    $('btn-nord-open').classList.toggle('hidden', signed);
+    document.querySelector('.vpn-add-actions')?.classList.toggle('single', signed);
+    if (signed) box.classList.remove('hidden');
+    const nord = (state.proxyProfiles || []).find((p) => p.id === NORD_ID);
+    const on = signed && !!nord && state.activeProxyId === NORD_ID && $('proxy-toggle').checked;
+    const gaveUp = signed && !on && state.nordGaveUp && state.activeProxyId === NORD_ID;
+    const warn = $('nord-warn');
+    if (warn) {
+      let msg = '';
+      if (gaveUp) msg = t('NordVPN stopped answering, so the VPN was turned off. Check that your subscription is active, then connect again.');
+      else if (on && state.proxyNoResponse) {
+        msg = state.nordRepicks >= 3
+          ? t('NordVPN is not answering. Check that your subscription is active, or sign out and sign in again.')
+          : t('This server is not answering. Switching to another one…');
+      }
+      warn.textContent = msg;
+      warn.classList.toggle('hidden', !msg);
+    }
+    $('nord-conn').classList.toggle('hidden', !on);
+    $('btn-nord-disconnect').classList.toggle('hidden', !on);
+    $('btn-nord-connect').textContent = on ? t('Switch server') : t('Connect');
+    if (on) {
+      const cfg = nord.wg_config || '';
+      const host = (cfg.match(/^#\s*(\S+\.nordvpn\.com)\s*$/im) || [])[1] || '';
+      const station = ((cfg.match(/^\s*Endpoint\s*=\s*([^:\s]+)/im) || [])[1]) || '';
+      const ip = state.proxyEgressIp || station;
+      $('nord-conn-flag').textContent = nord.flag || '🌐';
+      $('nord-conn-title').textContent = t('Connected to {name}', { name: (nord.name || '').replace(/^NordVPN\s*/, '') || 'NordVPN' });
+      $('nord-conn-sub').textContent = [host, ip ? `IP ${ip}` : ''].filter(Boolean).join(' · ');
+    }
+  }
+  async function refreshNordStatus(tries = 0) {
+    try {
+      const st = await api('/api/proxy/nordvpn/status');
+      if (!st || st.ok === false) throw new Error('status');
+      showNordState(!!st.signed_in);
+      if (st.signed_in) loadNordCountries();
+    } catch (_) {
+      // The API may still be waking up: try again shortly so the card is not missing.
+      if (tries < 5) setTimeout(() => refreshNordStatus(tries + 1), 2000);
+    }
+    updateNordCard();
+  }
+  refreshNordStatus();
+  $('btn-nord-disconnect').addEventListener('click', async () => {
+    try {
+      await savePartialConfig({ proxy: { enabled: false } }, t('Disconnected'));
+    } catch (err) {
+      toast(err.message, 3500);
+    }
+  });
+  $('btn-nord-open').addEventListener('click', async () => {
+    const box = $('nord-box');
+    const willShow = box.classList.contains('hidden');
+    box.classList.toggle('hidden', !willShow);
+    if (!willShow) return;
+    $('vpn-add-form-wrap')?.classList.add('hidden');
+    try {
+      const st = await api('/api/proxy/nordvpn/status');
+      showNordState(!!(st && st.signed_in));
+      if (st && st.signed_in) loadNordCountries();
+    } catch (_) { showNordState(false); }
+  });
+  $('btn-nord-login').addEventListener('click', async () => {
+    const token = $('nord-token').value.trim();
+    if (!token) { toast(t('Enter your access token')); $('nord-token').focus(); return; }
+    const btn = $('btn-nord-login');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/proxy/nordvpn/login', { method: 'POST', body: { token }, timeout: 45000 });
+      $('nord-token').value = '';
+      if (!res || !res.ok) {
+        toast(res && res.error === 'token rejected' ? t('NordVPN did not accept this token') : t('Could not sign in to NordVPN'), 3500);
+        return;
+      }
+      showNordState(true);
+      loadNordCountries();
+      updateNordCard();
+      toast(t('Signed in to NordVPN'));
+    } catch (_) {
+      toast(t('Could not sign in to NordVPN'), 3500);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $('btn-nord-connect').addEventListener('click', async () => {
+    const btn = $('btn-nord-connect');
+    btn.disabled = true;
+    try {
+      const country = Number($('nord-country').value) || 0;
+      const res = await api('/api/proxy/nordvpn/connect', { method: 'POST', body: { country_id: country }, timeout: 45000 });
+      if (!res || !res.ok) {
+        if (res && res.error === 'not signed in') showNordState(false);
+        toast(t('Could not connect to NordVPN'), 3500);
+        return;
+      }
+      const prof = {
+        id: NORD_ID,
+        name: res.name,
+        country: res.country_code || '',
+        flag: ccFlag(res.country_code),
+        provider: 'NordVPN',
+        protocol: 'wireguard',
+        host: '',
+        port: 1080,
+        username: '',
+        password: '',
+        wg_config: res.wg_config,
+      };
+      const others = state.proxyProfiles.filter((p) => p.id !== NORD_ID);
+      await savePartialConfig(
+        {
+          proxy_profiles: [prof, ...others],
+          active_proxy_id: NORD_ID,
+          proxy: {
+            enabled: true,
+            protocol: 'wireguard',
+            host: '',
+            port: 1080,
+            username: '',
+            password: '',
+            wg_config: res.wg_config,
+            route_dns: true,
+            route_https: $('proxy-route-https').checked,
+          },
+        },
+        t('Connected to {name}', { name: `${prof.flag} ${prof.name}` })
+      );
+    } catch (err) {
+      toast(t('Connect failed: {msg}', { msg: err.message }), 3500);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $('btn-nord-logout').addEventListener('click', async () => {
+    try {
+      // The daemon removes the key everywhere (profile, live tunnel, backup) and turns the
+      // tunnel off when it was the NordVPN one.
+      const res = await api('/api/proxy/nordvpn/logout', { method: 'POST', body: {} });
+      if (!res || !res.ok) throw new Error('logout');
+      showNordState(false);
+      if (res.config) applyConfigUI(res.config);
+      refreshDashboard().catch(() => {});
+      updateNordCard();
+      toast(t('Signed out of NordVPN'));
+    } catch (_) {
+      toast(t('Could not sign out'), 3500);
+    }
+  });
   $('wg-file-input').addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
@@ -4808,7 +5217,14 @@
   $('btn-export-backup')?.addEventListener('click', async () => {
     try {
       const cfg = await api('/api/config');
+      // Saved values of userscripts (GM_setValue) travel with the backup.
+      try {
+        const v = await api('/api/userscripts/values');
+        if (v && v.values && Object.keys(v.values).length) cfg.userscript_values = v.values;
+      } catch {}
       const jsonStr = JSON.stringify(cfg, null, 2);
+      if (/PrivateKey\s*=/i.test(jsonStr)
+        && !window.confirm(t('This backup contains your VPN private keys. Anyone with the file can use your VPN. Keep it private. Continue?'))) return;
       const copied = await copyText(jsonStr);
       try {
         const blob = new Blob([jsonStr], { type: 'application/json' });
@@ -4827,6 +5243,15 @@
     }
   });
 
+  // Restore a backup: userscript values go to their own store, the rest to the config.
+  async function restoreBackup(parsed) {
+    const values = parsed.userscript_values;
+    delete parsed.userscript_values;
+    await savePartialConfig(parsed, t('Backup restored & applied'));
+    if (values && typeof values === 'object' && !Array.isArray(values)) {
+      await api('/api/userscripts/values', { method: 'POST', body: values, timeout: 20000 }).catch(() => {});
+    }
+  }
   $('btn-import-backup')?.addEventListener('click', () => $('backup-file-input')?.click());
   $('btn-import-paste')?.addEventListener('click', async () => {
     const raw = window.prompt(t('Paste exported IHateAds backup JSON:'));
@@ -4836,7 +5261,7 @@
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error(t('Invalid backup JSON'));
       }
-      await savePartialConfig(parsed, t('Backup restored & applied'));
+      await restoreBackup(parsed);
     } catch (err) {
       toast(t('Import failed: {msg}', { msg: err.message }), 3500);
     }
@@ -4851,7 +5276,7 @@
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           throw new Error(t('Invalid backup JSON'));
         }
-        await savePartialConfig(parsed, t('Backup restored & applied'));
+        await restoreBackup(parsed);
       } catch (err) {
         toast(t('Import failed: {msg}', { msg: err.message }), 3500);
       }
@@ -5018,6 +5443,7 @@
     if (!wrap) return;
     const willShow = wrap.classList.contains('hidden');
     wrap.classList.toggle('hidden', !willShow);
+    if (willShow) $('nord-box')?.classList.add('hidden');
     if (willShow) $('prof-name')?.focus();
   });
 
