@@ -1,3 +1,195 @@
+## [1.0.165]
+
+- **Fork sync**: brings in upstream changes from v1.0.140 through v1.0.164, including Trusted Wi-Fi saved-access-point pausing, security hardening (tap-only picker/installer/menu actions, per-start userscript paths, WebUI Content-Security-Policy, separate icon key), faster WebUI and DNS, lower memory use, and the latest release fixes.
+- **Fork update channel**: module metadata, `update.json`, README/docs, `module.yaml`, release checks and in-app repository links point to `baipinaaa/ihateads`; releases use the fork's GitHub Actions signing setup.
+- **Transparent app icon edges (fork fix kept)**: `.app-ico` and `.top-app-ico` in `module/webroot/style.css` keep a transparent background so launcher and notification icons do not show a dark square or grey border. The CSS cache-buster in `module/webroot/index.html` moves to `v=1165`.
+
+## [1.0.164]
+
+- **Trusted Wi-Fi**: new option to pause protection only on the saved access points of a trusted network, so another network with the same name does not turn it off. Off by default.
+- **Security**: the element picker, the 1-click script installer and userscript menu commands act only on a real tap; the userscript path changes on every start; the WebUI blocks injected scripts with a Content-Security-Policy; app icons load with a separate key instead of the access token.
+- **Faster WebUI**: the release ships minified scripts, styles and page, about a quarter less to load on first open; Site Scripts re-reads settings only after they change.
+- **Faster DNS**: queries read settings from a shared copy rebuilt only after a change, with less copying per query.
+- **Less memory**: userscript download responses count toward the page memory limit and keep fewer copies.
+- **Fixes**: hourly statistics counters are updated atomically.
+
+## [1.0.163]
+
+- **Security**: websites can no longer add a userscript through the 1-click installer; only its own confirm dialog can. Filter-list scriptlet arguments can no longer break out of their script tag, and websites can no longer add element picker rules or detect installed userscripts.
+- **Home network names** (router, NAS, printer) keep working after their DNS cache entry refreshes and are no longer sent to the public DNS server; right after a network switch they are no longer sent to the previous network's DNS.
+- **Block ECH** stays in effect for frequently visited sites after their DNS answers refresh.
+- **Updates**: the automatic return to the previous version after a failed update now really starts it.
+- **Per-app rules follow the app**: a new app that gets an old app's ID starts clean, and "Block new apps" applies to it.
+- **Faster**: quicker DNS and HTTPS rule checks and list loading, DNS filtering starts sooner after start-up, faster first visits to new sites, and page rewriting no longer runs on the network threads.
+- **Less memory** for large pages, userscript downloads, open connections, SNI blocking and imported NordVPN configs.
+- **DNS**: lookups give up within about 5 s on a dead network instead of about 10 s; Bypass apps and per-app DNS rules also apply to DNS over TCP; IPv6 privacy address changes no longer flush the DNS cache or reconnect the VPN.
+- **Scam warning page** also shows for dangerous subdomains of domains already blocked by ad lists.
+- **URL rules** like `||host*` now match the way filter lists expect.
+- **WebUI**: Firewall and Bypass lists react instantly to chip taps and keep focus; Site Scripts and the app page no longer reload unchanged data; faster start in languages other than English.
+- **Fixes**: lowering a performance limit while pages load can no longer leave filtering stuck; a settings change that fails is no longer partly applied; userscript values are saved less often and safely; non-UTF-8 file names and cookies are no longer garbled; crafted certificate files can no longer keep the CPU busy; uninstall removes the DNS redirect before stopping the service.
+
+## [1.0.162]
+
+- **Apps lists fixed**: on narrow screens or with larger text, rows in Bypass, Gaming & VPN, Firewall and HTTPS no longer overlap; the app name, package and UID are always shown in full and the chips sit on their own line.
+- **Domain menu**: opens at once and shows "Checking…" until the domain's status is known; closing it never waits on the lookup.
+- **Accessibility**: Firewall and Bypass chips name their app (for example "Block Wi-Fi for Chrome"), log row buttons name their domain, and the Home pin button has one clear name.
+- **SNI rules**: a rule that is off is also shown dimmed, not only by the colour of its dot.
+- **Russian**: correct plural forms in more counted messages.
+
+## [1.0.161]
+
+- **Custom rules**: saving now tells you how many lines neither filter engine understands, so typos are easy to spot. The lines are still kept.
+- **Logs**: the switch at the top is now called **Record** and explains that turning it off stops logging new queries, here and on the app pages.
+- **Advanced reset** resets only the tab you are on and keeps your lists; all remaining confirms open in the app instead of a system popup.
+- **Safer saves**: userscripts installed from the browser are no longer lost when you edit another script, domain lists are checked before saving, and the proxy port and timeouts are validated.
+- **Translations**: correct singular and plural wording ("1 domain", "2 domains") in more messages and languages, including all Arabic plural forms.
+- **Text size**: text sizes are now relative, so they grow with a larger base font size; nothing changes at the default size.
+- **Accessibility**: more chips announce whether they are on, and more fields have names.
+
+## [1.0.160]
+
+- **Unsaved edits stay**: custom rules, DNS, VPN, performance and HTTPS app choices keep what you typed while the page refreshes in the background.
+- **Reset Defaults keeps your own setup**: your rules, filter lists, userscripts, firewall, Focus, Trusted Wi-Fi and VPN profiles are kept, and the confirm says so.
+- **Firewall**: each app is saved on its own, so rules for newly installed apps are never lost, and a failed save shows the real state again.
+- **Back button**: Back now closes the top menu, the privacy report or the update popup first, instead of the screen behind it.
+- **Safer actions**: deleting a filter list, userscript or VPN profile, clearing logs and turning Live logging off now ask first; a double tap on Block or Allow no longer undoes the rule.
+- **Status always current**: the protection switch and online status refresh on every tab and can no longer flip back after a tap.
+- **Urdu and Arabic**: no more clipped or overlapping text, app names are shortened from the correct side, and numbers and units read in the right order.
+- **Translations**: more labels, units, numbers and block reasons are translated and formatted for your language.
+- **Accessibility**: menus and sheets move focus correctly, every switch has a name, rows work with a keyboard, and focus is visible.
+- Many smaller layout fixes in the privacy report, Performance card, filter chips, VPN profiles and the light theme.
+
+## [1.0.159]
+
+- **Big pages filtered too**: pages up to 40 MB now get in-page filtering (was 4 MB), so very long news and shopping pages are cleaned as well. The extra room for big pages comes from the page filtering memory setting.
+- **Page filtering memory** now starts at 64 MB on new installs (was 32 MB). You can change it in Advanced settings → Filtering → Performance.
+
+## [1.0.158]
+
+- **Pages for every app**: in-page filtering now only asks websites for compressions the app itself understands, so a page that is passed on unchanged always opens correctly.
+- **DNS watchdog**: the background watchdog now also notices when DNS lookups to the internet get stuck and restarts the blocker, while a real network outage still never turns filtering off.
+
+## [1.0.157]
+
+- **Performance settings**: Advanced settings → Filtering has a new Performance card. Set the memory for page filtering, how many connections are filtered at once, how many userscript requests run at once, and how many failed checks the watchdog waits for before it turns filtering off. Changes apply within a few seconds.
+- **Busy moments**: a page of unknown length now falls back to 1 MB of buffer when the page filtering memory is busy, so many more pages are filtered at the same time.
+
+## [1.0.156]
+
+- **Lighter on memory with many tabs**: pages buffered for HTTPS filtering share one memory budget. When many large pages load at once, the extra ones load normally without in-page filtering instead of using more memory, so other apps are not pushed out.
+
+## [1.0.155]
+
+- **Watchdog from the start**: the background watchdog that keeps the internet working if the blocker stops now starts together with the blocker, not at the end of start-up.
+- **Health check**: a stuck HTTPS filter is now noticed and restarted, even when it still accepts connections.
+- **Second display**: with Android Auto or another display connected, the app in front is read from the phone's own screen.
+
+## [1.0.154]
+
+- **Trusted Wi-Fi on Android 10**: Trusted Wi-Fi now also works on Android 10.
+- **More robust at boot**: a clock correction right after boot no longer breaks a rule update that is still running, and no longer stops the background watchdog from restarting the blocker.
+- **Fail-open is final**: when the watchdog turns filtering off for a blocker that stopped answering, rule updates that were still running can no longer turn it back on.
+- **Userscripts**: at most 6 web requests from userscripts run at once, so they cannot use up the phone's memory.
+- Root managers show a short changelog with only the newest version.
+
+## [1.0.152]
+
+- **Works on more networks**: when the chosen DNS and the backup DNS are both blocked (hotel, airport or school Wi-Fi, sign-in pages), IHateAds now falls back to the network's own DNS, and sign-in pages show up again.
+- **DNS blocking stays on with Google or Cloudflare DNS on the network**: Android can no longer move system DNS to DNS-over-HTTP/3 and around the filter.
+- **Android 11–13**: HTTPS filtering uses the right certificate store after a Google Play system update, so apps other than Chrome no longer show certificate errors.
+- **Network switches**: a switch from Wi-Fi without internet to mobile data is now noticed at once, so DNS and the VPN move to the new network instead of stalling for minutes.
+- **Firewall**: Wi-Fi / mobile detection now also works on IPv6-only carriers and Unisoc phones. If the network type cannot be told, apps you blocked stay blocked.
+- **Updates**: Canary updates install from the app again. If a new version cannot start, the previous one is put back by itself. An update that could only be staged for the next boot now says so. The root manager that owns the phone is used first.
+- **Filter lists**: large lists also finish on slow or throttled connections, and a download that failed offline is retried as soon as the network is back.
+- **Settings**: settings from a newer version are kept when you go back to an older one, and settings are saved before each in-app update.
+- **Tidier**: disabling or removing IHateAds puts back the kernel network settings it tuned. With TCP tuning off, the phone's own setting is kept. The Action button works right after a fresh install.
+- Cached DNS answers and **Continue anyway** on the scam warning page now count the time the phone was asleep. Reset to defaults no longer pauses browsing.
+- **Trusted Wi-Fi** no longer turns filtering and the VPN off and on when the Wi-Fi name cannot be read for a moment.
+- **HTTPS filtering** auto-selects only real browsers, not apps that just open web links.
+- Router DNS on a link-local IPv6 address is used. A plain-HTTP filter list cut off mid-download is no longer saved. Leftover temp files are cleaned up, a restart waits for settings to be saved, and the background watchdog is started again if it was stopped.
+
+## [1.0.151]
+
+- **More reliable**: the internet keeps working in more rare cases, for example when an update is cut short, when storage is full, or when the network changes while the VPN is on and the blocker is not running. HTTPS filtering now recovers by itself when its certificate files are damaged.
+- **Faster and lighter on battery**: settings save without pausing DNS, several rule changes in a row reload the filters once, fewer background checks and wakeups, and less work per DNS query and per HTTPS connection. Busy browsing no longer makes filtered pages hang.
+- **Safer updates**: in-app updates are checked against a signature and the version before they are installed, and an install that hangs now stops with an error.
+- **Scam warning page**: after **Continue anyway**, the site's DNS answers expire quickly, so the warning comes back soon after the hour ends. Prefetches no longer use up the page's buttons, and URL filters still apply to an allowed site. Fixed: **Continue anyway** and **Add to allow list** sometimes showed the warning page again instead of opening the site.
+- **Userscripts**: downloads never replace an existing file. Fixed: **Close tab** did not work for browsers in a work profile or a second user.
+- Fixed: the WebUI could show the blocker as online when another page answered instead of it.
+
+## [1.0.150]
+
+- **Scam warning page** (Filters → Shields, on by default): when a filtered browser opens a blocked site that a security list marks as scam or phishing, it now shows a clear warning page instead of a connection error. Choose **Close tab** (a large button at the bottom, in Chrome), **Go back**, **Continue anyway** (the site is allowed for 1 hour) or **Add to allow list**. The site itself is never contacted. Works with HTTPS filtering on; other apps and DNS-only mode block these sites as before.
+
+## [1.0.149]
+
+- **Privacy report in light mode**: with Swiss OLED in Light (or System while your phone is light), the privacy report and the saved image are light too. Dark looks as before.
+
+## [1.0.148]
+
+- **Swiss OLED light and dark** (Settings → Appearance): Swiss OLED now also comes in a light version. Choose **System**, **Light** or **Dark**. **System** is the default and follows your phone's light or dark mode, also when it changes while the WebUI is open. **Dark** is the pure black look as before.
+
+## [1.0.147]
+
+- **Auto-reject cookie banners** (Filters → Shields, on by default): cookie popups are answered with **Reject all** (or **Only necessary**), so sites remember your no instead of asking again. Works with OneTrust, Cookiebot, Didomi, Usercentrics, Google consent and more, in many languages. It never taps an Accept button and never opens another page.
+- **Phone maker trackers**: on Xiaomi, Samsung, OPPO, Realme, OnePlus, Huawei, Honor, vivo and iQOO phones, Filters shows a one-tap card that blocks the trackers built into that phone. New lists for Huawei / Honor and vivo / iQOO.
+- **Clean links** (with the URL Tracking Stripper): links you see and share are clean too. The address bar, links you long-press and copy, and the sites' own **Copy link** and **Share** buttons (YouTube, Instagram, X, …) drop utm_*, fbclid, si, igsh and other tracking parts. More tracking parameters are now removed (TikTok, X, LinkedIn, Google Shopping).
+- **Focus mode** (Apps → Firewall): mark apps with **Focus**, then cut them off the internet for 30 minutes, 1 hour or 2 hours, or at set times (for example weekday nights). Focus ends by itself; **Stop** ends it early.
+- **Privacy report** (Home → Statistics → Privacy report): a ready-to-share picture of how many ads and trackers were blocked and where the blocked servers are. It is made on the phone and shows only numbers; app names appear only if you switch them on. **Save image** puts it in the Download folder. New design with country flags.
+- **Leak test** (DNS Test → Run Leak Test) now also checks the VPN: with WireGuard on, it warns when IPv6 traffic goes around the tunnel and says how to fix it.
+
+## [1.0.146]
+
+- **Element picker**: new **⬇️ Child** button next to **⬆️ Parent**. It goes back down the way Parent went up, so a tap too many on Parent is no longer a dead end.
+- Fixed: on some WebUI apps (for example KsuWebUIStandalone on Magisk) the WebUI could freeze on "Starting…", block the other tabs and show a black screen when opened again (#30).
+
+## [1.0.145]
+
+- **Trusted Wi-Fi** (Settings → Network → Trusted Wi-Fi): save your own Wi-Fi networks and choose what pauses while the phone is on one of them: DNS blocking, HTTPS filtering, the firewall and the VPN. By default only DNS blocking and HTTPS filtering pause. Tap **Trust this network** to add the one you are on, or type a name. Everything comes back on its own as soon as the phone leaves that network. The network name is only read while at least one network is saved.
+- The VPN card shows **Paused on trusted Wi-Fi** while the tunnel is paused there.
+- **Public proxy status** (VPN → Free proxies): when a public proxy is in use, see whether it answers, how fast it was at the last check and when IHateAds last switched to a faster one. **Check now and switch if needed** runs that check on demand.
+- **Own WireGuard server down**: when your own WireGuard server stops answering, IHateAds reconnects once; if it still does not answer, the VPN turns off so the internet keeps working (like NordVPN). With the Kill Switch on, nothing changes. The VPN card says **Turned off: server not answering**.
+- Settings popups: swiping past the first or last tab of a popup (for example Debug in Advanced settings) now moves on to the previous or next settings card.
+- Fixed: some page cleanup scripts (for example the cookie banner fix on GitHub) stopped with "scriptletGlobals is not defined".
+- **Allow HTML on strict sites** (per downloaded userscript, in its options): for scripts that stop on YouTube or Google. Off by default, and only that script's pages are affected.
+
+## [1.0.144]
+
+- **Smoother tab changes**: switching tabs from the bottom bar no longer makes the screen flash or blink. Each page now slides in once, quickly, instead of fading every card in again. Tapping the tab you are already on no longer replays the animation.
+
+## [1.0.143]
+
+- **Swiss OLED** gets an animated protection dial, interactive hourly charts and Home shortcuts. Pin a frequently used setting with the star in its popup.
+- **Settings** open in floating dialogs over the current screen in Swiss OLED. Jump straight to DNS Test, VPN, SNI or Advanced tabs. Clearer dividers and a slim scroll indicator make long lists easier to read.
+- **Navigation** supports horizontal swipes. Hold the bottom bar, slide to a tab and release to open it. Swipe a popup title to move between categories.
+- **Apps and Logs** have more compact controls and a collapsible list of top blocked domains. Fixed stale log entries after clearing, DNS selection after a failed save and certificate progress feedback.
+- **Spatial Glass** gets updated layouts and interactive activity charts.
+
+- **Debug tools** (Settings → Advanced settings → Debug), off by default, never saved, and they switch themselves off after 30 minutes, so normal browsing pays nothing for them:
+  - Network recording: every request of the HTTPS-filtered apps (blocked ones marked with the reason), saved as a HAR file in the Download folder. Cookies, authorization headers and page contents are left out.
+  - Page log: per page, the scriptlets that ran, the ones that threw an error (with the message), the number of hiding rules, and how many elements they hid, with the selectors that hid the most.
+
+## [1.0.142]
+
+- **Advanced settings** (Settings → Advanced): one sheet with a DNS and a Filtering part.
+  - DNS: how long apps remember a block (blocked TTL), your own IPv4/IPv6 address for blocked names, bootstrap DNS servers for DoH/DoT, local names (.lan, .home, single words, private reverse lookups) and your own list of names sent to the DNS server of the network in use, hide Encrypted Client Hello, and a test lookup before a new DNS server is saved (`/api/dns/test`).
+  - Filtering: extra HTTPS ports, IP ranges that HTTPS filtering, the SNI check and the QUIC block never touch, and apps allowed to keep QUIC.
+  - A badge shows how many settings differ from the defaults; one button puts them all back. Backups put them in "DNS & network" and "Apps & firewall".
+- Settings search finds every advanced setting.
+
+## [1.0.141]
+
+- **Firewall (Apps → Firewall)**: tap ▾ on an app for more: block mobile data only while roaming, block the local network (router, printers, other devices; DNS keeps working) and a schedule (days + from/to time, also past midnight). New **Block new apps** option: apps you install from now on start blocked over Wi-Fi and/or 5G (`src/fw_newapps.rs`, `scripts/iptables.sh`).
+- **Fix: firewall vs HTTPS filtering**: an app in the HTTPS filter list (for example Chrome) that the firewall blocks on the network in use is no longer sent through the HTTPS proxy, whose own connection let its web traffic past the block.
+- **Logs**: **Select** several domains and block or allow them all at once.
+- **Settings search**: finds every category and the settings inside it, opens the right sheet and sub-tab and highlights the setting.
+- **Backup parts**: choose what to export or restore: Filters & rules, Apps & firewall, DNS & network, VPN & proxy (private keys), Userscripts, General.
+- **Livelier WebUI**: springy press feedback, a nav pill that slides between tabs, tabs that slide in from the side you came from, tap ripples. Off with the system's reduce-motion setting.
+
+## [1.0.140]
+
+- **Smoother in-app updates (`src/main.rs`, `module/service.sh`, WebUI)**: while the module restarts after an update, its card in the root manager says **Starting** instead of **Stopped**, and the WebUI shows **Starting…** instead of **Offline** until protection is back.
+
 ## [1.0.139]
 
 - **Fork sync**: brings in upstream changes from v1.0.136 through v1.0.139 (site-script manager features, install pages for `.user.js` links, NordVPN profiles, system tool paths when started from a terminal app, and the NordVPN sign-out/server-fallback fixes).

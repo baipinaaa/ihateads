@@ -9,9 +9,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::broadcast;
 use tokio_rustls::client::TlsStream;
@@ -30,6 +30,57 @@ const MAX_CACHE_TTL: u32 = 3600;
 const DEFAULT_NEGATIVE_TTL: u32 = 60;
 /// Default whole-lookup budget; overridden at runtime by `tuning.dns_timeout_ms`.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Upstream lookups always end (answer, error or timeout) within a few seconds, so lookups still
+/// open with none ending for this long mean the upstream path is stuck, not that the network is
+/// down (a real outage ends every lookup with a timeout).
+pub const UPSTREAM_WEDGED_AFTER: Duration = Duration::from_secs(60);
+static UP_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static UP_PROGRESS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic milliseconds (does not run while the phone sleeps).
+fn mono_ms() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// Counts one upstream lookup while it is open; starting the first one or ending any one is progress.
+struct UpstreamTrack;
+
+impl UpstreamTrack {
+    fn start() -> Self {
+        use std::sync::atomic::Ordering;
+        if UP_INFLIGHT.fetch_add(1, Ordering::AcqRel) == 0 {
+            UP_PROGRESS_MS.store(mono_ms(), Ordering::Release);
+        }
+        UpstreamTrack
+    }
+}
+
+impl Drop for UpstreamTrack {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        UP_PROGRESS_MS.store(mono_ms(), Ordering::Release);
+        UP_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// True when upstream lookups are open and none started from idle or ended for
+/// `UPSTREAM_WEDGED_AFTER`.
+pub fn upstream_wedged() -> bool {
+    use std::sync::atomic::Ordering;
+    upstream_wedged_at(
+        UP_INFLIGHT.load(Ordering::Acquire),
+        UP_PROGRESS_MS.load(Ordering::Acquire),
+        mono_ms(),
+    )
+}
+
+fn upstream_wedged_at(inflight: usize, progress_ms: u64, now_ms: u64) -> bool {
+    inflight > 0 && now_ms.saturating_sub(progress_ms) > UPSTREAM_WEDGED_AFTER.as_millis() as u64
+}
 /// Budget for one exchange on an already-open pooled connection (1 RTT). Scaled up with a larger
 /// `dns_timeout_ms` (28% of it) so satellite/2G users don't discard healthy-but-slow sockets.
 const POOLED_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(700);
@@ -40,12 +91,22 @@ const PLAIN_RETRANSMIT_MAX: Duration = Duration::from_millis(1200);
 const UPSTREAM_UDP_RECV_BUF: usize = 65535;
 /// Max concurrent new TCP+TLS connections (handshake + first exchange) per upstream.
 const POOL_MAX_NEW_CONNS_PER_HOST: usize = 4;
-/// How often a query waiting for a handshake slot re-checks the pool for a free connection.
-const POOL_WAIT_POLL: Duration = Duration::from_millis(20);
+/// Backstop re-check of the pool for a query waiting for a handshake slot; normally a
+/// returned connection wakes it at once.
+const POOL_WAIT_POLL: Duration = Duration::from_millis(250);
 /// Max encrypted (DoH/DoT) attempts allowed to keep running in the background after the
 /// plain-UDP hedge already answered. Beyond this the primary runs inline (old behaviour).
 const MAX_DETACHED_PRIMARIES: usize = 64;
 const FALLBACK_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Whole budget for asking the local network's own DNS server (discovery + two servers).
+const NETWORK_DNS_TOTAL_TIMEOUT: Duration = Duration::from_millis(3500);
+/// Whole budget of one cache-miss lookup (slot wait, upstream, last resorts), kept below the
+/// ~5 s after which Android's resolver gives up and asks again. Raised with `dns_timeout_ms`.
+const LOOKUP_DEADLINE_MIN: Duration = Duration::from_millis(4800);
+/// Part of the lookup budget kept for the network's own DNS as the fail-open last resort.
+const NETWORK_LAST_RESORT_RESERVE: Duration = Duration::from_millis(800);
+/// Extra wait for a coalesced follower beyond the leader's budget.
+const FOLLOWER_GRACE: Duration = Duration::from_millis(250);
 const HEDGED_RACE_DELAY: Duration = Duration::from_millis(250);
 const HOT_PREFETCH_MIN_HITS: u32 = 3;
 const TCP_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -168,6 +229,25 @@ pub fn parse_dns_query(packet: &[u8]) -> Result<DnsQuestion, &'static str> {
     })
 }
 
+/// `decode_dns_name` error for a label that contains a '.' byte (answered with FORMERR).
+pub const ERR_DOT_IN_LABEL: &str = "DNS label contains '.'";
+
+/// Header-only FORMERR reply (no question section) for a query that cannot be parsed
+/// safely. None when the packet is too short to carry an id.
+pub fn build_formerr_header(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < DNS_HEADER_LEN {
+        return None;
+    }
+    let flags = u16::from_be_bytes([query[2], query[3]]);
+    let opcode = flags & 0x7800;
+    let resp_flags = FLAG_QR | opcode | (flags & FLAG_RD) | FLAG_RA | 1;
+    let mut out = Vec::with_capacity(DNS_HEADER_LEN);
+    out.extend_from_slice(&query[0..2]);
+    out.extend_from_slice(&resp_flags.to_be_bytes());
+    out.extend_from_slice(&[0u8; 8]);
+    Some(out)
+}
+
 /// Decode a DNS domain name starting at `start`, supporting RFC 1035 compression pointers.
 /// Returns `(normalized_lowercase_domain, next_offset_after_name_in_packet)`.
 pub fn decode_dns_name(packet: &[u8], start: usize) -> Result<(String, usize), &'static str> {
@@ -219,6 +299,12 @@ pub fn decode_dns_name(packet: &[u8], start: usize) -> Result<(String, usize), &
         pos += 1;
         if pos + label_len > packet.len() {
             return Err("truncated DNS label");
+        }
+        // A '.' inside one label would decode to the same text as several labels
+        // (`\x0cwww.bank.com` == `www` `bank` `com`) and could poison the cache entry of
+        // the real name (rust-bugs #3). No real host name has one.
+        if packet[pos..pos + label_len].contains(&b'.') {
+            return Err(ERR_DOT_IN_LABEL);
         }
 
         total_len += label_len + 1;
@@ -317,6 +403,22 @@ fn scan_edns_udp_size(
 /// - `"nodata"`: `RCODE=0` (`NOERROR`), `ANCOUNT=0`, minimal SOA authority record for all QTYPEs
 ///
 /// Echoes an EDNS0 OPT record when the client query included EDNS0 (RFC 6891).
+/// Scam warning page (`src/scam.rs`): `A` = the local sinkhole address, `AAAA` = no data, both
+/// with TTL 0 so the system resolver never caches the answer and hands it to another app.
+pub fn build_scam_sinkhole_response(query: &[u8], parsed: &DnsQuestion) -> Vec<u8> {
+    if parsed.qtype != QTYPE_A {
+        return build_blocked_response_with_ttl(query, parsed, "nodata", 0);
+    }
+    let mut resp = build_blocked_response_with_ttl(query, parsed, "null_ip", 0);
+    // The A answer's RDATA is the last 4 bytes before an optional OPT record.
+    // name pointer (2) + type (2) + class (2) + TTL (4) + RDLENGTH (2) after the question.
+    let rdata_at = parsed.question_end + 12;
+    if resp.len() >= rdata_at + 4 {
+        resp[rdata_at..rdata_at + 4].copy_from_slice(&crate::scam::SINKHOLE_V4);
+    }
+    resp
+}
+
 pub fn build_blocked_response(query: &[u8], parsed: &DnsQuestion, mode: &str) -> Vec<u8> {
     build_blocked_response_with_ttl(query, parsed, mode, BLOCKED_TTL)
 }
@@ -363,7 +465,7 @@ fn build_blocked_response_with_ttl(
                 out.extend_from_slice(&QCLASS_IN.to_be_bytes());
                 out.extend_from_slice(&ttl.to_be_bytes());
                 out.extend_from_slice(&4u16.to_be_bytes());
-                out.extend_from_slice(&[0, 0, 0, 0]); // 0.0.0.0
+                out.extend_from_slice(&crate::dnsadv::block_ip4()); // 0.0.0.0 unless set
             }
             QTYPE_AAAA => {
                 out.extend_from_slice(&[0xC0, 0x0C]);
@@ -371,7 +473,7 @@ fn build_blocked_response_with_ttl(
                 out.extend_from_slice(&QCLASS_IN.to_be_bytes());
                 out.extend_from_slice(&ttl.to_be_bytes());
                 out.extend_from_slice(&16u16.to_be_bytes());
-                out.extend_from_slice(&[0u8; 16]); // ::
+                out.extend_from_slice(&crate::dnsadv::block_ip6()); // :: unless set
             }
             _ => {}
         }
@@ -505,9 +607,7 @@ pub fn build_safesearch_response(query: &[u8], parsed: &DnsQuestion) -> Option<V
     }
     let dom = parsed.qname.as_str();
 
-    let is_google = dom == "google.com"
-        || dom == "www.google.com"
-        || is_google_cc_domain(dom);
+    let is_google = dom == "google.com" || dom == "www.google.com" || is_google_cc_domain(dom);
     let is_youtube = matches!(
         dom,
         "youtube.com"
@@ -520,18 +620,38 @@ pub fn build_safesearch_response(query: &[u8], parsed: &DnsQuestion) -> Option<V
     );
     if is_google || is_youtube {
         let v4 = Some(Ipv4Addr::new(216, 239, 38, 120));
-        let v6 = Some(Ipv6Addr::new(0x2001, 0x4860, 0x4802, 0x0032, 0, 0, 0, 0x0078));
-        return Some(build_synthetic_ip_response(query, parsed, v4, v6, SAFESEARCH_TTL));
+        let v6 = Some(Ipv6Addr::new(
+            0x2001, 0x4860, 0x4802, 0x0032, 0, 0, 0, 0x0078,
+        ));
+        return Some(build_synthetic_ip_response(
+            query,
+            parsed,
+            v4,
+            v6,
+            SAFESEARCH_TTL,
+        ));
     }
 
     if dom == "bing.com" || dom == "www.bing.com" {
         let v4 = Some(Ipv4Addr::new(204, 79, 197, 220));
-        return Some(build_synthetic_ip_response(query, parsed, v4, None, SAFESEARCH_TTL));
+        return Some(build_synthetic_ip_response(
+            query,
+            parsed,
+            v4,
+            None,
+            SAFESEARCH_TTL,
+        ));
     }
 
     if dom == "duckduckgo.com" || dom == "www.duckduckgo.com" {
         let v4 = Some(Ipv4Addr::new(52, 149, 247, 1));
-        return Some(build_synthetic_ip_response(query, parsed, v4, None, SAFESEARCH_TTL));
+        return Some(build_synthetic_ip_response(
+            query,
+            parsed,
+            v4,
+            None,
+            SAFESEARCH_TTL,
+        ));
     }
 
     None
@@ -543,19 +663,19 @@ const GOOGLE_SEARCH_SUFFIXES: &[&str] = &[
     "com", "ad", "ae", "com.af", "com.ag", "al", "am", "co.ao", "com.ar", "as", "at", "com.au",
     "az", "ba", "com.bd", "be", "bf", "bg", "com.bh", "bi", "bj", "com.bn", "com.bo", "com.br",
     "bs", "bt", "co.bw", "by", "com.bz", "ca", "cd", "cf", "cg", "ch", "ci", "co.ck", "cl", "cm",
-    "cn", "com.co", "co.cr", "com.cu", "cv", "com.cy", "cz", "de", "dj", "dk", "dm", "com.do", "dz",
-    "com.ec", "ee", "com.eg", "es", "com.et", "fi", "com.fj", "fm", "fr", "ga", "ge", "gg",
-    "com.gh", "com.gi", "gl", "gm", "gr", "com.gt", "gy", "com.hk", "hn", "hr", "ht", "hu", "co.id",
-    "ie", "co.il", "im", "co.in", "iq", "is", "it", "je", "com.jm", "jo", "co.jp", "co.ke",
-    "com.kh", "ki", "kg", "co.kr", "com.kw", "kz", "la", "com.lb", "li", "lk", "co.ls", "lt", "lu",
-    "lv", "com.ly", "co.ma", "md", "me", "mg", "mk", "ml", "com.mm", "mn", "com.mt", "mu", "mv",
-    "mw", "com.mx", "com.my", "co.mz", "com.na", "com.ng", "com.ni", "ne", "nl", "no", "com.np",
-    "nr", "nu", "co.nz", "com.om", "com.pa", "com.pe", "com.pg", "com.ph", "com.pk", "pl", "pn",
-    "com.pr", "ps", "pt", "com.py", "com.qa", "ro", "ru", "rw", "com.sa", "com.sb", "sc", "se",
-    "com.sg", "sh", "si", "sk", "com.sl", "sn", "so", "sm", "sr", "st", "com.sv", "td", "tg",
-    "co.th", "com.tj", "tl", "tm", "tn", "to", "com.tr", "tt", "com.tw", "co.tz", "com.ua", "co.ug",
-    "co.uk", "com.uy", "co.uz", "com.vc", "co.ve", "co.vi", "com.vn", "vu", "ws", "rs", "co.za",
-    "co.zm", "co.zw", "cat",
+    "cn", "com.co", "co.cr", "com.cu", "cv", "com.cy", "cz", "de", "dj", "dk", "dm", "com.do",
+    "dz", "com.ec", "ee", "com.eg", "es", "com.et", "fi", "com.fj", "fm", "fr", "ga", "ge", "gg",
+    "com.gh", "com.gi", "gl", "gm", "gr", "com.gt", "gy", "com.hk", "hn", "hr", "ht", "hu",
+    "co.id", "ie", "co.il", "im", "co.in", "iq", "is", "it", "je", "com.jm", "jo", "co.jp",
+    "co.ke", "com.kh", "ki", "kg", "co.kr", "com.kw", "kz", "la", "com.lb", "li", "lk", "co.ls",
+    "lt", "lu", "lv", "com.ly", "co.ma", "md", "me", "mg", "mk", "ml", "com.mm", "mn", "com.mt",
+    "mu", "mv", "mw", "com.mx", "com.my", "co.mz", "com.na", "com.ng", "com.ni", "ne", "nl", "no",
+    "com.np", "nr", "nu", "co.nz", "com.om", "com.pa", "com.pe", "com.pg", "com.ph", "com.pk",
+    "pl", "pn", "com.pr", "ps", "pt", "com.py", "com.qa", "ro", "ru", "rw", "com.sa", "com.sb",
+    "sc", "se", "com.sg", "sh", "si", "sk", "com.sl", "sn", "so", "sm", "sr", "st", "com.sv", "td",
+    "tg", "co.th", "com.tj", "tl", "tm", "tn", "to", "com.tr", "tt", "com.tw", "co.tz", "com.ua",
+    "co.ug", "co.uk", "com.uy", "co.uz", "com.vc", "co.ve", "co.vi", "com.vn", "vu", "ws", "rs",
+    "co.za", "co.zm", "co.zw", "cat",
 ];
 
 /// `google.<suffix>` or `www.google.<suffix>` for every Google search domain.
@@ -567,23 +687,46 @@ fn is_google_cc_domain(dom: &str) -> bool {
     GOOGLE_SEARCH_SUFFIXES.contains(&tld)
 }
 
+/// OS connectivity-check / captive-portal probe names: a portal answering these with its
+/// private IP must reach the client, or Android shows "no internet" instead of "Sign in".
+const CONNECTIVITY_CHECK_NAMES: &[&str] = &[
+    "connectivitycheck.gstatic.com",
+    "connectivitycheck.android.com",
+    "clients3.google.com",
+    "captive.apple.com",
+    "www.msftconnecttest.com",
+    "detectportal.firefox.com",
+    "nmcheck.gnome.org",
+];
+
+/// `true` for an OS connectivity-check / captive-portal probe name (case-insensitive,
+/// trailing dot ignored). These are asked from the network's own DNS first, so a captive
+/// portal that only allows its own resolver still gets its "Sign in" prompt.
+pub(crate) fn is_connectivity_check_name(qname: &str) -> bool {
+    let d = qname.trim_end_matches('.');
+    CONNECTIVITY_CHECK_NAMES
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(d))
+}
+
+/// The network's own DNS is tried as a last resort only when the upstream path gave no usable
+/// answer (error, timeout, SERVFAIL/NOTIMP/REFUSED; NXDOMAIN is a real answer), it was not
+/// already asked for this name, and no proxy carries DNS.
+fn wants_network_last_resort(
+    res: &Result<(Vec<u8>, bool), String>,
+    already_tried: bool,
+    proxy_active: bool,
+) -> bool {
+    let usable = matches!(res, Ok((r, _)) if !is_soft_fail(r));
+    !usable && !already_tried && !proxy_active
+}
+
 /// Returns `true` if the queried hostname is a local/private name exempt from DNS rebinding checks.
 pub fn is_local_or_private_domain(domain: &str) -> bool {
     let d = domain.trim_end_matches('.');
     if d.is_empty() || !d.contains('.') {
         return true;
     }
-    // OS connectivity-check / captive-portal probe names: a portal answering these with its
-    // private IP must reach the client, or Android shows "no internet" instead of "Sign in".
-    const CONNECTIVITY_CHECK_NAMES: &[&str] = &[
-        "connectivitycheck.gstatic.com",
-        "connectivitycheck.android.com",
-        "clients3.google.com",
-        "captive.apple.com",
-        "www.msftconnecttest.com",
-        "detectportal.firefox.com",
-        "nmcheck.gnome.org",
-    ];
     // Suffixes that legitimately resolve to LAN addresses (router UIs, Plex, wildcard-IP DNS).
     const LAN_SUFFIXES: &[&str] = &[
         ".localhost",
@@ -626,9 +769,9 @@ fn is_private_or_non_global_v4(ip: Ipv4Addr) -> bool {
         || (o[0] == 192 && o[1] == 168) // 192.168.0.0/16 (RFC 1918)
         || (224..=239).contains(&o[0]) // 224.0.0.0/4 (multicast)
         || o == [255, 255, 255, 255] // limited broadcast
-    // 100.64.0.0/10 (CGNAT) is deliberately NOT treated as private: carrier-internal services
-    // (MMS/IMS/APN hosts) and Tailscale names legitimately resolve there, and blocking them would
-    // cut those services (owner's fail-open rule). See review DNS #6 notes.
+                                     // 100.64.0.0/10 (CGNAT) is deliberately NOT treated as private: carrier-internal services
+                                     // (MMS/IMS/APN hosts) and Tailscale names legitimately resolve there, and blocking them would
+                                     // cut those services (owner's fail-open rule). See review DNS #6 notes.
 }
 
 fn is_private_or_non_global_v6(ip: Ipv6Addr) -> bool {
@@ -716,9 +859,7 @@ pub fn response_alias_targets(resp: &[u8]) -> Vec<String> {
         }
         let target_at = match rtype {
             QTYPE_CNAME | QTYPE_DNAME if rdlen > 0 => Some(pos),
-            QTYPE_HTTPS | QTYPE_SVCB
-                if rdlen >= 3 && resp[pos] == 0 && resp[pos + 1] == 0 =>
-            {
+            QTYPE_HTTPS | QTYPE_SVCB if rdlen >= 3 && resp[pos] == 0 && resp[pos + 1] == 0 => {
                 Some(pos + 2)
             }
             _ => None,
@@ -754,7 +895,15 @@ fn question_range(msg: &[u8]) -> Option<std::ops::Range<usize>> {
 /// A reply really answers `query`: same ID, QR=1 and the same question (case-insensitive).
 /// An error reply without a question section (e.g. FORMERR) is accepted.
 fn response_matches_query(resp: &[u8], query: &[u8]) -> bool {
-    if resp.len() < DNS_HEADER_LEN || query.len() < 2 || resp[..2] != query[..2] {
+    if query.len() < 2 || resp.get(..2) != Some(&query[..2]) {
+        return false;
+    }
+    response_matches_question(resp, query)
+}
+
+/// [`response_matches_query`] without the ID check (DoH: the ID carries no meaning there).
+fn response_matches_question(resp: &[u8], query: &[u8]) -> bool {
+    if resp.len() < DNS_HEADER_LEN || query.len() < 2 {
         return false;
     }
     if resp[2] & 0x80 == 0 {
@@ -781,7 +930,9 @@ fn query_do_bit(packet: &[u8], parsed: &DnsQuestion) -> bool {
     match find_opt_rr(packet) {
         Some((start, _)) => {
             // OPT RR: name(1) type(2) class(2) ttl(4: ext-rcode, version, flags hi, flags lo)
-            packet.get(start + 1 + 2 + 2 + 2).is_some_and(|b| b & 0x80 != 0)
+            packet
+                .get(start + 1 + 2 + 2 + 2)
+                .is_some_and(|b| b & 0x80 != 0)
         }
         None => false,
     }
@@ -929,7 +1080,9 @@ fn svcb_hints_private(resp: &[u8], start: usize, end: usize) -> bool {
         if pos >= end {
             return false;
         }
-        let Some(&len) = resp.get(pos) else { return false };
+        let Some(&len) = resp.get(pos) else {
+            return false;
+        };
         if len & 0xC0 != 0 {
             return false;
         }
@@ -993,6 +1146,23 @@ fn build_truncated_response(query: &[u8], parsed: &DnsQuestion) -> Vec<u8> {
 
 /// Set every TTL in a DNS response to 0 (OPT pseudo-RR left alone) so resolvers do not cache it.
 pub fn zero_response_ttls(resp: &mut [u8]) {
+    cap_response_ttls(resp, 0);
+}
+
+fn cap_temp_allow_ttl(mut resp: Vec<u8>, temp_allow: bool) -> Vec<u8> {
+    if temp_allow {
+        cap_response_ttls(&mut resp, TEMP_ALLOW_MAX_TTL);
+    }
+    resp
+}
+
+/// Longest TTL handed out for a host allowed for now with "Continue anyway", so apps and
+/// netd stop using the answer soon after the allow ends (rust-bugs #4).
+pub const TEMP_ALLOW_MAX_TTL: u32 = 60;
+
+/// Lower every TTL in a DNS response (and the SOA MINIMUM) to at most `max` (OPT pseudo-RR
+/// left alone).
+pub fn cap_response_ttls(resp: &mut [u8], max: u32) {
     if resp.len() < DNS_HEADER_LEN {
         return;
     }
@@ -1018,11 +1188,17 @@ pub fn zero_response_ttls(resp: &mut [u8]) {
         let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
         let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
         if rtype != QTYPE_OPT {
-            resp[pos + 4..pos + 8].copy_from_slice(&[0, 0, 0, 0]);
+            let cap = |b: &mut [u8]| {
+                let v = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+                if v > max {
+                    b.copy_from_slice(&max.to_be_bytes());
+                }
+            };
+            cap(&mut resp[pos + 4..pos + 8]);
             if rtype == QTYPE_SOA && pos + 10 + rdlen <= resp.len() && rdlen >= 4 {
                 // SOA MINIMUM is the last 4 bytes of RDATA (negative-caching TTL).
                 let m = pos + 10 + rdlen - 4;
-                resp[m..m + 4].copy_from_slice(&[0, 0, 0, 0]);
+                cap(&mut resp[m..m + 4]);
             }
         }
         pos += 10 + rdlen;
@@ -1189,7 +1365,8 @@ pub fn qtype_name(qtype: u16) -> &'static str {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
-    pub qname: String,
+    /// Shared by the cache map key, its LRU node and the in-flight map (one allocation).
+    pub qname: Arc<str>,
     pub qtype: u16,
     pub qclass: u16,
     /// EDNS DO bit of the query: DNSSEC-validating clients get their own (RRSIG) answers.
@@ -1523,7 +1700,22 @@ struct PooledTls {
 struct TlsPool {
     idle: Mutex<HashMap<String, Vec<PooledTls>>>,
     /// Per-upstream cap on concurrent new connections (see `POOL_MAX_NEW_CONNS_PER_HOST`).
-    new_conn_slots: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    new_conn_slots: Mutex<HashMap<String, Arc<PoolGate>>>,
+}
+
+/// Per-upstream new-connection slots, and a signal when a connection is returned to the pool.
+struct PoolGate {
+    slots: Arc<tokio::sync::Semaphore>,
+    returned: tokio::sync::Notify,
+}
+
+impl PoolGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(POOL_MAX_NEW_CONNS_PER_HOST)),
+            returned: tokio::sync::Notify::new(),
+        })
+    }
 }
 
 /// Non-blocking check whether an idle pooled socket was already closed by the peer
@@ -1595,22 +1787,25 @@ impl TlsPool {
         })
     }
 
-    /// Semaphore limiting concurrent new connections to one upstream.
-    fn new_conn_slots(&self, key: &str) -> Arc<tokio::sync::Semaphore> {
+    /// Slots limiting concurrent new connections to one upstream, plus its return signal.
+    fn new_conn_slots(&self, key: &str) -> Arc<PoolGate> {
         match self.new_conn_slots.lock() {
             Ok(mut guard) => guard
                 .entry(key.to_string())
-                .or_insert_with(|| {
-                    Arc::new(tokio::sync::Semaphore::new(POOL_MAX_NEW_CONNS_PER_HOST))
-                })
+                .or_insert_with(PoolGate::new)
                 .clone(),
-            // Poisoned lock: fall back to a private, uncapped-in-practice semaphore (old behaviour).
-            Err(_) => Arc::new(tokio::sync::Semaphore::new(POOL_MAX_NEW_CONNS_PER_HOST)),
+            // Poisoned lock: fall back to a private gate (old behaviour).
+            Err(_) => PoolGate::new(),
         }
     }
 
-    /// Return a healthy keep-alive TLS stream to the pool.
+    /// Return a healthy keep-alive TLS stream to the pool and wake queries waiting for one.
     fn checkin(&self, key: String, stream: TlsStream<TcpStream>) {
+        let gate = self
+            .new_conn_slots
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&key).cloned());
         if let Ok(mut guard) = self.idle.lock() {
             let list = guard.entry(key).or_default();
             if list.len() < POOL_MAX_IDLE_PER_HOST {
@@ -1619,6 +1814,9 @@ impl TlsPool {
                     last_used: Instant::now(),
                 });
             }
+        }
+        if let Some(gate) = gate {
+            gate.returned.notify_waiters();
         }
     }
 
@@ -1655,6 +1853,31 @@ pub fn network_generation() -> u64 {
 
 /// Flush all pooled DNS upstream sockets, bootstrap entries, and bump `network_generation()`
 /// so `DnsCache` and `https.rs` drop stale SIM-1 connections and CDN IPs on SIM/network switch.
+/// Time spent in suspend since the first call (CLOCK_BOOTTIME - CLOCK_MONOTONIC, relative).
+pub fn suspended_since_start() -> Duration {
+    fn now_ns(clock: libc::clockid_t) -> Option<u128> {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        (unsafe { libc::clock_gettime(clock, &mut ts) } == 0)
+            .then(|| ts.tv_sec as u128 * 1_000_000_000 + ts.tv_nsec as u128)
+    }
+    static BASE: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let gap = match (now_ns(libc::CLOCK_BOOTTIME), now_ns(libc::CLOCK_MONOTONIC)) {
+        (Some(b), Some(m)) => b.saturating_sub(m),
+        _ => return Duration::ZERO,
+    };
+    let base = *BASE.get_or_init(|| gap);
+    Duration::from_nanos(gap.saturating_sub(base).min(u64::MAX as u128) as u64)
+}
+
+/// `Instant::now()` that also advances while the phone sleeps. `Instant` (CLOCK_MONOTONIC)
+/// stops in suspend, so a 1 h TTL could last a whole night; caches and expiries use this.
+pub fn boot_now() -> Instant {
+    Instant::now() + suspended_since_start()
+}
+
 pub fn on_network_changed() -> u64 {
     clear_tls_pool();
     NET_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
@@ -1705,9 +1928,7 @@ fn hardcoded_bootstrap_ip(host_lower: &str) -> Option<IpAddr> {
             Some(IpAddr::V4(Ipv4Addr::new(94, 140, 14, 14)))
         }
         "dns.quad9.net" | "dns9.quad9.net" => Some(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))),
-        "doh.opendns.com" | "dns.opendns.com" => {
-            Some(IpAddr::V4(Ipv4Addr::new(208, 67, 222, 222)))
-        }
+        "doh.opendns.com" | "dns.opendns.com" => Some(IpAddr::V4(Ipv4Addr::new(208, 67, 222, 222))),
         "dns.nextdns.io" => Some(IpAddr::V4(Ipv4Addr::new(45, 90, 28, 0))),
         "adblock.dns.mullvad.net" => Some(IpAddr::V4(Ipv4Addr::new(194, 242, 2, 3))),
         "dns.mullvad.net" => Some(IpAddr::V4(Ipv4Addr::new(194, 242, 2, 2))),
@@ -1750,16 +1971,15 @@ impl Drop for InflightGuard<'_> {
 /// discovery name `ipv4only.arpa` and every reverse lookup under `.arpa`.
 pub(crate) fn is_never_filtered_name(qname: &str) -> bool {
     let n = qname.trim_end_matches('.').to_ascii_lowercase();
-    n == "3gppnetwork.org"
-        || n.ends_with(".3gppnetwork.org")
-        || n == "arpa"
-        || n.ends_with(".arpa")
+    n == "3gppnetwork.org" || n.ends_with(".3gppnetwork.org") || n == "arpa" || n.ends_with(".arpa")
 }
 
 /// Firefox's DoH canary domain (`use-application-dns.net`). Answering it with NXDOMAIN
 /// keeps Firefox's default ("automatic") DNS-over-HTTPS off, so the filter still sees it.
 pub(crate) fn is_doh_canary(qname: &str) -> bool {
-    qname.trim_end_matches('.').eq_ignore_ascii_case("use-application-dns.net")
+    qname
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case("use-application-dns.net")
 }
 
 /// Well-known public DoH/DoT resolver hostnames (review module #6b). Only blocked when the
@@ -1804,16 +2024,22 @@ pub(crate) fn set_private_dns_specifier(spec: &str) {
 
 pub(crate) fn is_private_dns_host(qname: &str) -> bool {
     let n = qname.trim_end_matches('.').to_ascii_lowercase();
-    let Ok(spec) = PRIVATE_DNS_SPECIFIER.lock() else { return false };
+    let Ok(spec) = PRIVATE_DNS_SPECIFIER.lock() else {
+        return false;
+    };
     !spec.is_empty()
         && !n.is_empty()
-        && (*spec == n || (spec.len() > n.len() && spec.ends_with(&n) && spec.as_bytes()[spec.len() - n.len() - 1] == b'.'))
+        && (*spec == n
+            || (spec.len() > n.len()
+                && spec.ends_with(&n)
+                && spec.as_bytes()[spec.len() - n.len() - 1] == b'.'))
 }
 
 pub(crate) fn is_known_doh_host(qname: &str) -> bool {
     let n = qname.trim_end_matches('.').to_ascii_lowercase();
     KNOWN_DOH_HOSTS.iter().any(|h| {
-        n == *h || (n.len() > h.len() && n.ends_with(h) && n.as_bytes()[n.len() - h.len() - 1] == b'.')
+        n == *h
+            || (n.len() > h.len() && n.ends_with(h) && n.as_bytes()[n.len() - h.len() - 1] == b'.')
     })
 }
 
@@ -1826,8 +2052,100 @@ fn block_mode_static(mode: &str) -> &'static str {
     }
 }
 
+/// What the DNS path reads from the config, derived once per config change (not per query):
+/// no lock on the hot path, no per-query copies of the per-app rules or app lists.
+struct DnsSnapshot {
+    /// `ConfigLock::revision` this was built from.
+    revision: u64,
+    enabled: bool,
+    /// Bypass + DNS-direct apps (`uid % 100000`), sorted, no duplicates. Empty while disabled.
+    bypass_apps: Vec<u32>,
+    /// Per-app rules. Empty while disabled.
+    app_rules: Vec<crate::config::AppRule>,
+    /// Block mode for per-app blocks ("null_ip" while disabled, as before).
+    app_block_mode: &'static str,
+    blocked_ttl: u32,
+    cache_size: usize,
+    dns_rebinding_protection: bool,
+    safe_search_enabled: bool,
+    /// `https_mitm_enabled && system_ca_trust`; the `disable_ca` flag is checked per query.
+    https_mitm_wanted: bool,
+    dns_block_mode: &'static str,
+    block_doh_bypass: bool,
+    local_names_to_network: bool,
+    fallback_domains: Vec<String>,
+    block_ech: bool,
+    scam_warning_page: bool,
+    https_uids: Vec<u32>,
+    strict_encrypted_dns: bool,
+    upstream_mode: String,
+    upstream_dns: String,
+    fallback_dns: String,
+    proxy: ProxyConfig,
+    dns_timeout_ms: u32,
+}
+
+impl DnsSnapshot {
+    fn build(cfg: &crate::config::Config, revision: u64) -> Self {
+        let (bypass_apps, app_rules, app_block_mode, blocked_ttl) = if cfg.enabled {
+            let mut apps: Vec<u32> = cfg
+                .excluded_uids
+                .iter()
+                .chain(cfg.dns_direct_uids.iter())
+                .map(|u| u % 100_000)
+                .collect();
+            apps.sort_unstable();
+            apps.dedup();
+            (
+                apps,
+                cfg.app_rules.clone(),
+                block_mode_static(&cfg.dns_block_mode),
+                cfg.blocked_ttl,
+            )
+        } else {
+            (Vec::new(), Vec::new(), "null_ip", BLOCKED_TTL)
+        };
+        Self {
+            revision,
+            enabled: cfg.enabled,
+            bypass_apps,
+            app_rules,
+            app_block_mode,
+            blocked_ttl,
+            cache_size: cfg.cache_size,
+            dns_rebinding_protection: cfg.dns_rebinding_protection,
+            safe_search_enabled: cfg.safe_search_enabled,
+            https_mitm_wanted: cfg.https_mitm_enabled && cfg.system_ca_trust,
+            dns_block_mode: block_mode_static(&cfg.dns_block_mode),
+            block_doh_bypass: cfg.block_doh_bypass,
+            local_names_to_network: cfg.local_names_to_network,
+            fallback_domains: cfg.fallback_domains.clone(),
+            block_ech: cfg.block_ech,
+            scam_warning_page: cfg.scam_warning_page,
+            https_uids: cfg.https_uids.clone(),
+            strict_encrypted_dns: cfg.strict_encrypted_dns,
+            upstream_mode: cfg.upstream_mode.clone(),
+            upstream_dns: cfg.upstream_dns.clone(),
+            fallback_dns: cfg.fallback_dns.clone(),
+            proxy: cfg.proxy.clone(),
+            dns_timeout_ms: cfg.tuning.dns_timeout_ms,
+        }
+    }
+
+    fn is_bypassed(&self, uid: u32) -> bool {
+        uid >= 10_000 && self.bypass_apps.binary_search(&(uid % 100_000)).is_ok()
+    }
+
+    /// Same as `Config::https_mitm_effective`.
+    fn https_mitm_effective(&self) -> bool {
+        self.https_mitm_wanted && !crate::config::ca_disable_flag_present()
+    }
+}
+
 pub struct DnsContext {
     config: SharedConfig,
+    /// Derived from `config`, rebuilt on the first query after a config change.
+    snapshot: Mutex<Option<Arc<DnsSnapshot>>>,
     filter: Arc<FilterEngine>,
     stats: Arc<Stats>,
     cache: Mutex<DnsCache>,
@@ -1845,6 +2163,9 @@ pub struct DnsContext {
     udp_query_slots: Arc<tokio::sync::Semaphore>,
     /// Concurrent DNS-over-TCP client connections.
     tcp_client_slots: Arc<tokio::sync::Semaphore>,
+    /// Tests: the network's DNS servers, instead of asking the system.
+    #[cfg(test)]
+    test_network_dns: Mutex<Option<Vec<String>>>,
 }
 
 /// Slot in `DnsContext::detached_primaries`; released on drop.
@@ -1891,6 +2212,7 @@ impl DnsContext {
 
         Arc::new(Self {
             config,
+            snapshot: Mutex::new(None),
             filter,
             stats,
             cache: Mutex::new(DnsCache::new(initial_cache_size)),
@@ -1903,6 +2225,8 @@ impl DnsContext {
             upstream_slots: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_UPSTREAM)),
             udp_query_slots: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_UDP_QUERIES)),
             tcp_client_slots: Arc::new(tokio::sync::Semaphore::new(MAX_TCP_CLIENTS)),
+            #[cfg(test)]
+            test_network_dns: Mutex::new(None),
         })
     }
 
@@ -1912,6 +2236,11 @@ impl DnsContext {
             self.upstream_timeout_ms
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+
+    /// Whole budget of one cache-miss lookup (see `LOOKUP_DEADLINE_MIN`).
+    fn lookup_budget(&self) -> Duration {
+        (self.upstream_timeout() + Duration::from_millis(2300)).max(LOOKUP_DEADLINE_MIN)
     }
 
     /// Budget for one exchange on an already-open pooled connection.
@@ -1982,7 +2311,36 @@ impl DnsContext {
             .map_err(|e| format!("tls handshake {}: {}", host, e))
     }
 
+    /// The config as the DNS path needs it. Rebuilt (one config read) only when the config
+    /// changed since the last build; otherwise a lock-free revision check and an `Arc` clone.
+    async fn snapshot(&self) -> Arc<DnsSnapshot> {
+        // Read before the config lock: a write that lands meanwhile moves the revision again,
+        // so the next query rebuilds (never a stale copy marked as current).
+        let revision = self.config.revision();
+        if let Some(snap) = self
+            .snapshot
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|s| s.revision == revision).cloned())
+        {
+            return snap;
+        }
+        let snap = {
+            let cfg = self.config.read().await;
+            crate::dnsadv::sync_block_ips(&cfg.block_ip4, &cfg.block_ip6);
+            Arc::new(DnsSnapshot::build(&cfg, revision))
+        };
+        if let Ok(mut g) = self.snapshot.lock() {
+            // Keep a newer copy another query built meanwhile.
+            if g.as_ref().is_none_or(|s| s.revision <= revision) {
+                *g = Some(Arc::clone(&snap));
+            }
+        }
+        snap
+    }
+
     /// Process a single raw DNS query packet and return the wire response.
+    #[allow(dead_code)] // used by the tests
     pub async fn handle_query(self: &Arc<Self>, query: &[u8], is_tcp: bool) -> Option<Vec<u8>> {
         self.handle_query_with_uid(query, is_tcp, None).await
     }
@@ -1999,38 +2357,40 @@ impl DnsContext {
         is_tcp: bool,
         client_uid: Option<u32>,
     ) -> Option<Vec<u8>> {
-        let (enabled, excluded_apps, app_rules, block_mode) = {
-            let cfg = self.config.read().await;
-            if cfg.enabled {
-                (
-                    true,
-                    cfg.excluded_uids
-                        .iter()
-                        .chain(cfg.dns_direct_uids.iter())
-                        .map(|u| u % 100_000)
-                        .collect::<Vec<u32>>(),
-                    cfg.app_rules.clone(),
-                    block_mode_static(&cfg.dns_block_mode),
-                )
-            } else {
-                (false, Vec::new(), Vec::new(), "null_ip")
-            }
-        };
+        let arrived = Instant::now();
+        let snap = self.snapshot().await;
+        let enabled = snap.enabled;
+        let excluded_apps = &snap.bypass_apps;
+        let app_rules = &snap.app_rules;
+        let block_mode = snap.app_block_mode;
         let blocked_ttl_val = if excluded_apps.is_empty() && app_rules.is_empty() {
-            BLOCKED_TTL
+            snap.blocked_ttl
         } else {
             0
         };
-        let is_bypassed = |uid: u32| uid >= 10_000 && excluded_apps.contains(&(uid % 100_000));
+        let is_bypassed = |uid: u32| snap.is_bypassed(uid);
         // Attribute the lookup to an app (Bypass, per-app rules, per-app log: issues #14, #15).
         // Android sends app lookups from netd as root / AID_DNS; the app is found from the
         // lookups netd has in progress. With several apps waiting at once it stays unknown.
         let (bypass, uid) = match client_uid {
             Some(u) if is_bypassed(u) => (true, Some(u)),
-            Some(u) if enabled && (u == crate::requester::AID_ROOT || u == crate::requester::AID_DNS) => {
-                let pending = crate::requester::pending_lookup_uids();
+            Some(u)
+                if enabled
+                    && (u == crate::requester::AID_ROOT || u == crate::requester::AID_DNS)
+                    && needs_app_attribution(
+                        excluded_apps,
+                        app_rules,
+                        self.stats.is_logging_enabled(),
+                    ) =>
+            {
+                // A dump of every unix socket on the phone: only when a feature needs the app,
+                // off the async workers, and one dump serves a whole burst of lookups.
+                let pending = crate::requester::pending_lookup_uids_since(arrived).await;
                 let apps: Vec<u32> = pending.into_iter().filter(|p| *p >= 10_000).collect();
-                if !excluded_apps.is_empty() && !apps.is_empty() && apps.iter().all(|p| is_bypassed(*p)) {
+                if !excluded_apps.is_empty()
+                    && !apps.is_empty()
+                    && apps.iter().all(|p| is_bypassed(*p))
+                {
                     (true, Some(apps[0]))
                 } else if apps.len() == 1 {
                     (false, Some(apps[0]))
@@ -2042,8 +2402,10 @@ impl DnsContext {
         };
         let mut bypass = bypass;
         let mut zero_ttl = bypass;
+        // Parsed once for the per-app rules and the lookup itself.
+        let parsed_query = parse_dns_query(query);
         if !app_rules.is_empty() {
-            if let Ok(parsed) = parse_dns_query(query) {
+            if let Ok(parsed) = &parsed_query {
                 if app_rules.iter().any(|r| r.matches(&parsed.qname)) {
                     // A per-app answer must never be cached by netd and shared with other apps.
                     zero_ttl = true;
@@ -2057,10 +2419,17 @@ impl DnsContext {
                         if let Some(r) = rule {
                             if r.is_block() && !bypass {
                                 let started = Instant::now();
-                                let mut resp = build_blocked_response(query, &parsed, block_mode);
+                                let mut resp = build_blocked_response(query, parsed, block_mode);
                                 zero_response_ttls(&mut resp);
-                                self.record(&parsed.qname, true, false, Some("app_rule"), started, Some(u));
-                                return Some(enforce_udp_limit(resp, query, &parsed, is_tcp));
+                                self.record(
+                                    &parsed.qname,
+                                    true,
+                                    false,
+                                    Some("app_rule"),
+                                    started,
+                                    Some(u),
+                                );
+                                return Some(enforce_udp_limit(resp, query, parsed, is_tcp));
                             } else if !r.is_block() {
                                 bypass = true;
                             }
@@ -2070,7 +2439,15 @@ impl DnsContext {
             }
         }
         let resp = self
-            .handle_query_impl(query, is_tcp, uid, bypass, blocked_ttl_val)
+            .handle_query_impl(
+                &snap,
+                query,
+                parsed_query,
+                is_tcp,
+                uid,
+                bypass,
+                blocked_ttl_val,
+            )
             .await?;
         if zero_ttl {
             // Never let netd cache (and share with other apps) an answer meant for one app.
@@ -2081,17 +2458,21 @@ impl DnsContext {
         Some(resp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_query_impl(
         self: &Arc<Self>,
+        snap: &Arc<DnsSnapshot>,
         query: &[u8],
+        parsed_query: Result<DnsQuestion, &'static str>,
         is_tcp: bool,
         client_uid: Option<u32>,
         bypass: bool,
         blocked_ttl_val: u32,
     ) -> Option<Vec<u8>> {
         let started = Instant::now();
-        let parsed = match parse_dns_query(query) {
+        let parsed = match parsed_query {
             Ok(q) => q,
+            Err(e) if e == ERR_DOT_IN_LABEL => return build_formerr_header(query),
             Err(_) => return None,
         };
         // Carrier (IMS / MMS / NAT64) and reverse-lookup names are never filtered (review module #7):
@@ -2107,16 +2488,29 @@ impl DnsContext {
             https_mitm_enabled,
             dns_block_mode,
             block_doh_bypass,
+            to_network,
+            block_ech,
+            scam_sinkhole_ok,
         ) = {
-            let cfg = self.config.read().await;
+            let cfg = &**snap;
             (
                 cfg.enabled,
                 cfg.cache_size,
                 cfg.dns_rebinding_protection,
                 cfg.safe_search_enabled,
                 cfg.https_mitm_effective(),
-                block_mode_static(&cfg.dns_block_mode),
+                cfg.dns_block_mode,
                 cfg.block_doh_bypass,
+                crate::dnsadv::wants_network_dns(
+                    &parsed.qname,
+                    cfg.local_names_to_network,
+                    &cfg.fallback_domains,
+                ),
+                cfg.block_ech,
+                // Scam warning page: only for a browser whose HTTPS traffic IHateAds filters.
+                // (HTTPS filtering being active is checked below with `https_mitm_enabled`.)
+                cfg.scam_warning_page
+                    && client_uid.is_some_and(|u| u >= 10_000 && cfg.https_uids.contains(&u)),
             )
         };
         let enabled = enabled && !bypass;
@@ -2124,6 +2518,8 @@ impl DnsContext {
 
         // 1. Check filter rules first (so newly blocked domains take effect immediately).
         let mut decision_reason: Option<&'static str> = None;
+        // Allowed only for now ("Continue anyway"): short TTLs, see TEMP_ALLOW_MAX_TTL.
+        let mut temp_allow = false;
         if enabled && !parsed.qname.is_empty() {
             // 0. Firefox DoH canary (review module #6): NXDOMAIN tells Firefox not to switch
             // on its own DNS-over-HTTPS by default, so its lookups keep coming through here.
@@ -2138,8 +2534,16 @@ impl DnsContext {
                 )
             };
             if is_doh_canary(&parsed.qname) && !user_allows(&parsed.qname) {
-                let resp = build_blocked_response_with_ttl(query, &parsed, "nxdomain", blocked_ttl_val);
-                self.record(&parsed.qname, true, false, Some("doh_canary"), started, client_uid);
+                let resp =
+                    build_blocked_response_with_ttl(query, &parsed, "nxdomain", blocked_ttl_val);
+                self.record(
+                    &parsed.qname,
+                    true,
+                    false,
+                    Some("doh_canary"),
+                    started,
+                    client_uid,
+                );
                 return Some(resp);
             }
             // 0b. Opt-in DoH/DoT bypass block (review module #6b, default off).
@@ -2148,22 +2552,66 @@ impl DnsContext {
                 && !is_private_dns_host(&parsed.qname)
                 && !user_allows(&parsed.qname)
             {
-                let resp = build_blocked_response_with_ttl(query, &parsed, "nxdomain", blocked_ttl_val);
-                self.record(&parsed.qname, true, false, Some("doh_bypass"), started, client_uid);
+                let resp =
+                    build_blocked_response_with_ttl(query, &parsed, "nxdomain", blocked_ttl_val);
+                self.record(
+                    &parsed.qname,
+                    true,
+                    false,
+                    Some("doh_bypass"),
+                    started,
+                    client_uid,
+                );
                 return Some(resp);
             }
             let decision = self.filter.check_domain(&parsed.qname);
             if decision.blocked {
-                let resp = build_blocked_response_with_ttl(query, &parsed, dns_block_mode, blocked_ttl_val);
-                self.record(&parsed.qname, true, false, decision.reason, started, client_uid);
+                if scam_sinkhole_ok
+                    && https_mitm_enabled
+                    && (parsed.qtype == QTYPE_A || parsed.qtype == QTYPE_AAAA)
+                    && self.filter.is_scam_domain(&parsed.qname)
+                {
+                    let resp = build_scam_sinkhole_response(query, &parsed);
+                    self.record(
+                        &parsed.qname,
+                        true,
+                        false,
+                        Some("scam_list"),
+                        started,
+                        client_uid,
+                    );
+                    return Some(resp);
+                }
+                let resp = build_blocked_response_with_ttl(
+                    query,
+                    &parsed,
+                    dns_block_mode,
+                    blocked_ttl_val,
+                );
+                self.record(
+                    &parsed.qname,
+                    true,
+                    false,
+                    decision.reason,
+                    started,
+                    client_uid,
+                );
                 return Some(resp);
             }
             decision_reason = decision.reason;
+            temp_allow = decision.reason == Some("temp_allow");
 
             // 1b. SafeSearch enforcement (Google, YouTube, Bing, DuckDuckGo)
             if safe_search_enabled {
                 if let Some(ss_resp) = build_safesearch_response(query, &parsed) {
-                    self.record(&parsed.qname, false, false, Some("safesearch"), started, client_uid);
+                    self.record(
+                        &parsed.qname,
+                        false,
+                        false,
+                        Some("safesearch"),
+                        started,
+                        client_uid,
+                    );
                     return Some(enforce_udp_limit(ss_resp, query, &parsed, is_tcp));
                 }
             }
@@ -2195,155 +2643,220 @@ impl DnsContext {
         let check_rebind = enabled
             && dns_rebinding_protection
             && decision_reason != Some("custom_allow")
+            && !to_network
             && !is_local_or_private_domain(&parsed.qname);
 
         // 2. Check in-memory LRU cache (lock released immediately, never held across .await).
         let cache_key = CacheKey {
-            qname: parsed.qname.clone(),
+            qname: Arc::from(parsed.qname.as_str()),
             qtype: parsed.qtype,
             qclass: parsed.qclass,
             do_bit: query_do_bit(query, &parsed),
         };
-        if cache_size > 0 {
-            let hit = {
-                if let Ok(mut guard) = self.cache.lock() {
-                    if guard.capacity != cache_size {
-                        guard.set_capacity(cache_size);
+        let mut rejoined = false;
+        let inflight_tx = loop {
+            if cache_size > 0 {
+                let hit = {
+                    if let Ok(mut guard) = self.cache.lock() {
+                        if guard.capacity != cache_size {
+                            guard.set_capacity(cache_size);
+                        }
+                        guard.get(&cache_key, parsed.id, parsed.flags, boot_now())
+                    } else {
+                        None
                     }
-                    guard.get(&cache_key, parsed.id, parsed.flags, Instant::now())
+                };
+                if let Some(hit) = hit {
+                    if let Some(reason) = self.answer_block_reason(
+                        &hit.response,
+                        &parsed.qname,
+                        check_cname,
+                        check_rebind,
+                    ) {
+                        if reason == "rebinding" {
+                            if let Ok(mut guard) = self.cache.lock() {
+                                guard.remove_key(&cache_key);
+                            }
+                        }
+                        let blocked_resp = build_blocked_response_with_ttl(
+                            query,
+                            &parsed,
+                            dns_block_mode,
+                            blocked_ttl_val,
+                        );
+                        self.record(
+                            &parsed.qname,
+                            true,
+                            false,
+                            Some(reason),
+                            started,
+                            client_uid,
+                        );
+                        return Some(enforce_udp_limit(blocked_resp, query, &parsed, is_tcp));
+                    }
+                    if hit.needs_refresh {
+                        let ctx_bg = Arc::clone(self);
+                        let q_bg = query.to_vec();
+                        let key_bg = cache_key.clone();
+                        let qname_bg = parsed.qname.clone();
+                        tokio::spawn(async move {
+                            let snap_bg = ctx_bg.snapshot().await;
+                            ctx_bg
+                                .refresh_stale_entry(
+                                    &q_bg,
+                                    key_bg,
+                                    &qname_bg,
+                                    &snap_bg.upstream_mode,
+                                    &snap_bg.upstream_dns,
+                                    &snap_bg.fallback_dns,
+                                    &snap_bg.proxy,
+                                    to_network,
+                                    block_ech,
+                                    check_rebind,
+                                )
+                                .await;
+                        });
+                    }
+                    let resp = cap_temp_allow_ttl(
+                        finalize_for_client(hit.response, query, &parsed, is_tcp),
+                        temp_allow,
+                    );
+                    let reason = decision_reason.or_else(|| Some(qtype_name(parsed.qtype)));
+                    self.record(&parsed.qname, false, true, reason, started, client_uid);
+                    return Some(resp);
+                }
+            }
+
+            // 3. In-flight singleflight coalescing: only one upstream query per cache key.
+            let (inflight_tx, inflight_rx) = {
+                let mut guard = self.inflight.lock().ok();
+                if let Some(ref mut map) = guard {
+                    if let Some(existing_tx) = map.get(&cache_key) {
+                        (None, Some(existing_tx.subscribe()))
+                    } else {
+                        let (tx, _) = broadcast::channel(16);
+                        map.insert(cache_key.clone(), tx.clone());
+                        (Some(tx), None)
+                    }
                 } else {
-                    None
+                    (None, None)
                 }
             };
-            if let Some(hit) = hit {
-                if let Some(reason) =
-                    self.answer_block_reason(&hit.response, &parsed.qname, check_cname, check_rebind)
-                {
-                    if reason == "rebinding" {
-                        if let Ok(mut guard) = self.cache.lock() {
-                            guard.remove_key(&cache_key);
-                        }
-                    }
-                    let blocked_resp =
-                        build_blocked_response_with_ttl(query, &parsed, dns_block_mode, blocked_ttl_val);
-                    self.record(&parsed.qname, true, false, Some(reason), started, client_uid);
-                    return Some(enforce_udp_limit(blocked_resp, query, &parsed, is_tcp));
-                }
-                if hit.needs_refresh {
-                    let ctx_bg = Arc::clone(self);
-                    let q_bg = query.to_vec();
-                    let key_bg = cache_key.clone();
-                    let qname_bg = parsed.qname.clone();
-                    tokio::spawn(async move {
-                        let (mode_bg, up_bg, fb_bg, proxy_bg) = {
-                            let cfg = ctx_bg.config.read().await;
-                            (
-                                cfg.upstream_mode.clone(),
-                                cfg.upstream_dns.clone(),
-                                cfg.fallback_dns.clone(),
-                                cfg.proxy.clone(),
-                            )
-                        };
-                        ctx_bg
-                            .refresh_stale_entry(
-                                &q_bg,
-                                key_bg,
-                                &qname_bg,
-                                &mode_bg,
-                                &up_bg,
-                                &fb_bg,
-                                &proxy_bg,
-                                enabled,
-                                check_rebind,
-                            )
-                            .await;
-                    });
-                }
-                let resp = finalize_for_client(hit.response, query, &parsed, is_tcp);
-                let reason = decision_reason.or_else(|| Some(qtype_name(parsed.qtype)));
-                self.record(&parsed.qname, false, true, reason, started, client_uid);
-                return Some(resp);
-            }
-        }
 
-        // 3. In-flight singleflight coalescing: only one upstream query per cache key.
-        let (inflight_tx, mut inflight_rx) = {
-            let mut guard = self.inflight.lock().ok();
-            if let Some(ref mut map) = guard {
-                if let Some(existing_tx) = map.get(&cache_key) {
-                    (None, Some(existing_tx.subscribe()))
-                } else {
-                    let (tx, _) = broadcast::channel(16);
-                    map.insert(cache_key.clone(), tx.clone());
-                    (Some(tx), None)
+            let Some(mut rx) = inflight_rx else {
+                break inflight_tx;
+            };
+            // Bounded: a follower never waits longer than the leader's own deadline.
+            match tokio::time::timeout(self.lookup_budget() + FOLLOWER_GRACE, rx.recv()).await {
+                Ok(Ok(shared_res)) => {
+                    let resp = match shared_res {
+                        Ok(raw_resp) => {
+                            if let Some(reason) = self.answer_block_reason(
+                                &raw_resp,
+                                &parsed.qname,
+                                check_cname,
+                                check_rebind,
+                            ) {
+                                let blocked_resp = build_blocked_response_with_ttl(
+                                    query,
+                                    &parsed,
+                                    dns_block_mode,
+                                    blocked_ttl_val,
+                                );
+                                self.record(
+                                    &parsed.qname,
+                                    true,
+                                    false,
+                                    Some(reason),
+                                    started,
+                                    client_uid,
+                                );
+                                return Some(enforce_udp_limit(
+                                    blocked_resp,
+                                    query,
+                                    &parsed,
+                                    is_tcp,
+                                ));
+                            }
+                            let patched =
+                                patch_cached_response(raw_resp, parsed.id, parsed.flags, 0, None);
+                            cap_temp_allow_ttl(
+                                finalize_for_client(patched, query, &parsed, is_tcp),
+                                temp_allow,
+                            )
+                        }
+                        Err(_) => build_servfail_response(query, &parsed),
+                    };
+                    let reason = decision_reason.or_else(|| Some(qtype_name(parsed.qtype)));
+                    self.record(&parsed.qname, false, false, reason, started, client_uid);
+                    return Some(resp);
                 }
-            } else {
-                (None, None)
+                // The leader finished just before we subscribed: its answer is usually cached
+                // by now, so look again (once) instead of running a second upstream lookup.
+                Ok(Err(_)) if !rejoined => {
+                    rejoined = true;
+                    continue;
+                }
+                Ok(Err(_)) => break None,
+                Err(_) => {
+                    let reason = decision_reason.or_else(|| Some(qtype_name(parsed.qtype)));
+                    self.record(&parsed.qname, false, false, reason, started, client_uid);
+                    return Some(build_servfail_response(query, &parsed));
+                }
             }
         };
-
-        if let Some(ref mut rx) = inflight_rx {
-            if let Ok(shared_res) = rx.recv().await {
-                let resp = match shared_res {
-                    Ok(raw_resp) => {
-                        if let Some(reason) =
-                            self.answer_block_reason(&raw_resp, &parsed.qname, check_cname, check_rebind)
-                        {
-                            let blocked_resp = build_blocked_response_with_ttl(
-                                query,
-                                &parsed,
-                                dns_block_mode,
-                                blocked_ttl_val,
-                            );
-                            self.record(&parsed.qname, true, false, Some(reason), started, client_uid);
-                            return Some(enforce_udp_limit(blocked_resp, query, &parsed, is_tcp));
-                        }
-                        let patched =
-                            patch_cached_response(raw_resp, parsed.id, parsed.flags, 0, None);
-                        finalize_for_client(patched, query, &parsed, is_tcp)
-                    }
-                    Err(_) => build_servfail_response(query, &parsed),
-                };
-                let reason = decision_reason.or_else(|| Some(qtype_name(parsed.qtype)));
-                self.record(&parsed.qname, false, false, reason, started, client_uid);
-                return Some(resp);
-            }
-        }
 
         let _inflight_guard = inflight_tx.as_ref().map(|_| InflightGuard {
             map: &self.inflight,
             key: cache_key.clone(),
         });
 
-        // Clone upstream config + ProxyConfig (incl. wg_config) ONLY on actual cache-miss leader.
-        let (upstream_mode, upstream_dns, fallback_dns, proxy) = {
-            let cfg = self.config.read().await;
-            self.set_upstream_timeout_ms(cfg.tuning.dns_timeout_ms);
-            (
-                cfg.upstream_mode.clone(),
-                cfg.upstream_dns.clone(),
-                cfg.fallback_dns.clone(),
-                cfg.proxy.clone(),
-            )
-        };
+        // Upstream settings from the snapshot (no copy of the proxy / WireGuard config per miss).
+        // Taken again here: the config may have changed while this query waited.
+        let snap = self.snapshot().await;
+        self.set_upstream_timeout_ms(snap.dns_timeout_ms);
+        let (upstream_mode, upstream_dns, fallback_dns, proxy) = (
+            &snap.upstream_mode,
+            &snap.upstream_dns,
+            &snap.fallback_dns,
+            &snap.proxy,
+        );
 
         // 4. Forward to upstream (persistent DoH / DoT / Plain), with fast fallback.
         // Bounded concurrency (review #4): waiting for a slot holds no socket or fd.
-        let upstream_res: Result<(Vec<u8>, bool), String> = match tokio::time::timeout(
-            self.upstream_timeout(),
+        let deadline = tokio::time::Instant::now() + self.lookup_budget();
+        let slot_deadline = (tokio::time::Instant::now() + self.upstream_timeout()).min(deadline);
+        let upstream_res: Result<(Vec<u8>, bool), String> = match tokio::time::timeout_at(
+            slot_deadline,
             Arc::clone(&self.upstream_slots).acquire_owned(),
         )
         .await
         {
             Ok(Ok(_permit)) => {
-                self.forward_upstream_tagged(query, &upstream_mode, &upstream_dns, &fallback_dns, &proxy)
-                    .await
+                self.resolve_upstream(
+                    deadline,
+                    query,
+                    &parsed.qname,
+                    parsed.qtype,
+                    to_network,
+                    block_ech,
+                    upstream_mode,
+                    upstream_dns,
+                    fallback_dns,
+                    proxy,
+                )
+                .await
             }
             _ => Err("too many concurrent upstream lookups".to_string()),
         };
 
         if let Some(tx) = inflight_tx {
-            let _ = tx.send(upstream_res.as_ref().map(|(r, _)| r.clone()).map_err(|e| e.clone()));
+            let _ = tx.send(
+                upstream_res
+                    .as_ref()
+                    .map(|(r, _)| r.clone())
+                    .map_err(|e| e.clone()),
+            );
         }
         drop(_inflight_guard);
 
@@ -2369,17 +2882,31 @@ impl DnsContext {
                             ttl = ttl.min(PLAIN_FALLBACK_MAX_TTL);
                         }
                         if let Ok(mut guard) = self.cache.lock() {
-                            guard.insert(cache_key, raw_resp.clone(), ttl, Instant::now());
+                            guard.insert(cache_key, raw_resp.clone(), ttl, boot_now());
                         }
                     }
                 }
                 if let Some(reason) = verdict {
-                    let blocked_resp =
-                        build_blocked_response_with_ttl(query, &parsed, dns_block_mode, blocked_ttl_val);
-                    self.record(&parsed.qname, true, false, Some(reason), started, client_uid);
+                    let blocked_resp = build_blocked_response_with_ttl(
+                        query,
+                        &parsed,
+                        dns_block_mode,
+                        blocked_ttl_val,
+                    );
+                    self.record(
+                        &parsed.qname,
+                        true,
+                        false,
+                        Some(reason),
+                        started,
+                        client_uid,
+                    );
                     return Some(enforce_udp_limit(blocked_resp, query, &parsed, is_tcp));
                 }
-                finalize_for_client(raw_resp, query, &parsed, is_tcp)
+                cap_temp_allow_ttl(
+                    finalize_for_client(raw_resp, query, &parsed, is_tcp),
+                    temp_allow,
+                )
             }
             Err(e) => {
                 eprintln!("[dns] upstream error for {}: {}", parsed.qname, e);
@@ -2403,7 +2930,8 @@ impl DnsContext {
         client_uid: Option<u32>,
     ) {
         let ms = started.elapsed().as_millis() as u32;
-        self.stats.record_dns_for(qname, blocked, cached, reason, ms, client_uid);
+        self.stats
+            .record_dns_for(qname, blocked, cached, reason, ms, client_uid);
         if let Some(uid) = client_uid {
             if uid >= 10000 {
                 self.stats.record_app_hit(uid, blocked);
@@ -2434,6 +2962,82 @@ impl DnsContext {
         None
     }
 
+    /// Resolve a cache miss or a background refresh with the same rules: names only the local
+    /// network knows go to its own DNS server first, then the configured upstream, then the
+    /// fail-open last resorts; ECH is stripped from HTTPS records when "Block ECH" is on.
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_upstream(
+        self: &Arc<Self>,
+        deadline: tokio::time::Instant,
+        query: &[u8],
+        qname: &str,
+        qtype: u16,
+        to_network: bool,
+        block_ech: bool,
+        upstream_mode: &str,
+        upstream_dns: &str,
+        fallback_dns: &str,
+        proxy: &ProxyConfig,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let network_first = to_network || is_connectivity_check_name(qname);
+        let local = if network_first && active_tcp_proxy(proxy).is_none() {
+            // Bounded as a whole (server discovery + two servers), so a slow
+            // `dumpsys` can never pin this upstream slot; the upstream keeps its own budget.
+            let until = (tokio::time::Instant::now() + NETWORK_DNS_TOTAL_TIMEOUT).min(
+                deadline
+                    .checked_sub(self.upstream_timeout())
+                    .unwrap_or(deadline),
+            );
+            tokio::time::timeout_at(until, self.forward_network_dns(query))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let res = match local {
+            Some(r) => Ok((r, false)),
+            None => {
+                // Leave a little of the budget for the network's own DNS (captive portals),
+                // unless it was already asked first.
+                let up_until = if network_first {
+                    deadline
+                } else {
+                    deadline
+                        .checked_sub(NETWORK_LAST_RESORT_RESERVE)
+                        .unwrap_or(deadline)
+                };
+                let res = tokio::time::timeout_at(
+                    up_until,
+                    self.forward_upstream_tagged(
+                        query,
+                        upstream_mode,
+                        upstream_dns,
+                        fallback_dns,
+                        proxy,
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| Err("lookup deadline".to_string()));
+                self.network_dns_last_resort(
+                    deadline,
+                    query,
+                    res,
+                    upstream_mode,
+                    proxy,
+                    network_first,
+                )
+                .await
+            }
+        };
+        match res {
+            Ok((r, fb)) if block_ech && qtype == QTYPE_HTTPS => {
+                Ok((crate::dnsadv::strip_ech(&r).unwrap_or(r), fb))
+            }
+            other => other,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn refresh_stale_entry(
         self: &Arc<Self>,
@@ -2444,15 +3048,29 @@ impl DnsContext {
         upstream_dns: &str,
         fallback_dns: &str,
         proxy: &ProxyConfig,
-        _enabled: bool,
+        to_network: bool,
+        block_ech: bool,
         check_rebind: bool,
     ) {
         // Background refresh never waits for a slot: under load it is simply skipped.
         let permit = Arc::clone(&self.upstream_slots).try_acquire_owned().ok();
         let res = match permit {
             Some(_permit) => {
-                self.forward_upstream_tagged(query, upstream_mode, upstream_dns, fallback_dns, proxy)
-                    .await
+                let qtype = cache_key.qtype;
+                let deadline = tokio::time::Instant::now() + self.lookup_budget();
+                self.resolve_upstream(
+                    deadline,
+                    query,
+                    qname,
+                    qtype,
+                    to_network,
+                    block_ech,
+                    upstream_mode,
+                    upstream_dns,
+                    fallback_dns,
+                    proxy,
+                )
+                .await
             }
             None => Err("busy".to_string()),
         };
@@ -2471,7 +3089,7 @@ impl DnsContext {
                         ttl = ttl.min(PLAIN_FALLBACK_MAX_TTL);
                     }
                     if let Ok(mut guard) = self.cache.lock() {
-                        guard.insert(cache_key, raw_resp, ttl, Instant::now());
+                        guard.insert(cache_key, raw_resp, ttl, boot_now());
                         return;
                     }
                 }
@@ -2512,6 +3130,7 @@ impl DnsContext {
         fallback: &str,
         proxy: &ProxyConfig,
     ) -> Result<(Vec<u8>, bool), String> {
+        let _track = UpstreamTrack::start();
         let tcp_proxy = active_tcp_proxy(proxy);
         let mode_lower = mode.to_ascii_lowercase();
         let encrypted = mode_lower == "doh" || mode_lower == "dot";
@@ -2521,10 +3140,18 @@ impl DnsContext {
         // Opt-in strict encrypted DNS (review DNS #3): with DoH/DoT configured, never answer from
         // the plaintext UDP/53 hedge/fallback; a failed encrypted lookup returns SERVFAIL instead.
         // Default off (fail-open). The resolver's own hostname may still be bootstrapped over UDP.
-        let strict = encrypted && self.config.read().await.strict_encrypted_dns;
+        let strict = encrypted && self.snapshot().await.strict_encrypted_dns;
 
         let res = self
-            .forward_upstream_inner(query, &mode_lower, upstream, fb_target, tcp_proxy, upstream_timeout, strict)
+            .forward_upstream_inner(
+                query,
+                &mode_lower,
+                upstream,
+                fb_target,
+                tcp_proxy,
+                upstream_timeout,
+                strict,
+            )
             .await;
         let res = res.map(|(r, via_fb)| (r, via_fb && encrypted));
 
@@ -2660,8 +3287,14 @@ impl DnsContext {
         }
 
         let primary_res = match mode_lower {
-            "doh" => self.forward_doh(query, upstream, fb_target, tcp_proxy).await,
-            "dot" => self.forward_dot(query, upstream, fb_target, tcp_proxy).await,
+            "doh" => {
+                self.forward_doh(query, upstream, fb_target, tcp_proxy)
+                    .await
+            }
+            "dot" => {
+                self.forward_dot(query, upstream, fb_target, tcp_proxy)
+                    .await
+            }
             _ => self.forward_plain(query, upstream, upstream_timeout).await,
         };
 
@@ -2682,6 +3315,94 @@ impl DnsContext {
     /// Plain DNS over UDP with retransmits on the same socket (after 400 ms, 800 ms, then every
     /// 1200 ms, all within `timeout`), reply-ID verification, 1 retry on transient network-change
     /// errors (ENETUNREACH/ECONNABORTED) and automatic TCP fallback on TC (truncated) bit.
+    /// Look up a test name through `upstream` only (no plain-DNS fallback). Returns the time
+    /// it took in milliseconds. Used before the WebUI saves a new DNS server.
+    pub async fn test_upstream(
+        self: &Arc<Self>,
+        mode: &str,
+        upstream: &str,
+    ) -> Result<u64, String> {
+        let mode_lower = mode.to_ascii_lowercase();
+        let fallback = self.config.read().await.fallback_dns.clone();
+        let query = build_simple_a_query("example.com");
+        let started = Instant::now();
+        let (resp, _) = self
+            .forward_upstream_inner(
+                &query,
+                &mode_lower,
+                upstream.trim(),
+                &fallback,
+                None,
+                Duration::from_secs(5),
+                true,
+            )
+            .await?;
+        if resp.len() < DNS_HEADER_LEN || is_soft_fail(&resp) {
+            return Err("the server gave no usable answer".to_string());
+        }
+        Ok(started.elapsed().as_millis() as u64)
+    }
+
+    /// Ask the DNS servers of the network in use (Wi-Fi first). None when there is none or
+    /// none answered usefully, so the normal upstream answers instead.
+    /// Fail-open last resort: when the chosen upstream and the public fallback both failed
+    /// (error, timeout, SERVFAIL/REFUSED; never NXDOMAIN), ask the network's own DNS servers.
+    /// Networks that only allow their own resolver (captive portals before sign-in, many
+    /// hotel, school and corporate Wi-Fis) then keep working instead of losing DNS for the
+    /// whole phone. Skipped with a proxy, in strict encrypted mode, and when the network's
+    /// DNS was already asked first for this name. Answers are cached for at most 60 s.
+    async fn network_dns_last_resort(
+        &self,
+        deadline: tokio::time::Instant,
+        query: &[u8],
+        res: Result<(Vec<u8>, bool), String>,
+        mode: &str,
+        proxy: &ProxyConfig,
+        already_tried: bool,
+    ) -> Result<(Vec<u8>, bool), String> {
+        if !wants_network_last_resort(&res, already_tried, active_tcp_proxy(proxy).is_some()) {
+            return res;
+        }
+        let m = mode.to_ascii_lowercase();
+        if (m == "doh" || m == "dot") && self.config.read().await.strict_encrypted_dns {
+            return res;
+        }
+        // Gets what is left of the lookup budget, at most the usual network DNS budget.
+        let until = (tokio::time::Instant::now() + NETWORK_DNS_TOTAL_TIMEOUT).min(deadline);
+        match tokio::time::timeout_at(until, self.forward_network_dns(query)).await {
+            Ok(Some(mut r)) => {
+                cap_response_ttls(&mut r, PLAIN_FALLBACK_MAX_TTL);
+                Ok((r, true))
+            }
+            _ => res,
+        }
+    }
+
+    async fn forward_network_dns(&self, query: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        if let Some(list) = self.test_network_dns.lock().ok().and_then(|g| g.clone()) {
+            return self.ask_network_dns(query, &list).await;
+        }
+        // Tests never touch the process-wide network DNS cache (shared with dnsadv tests).
+        if cfg!(test) {
+            return None;
+        }
+        let servers = crate::dnsadv::network_dns_servers(network_generation()).await;
+        self.ask_network_dns(query, &servers).await
+    }
+
+    async fn ask_network_dns(&self, query: &[u8], servers: &[String]) -> Option<Vec<u8>> {
+        let budget = FALLBACK_TIMEOUT.min(Duration::from_millis(1500));
+        for s in servers.iter().take(2) {
+            if let Ok(r) = self.forward_plain(query, s, budget).await {
+                if !is_soft_fail(&r) {
+                    return Some(r);
+                }
+            }
+        }
+        None
+    }
+
     async fn forward_plain(
         &self,
         query: &[u8],
@@ -2702,13 +3423,20 @@ impl DnsContext {
             let attempt_res = tokio::time::timeout_at(deadline, async {
                 let sock = UdpSocket::bind(bind_addr).await?;
                 sock.connect(addr).await?;
-                let mut buf = vec![0u8; UPSTREAM_UDP_RECV_BUF];
+                // Reserved, not zero-filled: the datagram is written into the spare capacity.
+                let mut buf: Vec<u8> = Vec::with_capacity(UPSTREAM_UDP_RECV_BUF);
                 let mut rto = PLAIN_RETRANSMIT_INITIAL;
                 loop {
                     sock.send(query).await?;
                     let resend_at = tokio::time::Instant::now() + rto;
                     // Wait for a reply to *this* query; ignore stray/mismatched datagrams.
-                    while let Ok(r) = tokio::time::timeout_at(resend_at, sock.recv(&mut buf)).await {
+                    loop {
+                        buf.clear();
+                        let Ok(r) =
+                            tokio::time::timeout_at(resend_at, sock.recv_buf(&mut buf)).await
+                        else {
+                            break;
+                        };
                         let n = r?;
                         // ID + QR + same question (review #3): a stray or spoofed datagram
                         // for another question is ignored, not accepted as the answer.
@@ -2790,9 +3518,18 @@ impl DnsContext {
     ) -> Result<Vec<u8>, String> {
         let (host, port) = parse_dot_target(upstream)?;
         let pool_key = tls_pool_key("dot", &host, port, proxy);
-        self.pooled_tls_exchange(TlsProto::Dot, query, &pool_key, &host, port, fallback, proxy)
-            .await
-            .map_err(|e| e.unwrap_or_else(|| format!("DoT timeout ({}:{})", host, port)))
+        self.pooled_tls_exchange(
+            TlsProto::Dot,
+            query,
+            query,
+            &pool_key,
+            &host,
+            port,
+            fallback,
+            proxy,
+        )
+        .await
+        .map_err(|e| e.unwrap_or_else(|| format!("DoT timeout ({}:{})", host, port)))
     }
 
     /// Persistent DoH (DNS-over-HTTPS, RFC 8484 POST `application/dns-message`)
@@ -2828,16 +3565,28 @@ impl DnsContext {
         );
         req.extend_from_slice(query);
 
-        self.pooled_tls_exchange(TlsProto::Doh, &req, &pool_key, &host, port, fallback, proxy)
-            .await
-            .map_err(|e| e.unwrap_or_else(|| format!("DoH timeout ({})", upstream)))
+        self.pooled_tls_exchange(
+            TlsProto::Doh,
+            &req,
+            query,
+            &pool_key,
+            &host,
+            port,
+            fallback,
+            proxy,
+        )
+        .await
+        .map_err(|e| e.unwrap_or_else(|| format!("DoH timeout ({})", upstream)))
     }
 
     /// One request/response on a TLS stream. Returns (dns bytes, connection reusable).
+    /// An answer to another question (a stream out of step) is an error, so the connection
+    /// is dropped instead of serving and caching a wrong answer.
     async fn tls_exchange(
         proto: TlsProto,
         tls: &mut TlsStream<TcpStream>,
         payload: &[u8],
+        query: &[u8],
     ) -> Result<(Vec<u8>, bool), String> {
         match proto {
             TlsProto::Dot => {
@@ -2847,9 +3596,18 @@ impl DnsContext {
                 let resp = read_tcp_dns_frame(tls)
                     .await
                     .map_err(|e| format!("dot read: {}", e))?;
+                if !response_matches_query(&resp, query) {
+                    return Err("dot answer does not match the query".to_string());
+                }
                 Ok((resp, true))
             }
-            TlsProto::Doh => send_and_read_doh_exchange(tls, payload).await,
+            TlsProto::Doh => {
+                let (resp, keep) = send_and_read_doh_exchange(tls, payload).await?;
+                if !response_matches_question(&resp, query) {
+                    return Err("doh answer does not match the query".to_string());
+                }
+                Ok((resp, keep))
+            }
         }
     }
 
@@ -2865,6 +3623,7 @@ impl DnsContext {
         &self,
         proto: TlsProto,
         payload: &[u8],
+        query: &[u8],
         pool_key: &str,
         host: &str,
         port: u16,
@@ -2872,14 +3631,22 @@ impl DnsContext {
         proxy: Option<&ProxyConfig>,
     ) -> Result<Vec<u8>, Option<String>> {
         let pooled_budget = self.pooled_attempt_timeout();
-        let slots = self.tls_pool.new_conn_slots(pool_key);
+        let gate = self.tls_pool.new_conn_slots(pool_key);
         let work = async {
+            // One place in the slot queue for the whole wait (FIFO among waiting queries).
+            let acquire = Arc::clone(&gate.slots).acquire_owned();
+            tokio::pin!(acquire);
             loop {
+                // Registered before the pool is checked, so a connection returned right after
+                // the check still wakes this query.
+                let returned = gate.returned.notified();
+                tokio::pin!(returned);
+                returned.as_mut().enable();
                 // 1. Pooled keep-alive connection (~1 RTT).
                 if let Some(mut tls) = self.tls_pool.checkout(pool_key) {
                     match tokio::time::timeout(
                         pooled_budget,
-                        Self::tls_exchange(proto, &mut tls, payload),
+                        Self::tls_exchange(proto, &mut tls, payload, query),
                     )
                     .await
                     {
@@ -2898,21 +3665,24 @@ impl DnsContext {
                     }
                 }
 
-                // 2. New connection, capped per upstream.
+                // 2. New connection, capped per upstream; or a connection returned meanwhile.
                 tokio::select! {
-                    permit = Arc::clone(&slots).acquire_owned() => {
+                    permit = &mut acquire => {
                         let _permit = permit.map_err(|_| "connection slot closed".to_string())?;
                         if self.tls_pool.has_idle(pool_key) {
-                            continue; // a connection was checked in while we waited
+                            // A connection was checked in while we waited.
+                            acquire.set(Arc::clone(&gate.slots).acquire_owned());
+                            continue;
                         }
                         let mut tls = self.connect_tls(host, port, fallback, proxy).await?;
                         let (resp, keep_alive) =
-                            Self::tls_exchange(proto, &mut tls, payload).await?;
+                            Self::tls_exchange(proto, &mut tls, payload, query).await?;
                         if keep_alive {
                             self.tls_pool.checkin(pool_key.to_string(), tls);
                         }
                         return Ok::<Vec<u8>, String>(resp);
                     }
+                    _ = &mut returned => {}
                     _ = tokio::time::sleep(POOL_WAIT_POLL) => {}
                 }
             }
@@ -2936,7 +3706,7 @@ impl DnsContext {
             return Ok(ip);
         }
 
-        let now = Instant::now();
+        let now = boot_now();
         if let Ok(guard) = self.bootstrap_cache.lock() {
             if let Some(entry) = guard.get(&key) {
                 if now < entry.expires_at {
@@ -2945,13 +3715,31 @@ impl DnsContext {
             }
         }
 
+        let query = build_simple_a_query(&key);
+        let budget = FALLBACK_TIMEOUT.min(Duration::from_millis(1200));
+        // User-chosen bootstrap servers first, in order.
+        let custom = self.config.read().await.bootstrap_dns.clone();
+        for r in crate::config::parse_dns_server_list(&custom).unwrap_or_default() {
+            if let Ok(resp) = self.forward_plain(&query, &r, budget).await {
+                if let Some(ip) = extract_first_a_record(&resp) {
+                    if let Ok(mut guard) = self.bootstrap_cache.lock() {
+                        guard.insert(
+                            key,
+                            BootstrapEntry {
+                                ip,
+                                expires_at: boot_now() + BOOTSTRAP_TTL,
+                            },
+                        );
+                    }
+                    return Ok(ip);
+                }
+            }
+        }
         let resolver = if fallback.trim().is_empty() {
             "8.8.8.8:53"
         } else {
             fallback.trim()
         };
-        let query = build_simple_a_query(&key);
-        let budget = FALLBACK_TIMEOUT.min(Duration::from_millis(1200));
         if let Ok(resp) = self.forward_plain(&query, resolver, budget).await {
             if let Some(ip) = extract_first_a_record(&resp) {
                 if let Ok(mut guard) = self.bootstrap_cache.lock() {
@@ -2959,7 +3747,7 @@ impl DnsContext {
                         key,
                         BootstrapEntry {
                             ip,
-                            expires_at: Instant::now() + BOOTSTRAP_TTL,
+                            expires_at: boot_now() + BOOTSTRAP_TTL,
                         },
                     );
                 }
@@ -2985,10 +3773,12 @@ impl DnsContext {
             set.spawn(async move {
                 let addr: SocketAddr = r.parse().ok()?;
                 let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+                // Connected: the kernel drops datagrams from any other source.
+                sock.connect(addr).await.ok()?;
                 let res = tokio::time::timeout(budget, async {
-                    sock.send_to(&q, addr).await.ok()?;
+                    sock.send(&q).await.ok()?;
                     let mut buf = [0u8; 512];
-                    let (n, _) = sock.recv_from(&mut buf).await.ok()?;
+                    let n = sock.recv(&mut buf).await.ok()?;
                     if n < DNS_HEADER_LEN || !response_matches_query(&buf[..n], &q) {
                         return None;
                     }
@@ -3006,7 +3796,7 @@ impl DnsContext {
                         key,
                         BootstrapEntry {
                             ip,
-                            expires_at: Instant::now() + BOOTSTRAP_TTL,
+                            expires_at: boot_now() + BOOTSTRAP_TTL,
                         },
                     );
                 }
@@ -3014,7 +3804,10 @@ impl DnsContext {
             }
         }
 
-        Err(format!("bootstrap resolve {}: all direct UDP/53 resolvers failed", trimmed))
+        Err(format!(
+            "bootstrap resolve {}: all direct UDP/53 resolvers failed",
+            trimmed
+        ))
     }
 }
 
@@ -3080,14 +3873,30 @@ fn public_resolver_provider(ip: IpAddr) -> Option<&'static str> {
 fn effective_fallback(mode_lower: &str, upstream: &str, fallback: &str) -> String {
     let fb = fallback.trim();
     let primary: Option<(IpAddr, Option<u16>)> = match mode_lower {
-        "doh" => parse_doh_url(upstream).ok().and_then(|(h, _, _)| {
-            let h = h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-            h.parse::<IpAddr>().ok().or_else(|| hardcoded_bootstrap_ip(&h))
-        }).map(|ip| (ip, None)),
-        "dot" => parse_dot_target(upstream).ok().and_then(|(h, _)| {
-            let h = h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-            h.parse::<IpAddr>().ok().or_else(|| hardcoded_bootstrap_ip(&h))
-        }).map(|ip| (ip, None)),
+        "doh" => parse_doh_url(upstream)
+            .ok()
+            .and_then(|(h, _, _)| {
+                let h = h
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_ascii_lowercase();
+                h.parse::<IpAddr>()
+                    .ok()
+                    .or_else(|| hardcoded_bootstrap_ip(&h))
+            })
+            .map(|ip| (ip, None)),
+        "dot" => parse_dot_target(upstream)
+            .ok()
+            .and_then(|(h, _)| {
+                let h = h
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_ascii_lowercase();
+                h.parse::<IpAddr>()
+                    .ok()
+                    .or_else(|| hardcoded_bootstrap_ip(&h))
+            })
+            .map(|ip| (ip, None)),
         // Plain mode: same IP on another port (e.g. a local resolver) is a different server.
         _ => parse_socket_addr(upstream, 53)
             .ok()
@@ -3149,14 +3958,20 @@ fn last_resort_fallback(mode_lower: &str, upstream: &str, fallback: &str) -> Opt
     // Same-server check without the LAN exemption: only then is a last resort needed.
     let primary_ip: Option<IpAddr> = match mode_lower {
         "doh" => parse_doh_url(upstream).ok().and_then(|(h, _, _)| {
-            h.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok()
+            h.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .ok()
         }),
         "dot" => parse_dot_target(upstream).ok().and_then(|(h, _)| {
-            h.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok()
+            h.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .ok()
         }),
-        _ => parse_socket_addr(upstream, 53).ok().and_then(|a| {
-            (a.port() == fb_addr.port()).then_some(a.ip())
-        }),
+        _ => parse_socket_addr(upstream, 53)
+            .ok()
+            .and_then(|a| (a.port() == fb_addr.port()).then_some(a.ip())),
     };
     (primary_ip == Some(fb_addr.ip())).then(|| "1.1.1.1:53".to_string())
 }
@@ -3340,7 +4155,9 @@ async fn read_doh_http_keepalive<R: AsyncReadExt + Unpin>(
 
     if is_chunked {
         loop {
-            if let Some((decoded, exact_end)) = try_decode_http_chunked_complete_exact(&buf[body_start..]) {
+            if let Some((decoded, exact_end)) =
+                try_decode_http_chunked_complete_exact(&buf[body_start..])
+            {
                 if decoded.len() < DNS_HEADER_LEN {
                     return Err("DoH chunked body shorter than DNS header".to_string());
                 }
@@ -3483,7 +4300,11 @@ fn parse_socket_addr(target: &str, default_port: u16) -> Result<SocketAddr, Stri
     if let Ok(sa) = t.parse::<SocketAddr>() {
         return Ok(sa);
     }
-    if let Ok(ip) = t.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+    if let Ok(ip) = t
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
         return Ok(SocketAddr::new(ip, default_port));
     }
     Err(format!("invalid DNS socket address: {}", target))
@@ -3492,7 +4313,11 @@ fn parse_socket_addr(target: &str, default_port: u16) -> Result<SocketAddr, Stri
 fn strip_invisible_ws(s: &str) -> String {
     s.chars()
         .filter(|&c| {
-            !c.is_whitespace() && !matches!(c, '\u{00a0}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}')
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '\u{00a0}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'
+                )
         })
         .collect()
 }
@@ -3545,9 +4370,22 @@ fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
     (authority.to_string(), default_port)
 }
 
+/// An unpredictable 16-bit DNS query ID (SipHash with the process's random keys over a
+/// counter and the clock).
+fn random_query_id() -> u16 {
+    use std::hash::{BuildHasher, Hasher};
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        h.write_u128(d.as_nanos());
+    }
+    h.finish() as u16
+}
+
 fn build_simple_a_query(domain: &str) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(64);
-    pkt.extend_from_slice(&0x1337u16.to_be_bytes()); // ID
+    pkt.extend_from_slice(&random_query_id().to_be_bytes()); // ID
     pkt.extend_from_slice(&FLAG_RD.to_be_bytes()); // RD=1
     pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
     pkt.extend_from_slice(&[0u8; 6]); // AN/NS/AR = 0
@@ -3614,11 +4452,7 @@ fn extract_first_a_record(resp: &[u8]) -> Option<IpAddr> {
 
 /// Start the async DNS proxy on IPv4 (`127.0.0.1:<dns_port>`) and IPv6 (`[::1]:<dns6_port>`),
 /// serving both UDP and TCP.
-pub async fn run_dns_server(
-    config: SharedConfig,
-    filter: Arc<FilterEngine>,
-    stats: Arc<Stats>,
-) {
+pub async fn run_dns_server(config: SharedConfig, filter: Arc<FilterEngine>, stats: Arc<Stats>) {
     let (dns_port, dns6_port, cache_size) = {
         let cfg = config.read().await;
         (cfg.dns_port, cfg.dns6_port, cfg.cache_size)
@@ -3635,139 +4469,288 @@ pub async fn run_dns_server(
         });
     }
 
-    let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dns_port);
-    let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), dns6_port);
-
-    let mut handles = Vec::new();
-
-    // IPv4 UDP
-    match UdpSocket::bind(v4_addr).await {
-        Ok(sock) => {
-            eprintln!("[dns] listening UDP on {}", v4_addr);
-            let ctx_c = ctx.clone();
-            handles.push(tokio::spawn(run_udp_loop(Arc::new(sock), ctx_c)));
-        }
-        Err(e) => eprintln!("[dns] failed to bind UDP {}: {}", v4_addr, e),
-    }
-
-    // IPv4 TCP
-    match TcpListener::bind(v4_addr).await {
-        Ok(listener) => {
-            eprintln!("[dns] listening TCP on {}", v4_addr);
-            let ctx_c = ctx.clone();
-            handles.push(tokio::spawn(run_tcp_loop(listener, ctx_c)));
-        }
-        Err(e) => eprintln!("[dns] failed to bind TCP {}: {}", v4_addr, e),
-    }
-
-    // IPv6 UDP (native TPROXY on Linux/Android with IPV6_TRANSPARENT + IPV6_RECVORIGDSTADDR)
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        match bind_ipv6_tproxy_udp(dns6_port) {
-            Ok((async_fd, actual_port, transparent)) => {
-                eprintln!(
-                    "[dns] listening IPv6 UDP on [::]:{} (tproxy={})",
-                    actual_port, transparent
-                );
-                let ctx_c = ctx.clone();
-                handles.push(tokio::spawn(run_udp_tproxy_v6_loop(
-                    Arc::new(async_fd),
-                    actual_port,
-                    ctx_c,
-                )));
+    let ports = (dns_port, dns6_port);
+    let mut set: tokio::task::JoinSet<DnsListener> = tokio::task::JoinSet::new();
+    let mut missing: Vec<DnsListener> = Vec::new();
+    for kind in DnsListener::ALL {
+        match bind_dns_listener(kind, ports, &ctx).await {
+            Ok(fut) => {
+                set.spawn(async move {
+                    fut.await;
+                    kind
+                });
             }
-            Err(e) => eprintln!(
-                "[dns] warning: could not bind IPv6 UDP [::]:{}: {}",
-                dns6_port, e
-            ),
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        match UdpSocket::bind(v6_addr).await {
-            Ok(sock) => {
-                eprintln!("[dns] listening UDP on {}", v6_addr);
-                let ctx_c = ctx.clone();
-                handles.push(tokio::spawn(run_udp_loop(Arc::new(sock), ctx_c)));
+            Err(e) => {
+                eprintln!("[dns] could not bind {}: {}", kind.label(), e);
+                missing.push(kind);
             }
-            Err(e) => eprintln!("[dns] warning: could not bind IPv6 UDP {}: {}", v6_addr, e),
         }
     }
 
-    // IPv6 TCP (best-effort IPV6_TRANSPARENT on Linux/Android so TPROXY TCP also works)
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        match bind_ipv6_tproxy_tcp(dns6_port) {
-            Ok((listener, transparent)) => {
-                eprintln!(
-                    "[dns] listening IPv6 TCP on [::]:{} (tproxy={})",
-                    dns6_port, transparent
-                );
-                let ctx_c = ctx.clone();
-                handles.push(tokio::spawn(run_tcp_loop(listener, ctx_c)));
-            }
-            Err(e) => eprintln!(
-                "[dns] warning: could not bind IPv6 TCP {}: {}",
-                v6_addr, e
-            ),
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        match TcpListener::bind(v6_addr).await {
-            Ok(listener) => {
-                eprintln!("[dns] listening TCP on {}", v6_addr);
-                let ctx_c = ctx.clone();
-                handles.push(tokio::spawn(run_tcp_loop(listener, ctx_c)));
-            }
-            Err(e) => eprintln!("[dns] warning: could not bind IPv6 TCP {}: {}", v6_addr, e),
-        }
-    }
-
-    if handles.is_empty() {
+    if set.is_empty() {
         eprintln!("[dns] no listeners could be bound; exiting DNS server task");
         return;
     }
 
-    for h in handles {
-        let _ = h.await;
+    // Supervision (stability #9): when any listener ends, return so the supervisor restarts
+    // the whole server (dropping the JoinSet stops the others). A listener that failed to
+    // bind (e.g. the port still held during a fast restart) is retried with backoff and the
+    // redirect rules are re-synced once it is up.
+    let mut retry_in = DNS_REBIND_FIRST;
+    loop {
+        let retry = !missing.is_empty();
+        tokio::select! {
+            ended = set.join_next() => {
+                match ended {
+                    Some(Ok(kind)) => eprintln!("[dns] {} listener ended; restarting DNS server", kind.label()),
+                    Some(Err(e)) => eprintln!("[dns] a listener task failed ({}); restarting DNS server", e),
+                    None => {}
+                }
+                return;
+            }
+            _ = tokio::time::sleep(retry_in), if retry => {
+                let mut still = Vec::new();
+                let mut bound_any = false;
+                for kind in missing.drain(..) {
+                    match bind_dns_listener(kind, ports, &ctx).await {
+                        Ok(fut) => {
+                            eprintln!("[dns] {} bound on retry", kind.label());
+                            set.spawn(async move {
+                                fut.await;
+                                kind
+                            });
+                            bound_any = true;
+                        }
+                        Err(_) => still.push(kind),
+                    }
+                }
+                missing = still;
+                retry_in = next_rebind_delay(retry_in);
+                if bound_any {
+                    crate::request_iptables_sync();
+                }
+            }
+        }
     }
 }
 
+/// First retry of a listener that could not bind, then doubling up to the maximum.
+const DNS_REBIND_FIRST: Duration = Duration::from_secs(2);
+const DNS_REBIND_MAX: Duration = Duration::from_secs(300);
+
+fn next_rebind_delay(cur: Duration) -> Duration {
+    cur.saturating_mul(2).min(DNS_REBIND_MAX)
+}
+
+/// The DNS server's listening sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsListener {
+    V4Udp,
+    V4Tcp,
+    V6Udp,
+    V6Tcp,
+}
+
+impl DnsListener {
+    const ALL: [DnsListener; 4] = [Self::V4Udp, Self::V4Tcp, Self::V6Udp, Self::V6Tcp];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::V4Udp => "IPv4 UDP",
+            Self::V4Tcp => "IPv4 TCP",
+            Self::V6Udp => "IPv6 UDP",
+            Self::V6Tcp => "IPv6 TCP",
+        }
+    }
+}
+
+type ListenerFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Bind one listener; returns its serve loop.
+async fn bind_dns_listener(
+    kind: DnsListener,
+    (dns_port, dns6_port): (u16, u16),
+    ctx: &Arc<DnsContext>,
+) -> std::io::Result<ListenerFuture> {
+    let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dns_port);
+    let ctx_c = ctx.clone();
+    match kind {
+        DnsListener::V4Udp => {
+            let sock = UdpSocket::bind(v4_addr).await?;
+            eprintln!("[dns] listening UDP on {}", v4_addr);
+            Ok(Box::pin(run_udp_loop(Arc::new(sock), ctx_c)))
+        }
+        DnsListener::V4Tcp => {
+            let listener = TcpListener::bind(v4_addr).await?;
+            eprintln!("[dns] listening TCP on {}", v4_addr);
+            Ok(Box::pin(run_tcp_loop(listener, ctx_c)))
+        }
+        // IPv6 UDP (native TPROXY on Linux/Android with IPV6_TRANSPARENT + IPV6_RECVORIGDSTADDR)
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        DnsListener::V6Udp => {
+            let (async_fd, actual_port, transparent) = bind_ipv6_tproxy_udp(dns6_port)?;
+            eprintln!(
+                "[dns] listening IPv6 UDP on [::]:{} (tproxy={})",
+                actual_port, transparent
+            );
+            Ok(Box::pin(run_udp_tproxy_v6_loop(
+                Arc::new(async_fd),
+                actual_port,
+                ctx_c,
+            )))
+        }
+        // IPv6 TCP (best-effort IPV6_TRANSPARENT on Linux/Android so TPROXY TCP also works)
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        DnsListener::V6Tcp => {
+            let (listener, transparent) = bind_ipv6_tproxy_tcp(dns6_port)?;
+            eprintln!(
+                "[dns] listening IPv6 TCP on [::]:{} (tproxy={})",
+                dns6_port, transparent
+            );
+            Ok(Box::pin(run_tcp_loop(listener, ctx_c)))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        DnsListener::V6Udp => {
+            let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), dns6_port);
+            let sock = UdpSocket::bind(v6_addr).await?;
+            eprintln!("[dns] listening UDP on {}", v6_addr);
+            Ok(Box::pin(run_udp_loop(Arc::new(sock), ctx_c)))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        DnsListener::V6Tcp => {
+            let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), dns6_port);
+            let listener = TcpListener::bind(v6_addr).await?;
+            eprintln!("[dns] listening TCP on {}", v6_addr);
+            Ok(Box::pin(run_tcp_loop(listener, ctx_c)))
+        }
+    }
+}
+
+/// UID of the socket on local port `port_hex` (`:PPPP`), when exactly one owner has it.
 fn parse_proc_net_udp_uid(contents: &str, port_hex: &str) -> Option<u32> {
+    let mut found: Option<u32> = None;
     for line in contents.lines().skip(1) {
         let mut cols = line.split_whitespace();
-        let _sl = cols.next()?;
-        let local_addr = cols.next()?;
+        let Some(local_addr) = cols.nth(1) else {
+            continue;
+        };
         if !local_addr.ends_with(port_hex) {
             continue;
         }
         // Columns: 0:sl 1:local_address 2:rem_address 3:st 4:tx_queue:rx_queue 5:tr:tm->when 6:retrnsmt 7:uid
-        if let Some(uid_str) = cols.nth(5) {
-            if let Ok(uid) = uid_str.parse::<u32>() {
-                return Some(uid);
+        if let Some(uid) = cols.nth(5).and_then(|u| u.parse::<u32>().ok()) {
+            match found {
+                None => found = Some(uid),
+                Some(prev) if prev == uid => {}
+                // Two owners share the port: the sender is unknown.
+                Some(_) => return None,
             }
         }
     }
-    None
+    found
 }
 
-/// Best-effort lookup of the local app UID for a UDP DNS peer by scanning `/proc/net/udp{,6}`.
-pub fn lookup_local_udp_uid(peer: SocketAddr) -> Option<u32> {
-    let port_hex = format!(":{:04X}", peer.port());
-    let paths = if peer.is_ipv6() {
-        ["/proc/net/udp6", "/proc/net/udp"]
-    } else {
-        ["/proc/net/udp", "/proc/net/udp6"]
-    };
-    for path in paths {
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            if let Some(uid) = parse_proc_net_udp_uid(&contents, &port_hex) {
-                return Some(uid);
+/// Whether a lookup sent by netd must be attributed to the app waiting on it: only for
+/// Bypass / Direct DNS apps, per-app rules, or the per-app query log.
+fn needs_app_attribution(
+    excluded_apps: &[u32],
+    app_rules: &[crate::config::AppRule],
+    per_app_log: bool,
+) -> bool {
+    !excluded_apps.is_empty() || !app_rules.is_empty() || per_app_log
+}
+
+/// How long the uid of netd's (root / AID_DNS) query socket is remembered by source port.
+const NETD_UID_CACHE_TTL: Duration = Duration::from_secs(2);
+const NETD_UID_CACHE_MAX: usize = 1024;
+
+/// (is_v6, local port) -> (uid, cached at).
+type NetdUidMap = HashMap<(bool, u16), (u32, Instant)>;
+static NETD_UID_CACHE: std::sync::Mutex<Option<NetdUidMap>> = std::sync::Mutex::new(None);
+
+fn netd_uid_cache_get(peer: SocketAddr, now: Instant) -> Option<u32> {
+    let guard = NETD_UID_CACHE.lock().ok()?;
+    let (uid, at) = guard.as_ref()?.get(&(peer.is_ipv6(), peer.port()))?;
+    (now.duration_since(*at) < NETD_UID_CACHE_TTL).then_some(*uid)
+}
+
+fn netd_uid_cache_put(peer: SocketAddr, uid: u32, now: Instant) {
+    // Only netd's own sockets: an app's port can be reused by another app.
+    if uid != crate::requester::AID_ROOT && uid != crate::requester::AID_DNS {
+        return;
+    }
+    if let Ok(mut guard) = NETD_UID_CACHE.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map.len() >= NETD_UID_CACHE_MAX {
+            map.retain(|_, (_, at)| now.duration_since(*at) < NETD_UID_CACHE_TTL);
+            if map.len() >= NETD_UID_CACHE_MAX {
+                map.clear();
             }
         }
+        map.insert((peer.is_ipv6(), peer.port()), (uid, now));
     }
-    None
+}
+
+/// `lookup_local_udp_uid` off the async workers, with a short cache for netd's sockets.
+pub async fn lookup_local_udp_uid_async(peer: SocketAddr) -> Option<u32> {
+    if let Some(uid) = netd_uid_cache_get(peer, Instant::now()) {
+        return Some(uid);
+    }
+    // At most UID_LOOKUP_PARALLEL /proc reads at once: a DNS burst (app start, network change)
+    // used to fan out to hundreds of blocking-pool threads. A lookup that cannot start within
+    // UID_LOOKUP_WAIT goes on without the uid (same as an unreadable /proc).
+    static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    let slots = SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(UID_LOOKUP_PARALLEL)));
+    let permit = tokio::time::timeout(UID_LOOKUP_WAIT, Arc::clone(slots).acquire_owned())
+        .await
+        .ok()?
+        .ok()?;
+    let uid = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        lookup_local_udp_uid(peer)
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(u) = uid {
+        netd_uid_cache_put(peer, u, Instant::now());
+    }
+    uid
+}
+
+const UID_LOOKUP_PARALLEL: usize = 16;
+const UID_LOOKUP_WAIT: Duration = Duration::from_millis(250);
+
+/// Best-effort lookup of the local app UID for a UDP DNS peer by scanning `/proc/net/udp{,6}`:
+/// the socket bound exactly to `peer` (its address and port); only when there is none, a
+/// socket on that port alone, and then only if a single owner has that port.
+pub fn lookup_local_udp_uid(peer: SocketAddr) -> Option<u32> {
+    let peer = crate::sockdiag::normalize(peer);
+    let read = |p: &str| std::fs::read_to_string(p).ok();
+    // (table, is the v6 table); IPv4 peers may also sit on a dual-stack socket in udp6.
+    let tables: Vec<(String, bool)> = if peer.is_ipv6() {
+        read("/proc/net/udp6")
+            .map(|c| (c, true))
+            .into_iter()
+            .collect()
+    } else {
+        [
+            read("/proc/net/udp").map(|c| (c, false)),
+            read("/proc/net/udp6").map(|c| (c, true)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+    for (c, v6) in &tables {
+        if let Some(uid) = crate::sockdiag::udp_uid_in(c, peer, None, *v6) {
+            return Some(uid);
+        }
+    }
+    let port_hex = format!(":{:04X}", peer.port());
+    tables
+        .iter()
+        .find_map(|(c, _)| parse_proc_net_udp_uid(c, &port_hex))
 }
 
 async fn run_udp_loop(sock: Arc<UdpSocket>, ctx: Arc<DnsContext>) {
@@ -3787,7 +4770,7 @@ async fn run_udp_loop(sock: Arc<UdpSocket>, ctx: Arc<DnsContext>) {
                 let ctx_c = ctx.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
-                    let uid = lookup_local_udp_uid(peer);
+                    let uid = lookup_local_udp_uid_async(peer).await;
                     if let Some(resp) = ctx_c.handle_query_with_uid(&packet, false, uid).await {
                         let _ = sock_c.send_to(&resp, peer).await;
                     }
@@ -3804,7 +4787,7 @@ async fn run_udp_loop(sock: Arc<UdpSocket>, ctx: Arc<DnsContext>) {
 async fn run_tcp_loop(listener: TcpListener, ctx: Arc<DnsContext>) {
     loop {
         match listener.accept().await {
-            Ok((stream, _peer)) => {
+            Ok((stream, peer)) => {
                 // Bounded connection count (review #4); over the cap the connection is closed
                 // at once and the client retries over UDP / later.
                 let Ok(slot) = Arc::clone(&ctx.tcp_client_slots).try_acquire_owned() else {
@@ -3815,7 +4798,7 @@ async fn run_tcp_loop(listener: TcpListener, ctx: Arc<DnsContext>) {
                 let ctx_c = ctx.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
-                    handle_tcp_client(stream, ctx_c).await;
+                    handle_tcp_client(stream, peer, ctx_c).await;
                 });
             }
             Err(e) => {
@@ -3826,19 +4809,25 @@ async fn run_tcp_loop(listener: TcpListener, ctx: Arc<DnsContext>) {
     }
 }
 
-async fn handle_tcp_client(mut stream: TcpStream, ctx: Arc<DnsContext>) {
+async fn handle_tcp_client(mut stream: TcpStream, peer: SocketAddr, ctx: Arc<DnsContext>) {
+    // The app (or netd) behind this connection, by its exact socket tuple, so Bypass, per-app
+    // rules and the per-app log apply over TCP too. Redirected connections carry their
+    // original destination; TPROXY ones keep it as the local address.
+    let dst = crate::https::get_original_dst(&stream).or_else(|| stream.local_addr().ok());
+    let uid = match dst {
+        Some(dst) => crate::sockdiag::tcp_uid_async(peer, dst).await,
+        None => None,
+    };
     loop {
-        let frame = match tokio::time::timeout(
-            TCP_CLIENT_IDLE_TIMEOUT,
-            read_tcp_dns_frame(&mut stream),
-        )
-        .await
-        {
-            Ok(Ok(data)) => data,
-            _ => break,
-        };
+        let frame =
+            match tokio::time::timeout(TCP_CLIENT_IDLE_TIMEOUT, read_tcp_dns_frame(&mut stream))
+                .await
+            {
+                Ok(Ok(data)) => data,
+                _ => break,
+            };
 
-        if let Some(resp) = ctx.handle_query(&frame, true).await {
+        if let Some(resp) = ctx.handle_query_with_uid(&frame, true, uid).await {
             if write_tcp_dns_frame(&mut stream, &resp).await.is_err() {
                 break;
             }
@@ -3890,7 +4879,12 @@ fn libc_to_socket_addr_v6(sa: &libc::sockaddr_in6) -> SocketAddrV6 {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn set_sockopt_int(fd: RawFd, level: libc::c_int, opt: libc::c_int, val: libc::c_int) -> std::io::Result<()> {
+fn set_sockopt_int(
+    fd: RawFd,
+    level: libc::c_int,
+    opt: libc::c_int,
+    val: libc::c_int,
+) -> std::io::Result<()> {
     let ret = unsafe {
         libc::setsockopt(
             fd,
@@ -3930,7 +4924,10 @@ fn bind_ipv6_tproxy_udp(port: u16) -> std::io::Result<(AsyncFd<OwnedFd>, u16, bo
     let transparent = match set_sockopt_int(fd, libc::IPPROTO_IPV6, IPV6_TRANSPARENT, 1) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("[dns] warning: IPV6_TRANSPARENT unavailable on UDP (non-root?): {}", e);
+            eprintln!(
+                "[dns] warning: IPV6_TRANSPARENT unavailable on UDP (non-root?): {}",
+                e
+            );
             false
         }
     };
@@ -4087,11 +5084,71 @@ fn send_udp_v6_raw(fd: RawFd, data: &[u8], to: SocketAddrV6) -> std::io::Result<
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-static TPROXY_V6_REPLY_FDS: OnceLock<Mutex<HashMap<SocketAddrV6, Arc<OwnedFd>>>> = OnceLock::new();
+static TPROXY_V6_REPLY_FDS: OnceLock<Mutex<ReplyFdCache>> = OnceLock::new();
+/// Cached reply sockets (one per spoofed source address).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TPROXY_V6_REPLY_FDS_MAX: usize = 16;
+
+/// Least-recently-used cache of reply sockets: (socket, last use).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+type ReplyFdCache = LruSmall<SocketAddrV6, Arc<OwnedFd>>;
+
+/// A small map that evicts its least recently used entry when full.
+struct LruSmall<K, V> {
+    map: HashMap<K, (V, u64)>,
+    tick: u64,
+    max: usize,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V: Clone> LruSmall<K, V> {
+    fn new(max: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(max),
+            tick: 0,
+            max,
+        }
+    }
+
+    fn get(&mut self, k: &K) -> Option<V> {
+        self.tick += 1;
+        let t = self.tick;
+        self.map.get_mut(k).map(|(v, used)| {
+            *used = t;
+            v.clone()
+        })
+    }
+
+    fn insert(&mut self, k: K, v: V) {
+        if self.map.len() >= self.max && !self.map.contains_key(&k) {
+            if let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+            {
+                self.map.remove(&oldest);
+            }
+        }
+        self.tick += 1;
+        self.map.insert(k, (v, self.tick));
+    }
+
+    fn remove(&mut self, k: &K) {
+        self.map.remove(k);
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn create_tproxy_v6_reply_fd(orig_dst: SocketAddrV6) -> std::io::Result<Arc<OwnedFd>> {
-    let raw_fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    // Non-blocking: called on an async worker; a full send buffer drops the reply (the client
+    // retransmits) instead of blocking the thread.
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_INET6,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
     if raw_fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -4123,29 +5180,23 @@ fn create_tproxy_v6_reply_fd(orig_dst: SocketAddrV6) -> std::io::Result<Arc<Owne
 }
 
 /// Send an IPv6 DNS reply spoofed from `orig_dst` (the carrier's IPv6 DNS IP:53) back to `client`,
-/// reusing up to 4 cached `SO_MARK=TPROXY_V6_MARK` `IPV6_TRANSPARENT` sockets so 5G replies take 1 `sendto`.
+/// reusing up to `TPROXY_V6_REPLY_FDS_MAX` cached `SO_MARK=TPROXY_V6_MARK` `IPV6_TRANSPARENT`
+/// sockets so 5G replies take 1 `sendto`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn send_tproxy_v6_reply(
     orig_dst: SocketAddrV6,
     client: SocketAddrV6,
     resp: &[u8],
 ) -> std::io::Result<()> {
-    let cache = TPROXY_V6_REPLY_FDS.get_or_init(|| Mutex::new(HashMap::with_capacity(4)));
-    let cached = cache
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&orig_dst).cloned());
+    let cache =
+        TPROXY_V6_REPLY_FDS.get_or_init(|| Mutex::new(LruSmall::new(TPROXY_V6_REPLY_FDS_MAX)));
+    let cached = cache.lock().ok().and_then(|mut map| map.get(&orig_dst));
 
     let sock_fd = match cached {
         Some(fd) => fd,
         None => {
             let new_fd = create_tproxy_v6_reply_fd(orig_dst)?;
             if let Ok(mut map) = cache.lock() {
-                if map.len() >= 4 {
-                    if let Some(evict_key) = map.keys().next().cloned() {
-                        map.remove(&evict_key);
-                    }
-                }
                 map.insert(orig_dst, new_fd.clone());
             }
             new_fd
@@ -4153,6 +5204,10 @@ fn send_tproxy_v6_reply(
     };
 
     if let Err(err) = send_udp_v6_raw(sock_fd.as_raw_fd(), resp, client) {
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            // Send buffer full: dropped like a lost datagram; the socket stays usable.
+            return Ok(());
+        }
         if let Ok(mut map) = cache.lock() {
             map.remove(&orig_dst);
         }
@@ -4166,7 +5221,12 @@ fn send_tproxy_v6_reply(
 /// must come from `::1:<port>` or conntrack can't reverse the NAT and netd drops it. A socket
 /// bound to `[::]` would otherwise pick the global address by route.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn send_udp_v6_from(fd: RawFd, data: &[u8], to: SocketAddrV6, src: Ipv6Addr) -> std::io::Result<usize> {
+fn send_udp_v6_from(
+    fd: RawFd,
+    data: &[u8],
+    to: SocketAddrV6,
+    src: Ipv6Addr,
+) -> std::io::Result<usize> {
     let dst = socket_addr_v6_to_libc(to);
     let mut iov = libc::iovec {
         iov_base: data.as_ptr() as *mut libc::c_void,
@@ -4229,7 +5289,7 @@ async fn run_udp_tproxy_v6_loop(
                 let ctx_c = ctx.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
-                    let uid = lookup_local_udp_uid(SocketAddr::V6(src_addr));
+                    let uid = lookup_local_udp_uid_async(SocketAddr::V6(src_addr)).await;
                     if let Some(resp) = ctx_c.handle_query_with_uid(&packet, false, uid).await {
                         let use_tproxy_reply = match orig_dst {
                             Some(dst) => !(dst.ip().is_loopback() && dst.port() == listen_port),
@@ -4242,7 +5302,8 @@ async fn run_udp_tproxy_v6_loop(
                                         "[dns] ipv6 tproxy reply from {} to {} failed: {}",
                                         dst, src_addr, e
                                     );
-                                    let _ = send_udp_v6_raw(listener_c.as_raw_fd(), &resp, src_addr);
+                                    let _ =
+                                        send_udp_v6_raw(listener_c.as_raw_fd(), &resp, src_addr);
                                 }
                                 return;
                             }
@@ -4250,13 +5311,10 @@ async fn run_udp_tproxy_v6_loop(
                         // REDIRECT path (dst rewritten to ::1): reply from that address so
                         // conntrack can un-NAT it. On any error fall back to the old send.
                         let sent_from = match orig_dst {
-                            Some(dst) => send_udp_v6_from(
-                                listener_c.as_raw_fd(),
-                                &resp,
-                                src_addr,
-                                *dst.ip(),
-                            )
-                            .is_ok(),
+                            Some(dst) => {
+                                send_udp_v6_from(listener_c.as_raw_fd(), &resp, src_addr, *dst.ip())
+                                    .is_ok()
+                            }
                             None => false,
                         };
                         if !sent_from {
@@ -4294,7 +5352,12 @@ pub(crate) mod fuzz_hooks {
         super::query_do_bit(packet, parsed)
     }
 
-    pub(crate) fn finalize_for_client(resp: Vec<u8>, query: &[u8], parsed: &DnsQuestion, is_tcp: bool) -> Vec<u8> {
+    pub(crate) fn finalize_for_client(
+        resp: Vec<u8>,
+        query: &[u8],
+        parsed: &DnsQuestion,
+        is_tcp: bool,
+    ) -> Vec<u8> {
         super::finalize_for_client(resp, query, parsed, is_tcp)
     }
 
@@ -4327,9 +5390,130 @@ pub(crate) mod fuzz_hooks {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn upstream_wedge_needs_open_lookups_and_no_progress() {
+        assert!(!upstream_wedged_at(0, 0, 10_000_000));
+        assert!(!upstream_wedged_at(3, 100_000, 130_000));
+        assert!(!upstream_wedged_at(3, 100_000, 160_000));
+        assert!(upstream_wedged_at(3, 100_000, 160_001));
+        assert!(!upstream_wedged_at(1, 200_000, 100_000));
+    }
+
+    #[tokio::test]
+    async fn upstream_track_counts_and_marks_progress() {
+        use std::sync::atomic::Ordering;
+        let before = UP_INFLIGHT.load(Ordering::Acquire);
+        let t = UpstreamTrack::start();
+        assert!(UP_INFLIGHT.load(Ordering::Acquire) > before);
+        assert!(!upstream_wedged());
+        drop(t);
+        assert!(!upstream_wedged());
+    }
+
+    #[test]
+    fn network_dns_last_resort_rules_and_probe_names() {
+        let mut ok = vec![0u8; DNS_HEADER_LEN];
+        ok[2] = 0x81;
+        ok[3] = 0x80;
+        let mut nx = ok.clone();
+        nx[3] = 0x83;
+        let mut servfail = ok.clone();
+        servfail[3] = 0x82;
+        let mut refused = ok.clone();
+        refused[3] = 0x85;
+        let err: Result<(Vec<u8>, bool), String> = Err("timeout".into());
+        assert!(wants_network_last_resort(&err, false, false));
+        assert!(wants_network_last_resort(
+            &Ok((servfail.clone(), false)),
+            false,
+            false
+        ));
+        assert!(wants_network_last_resort(
+            &Ok((refused, true)),
+            false,
+            false
+        ));
+        assert!(!wants_network_last_resort(&Ok((ok, false)), false, false));
+        assert!(!wants_network_last_resort(&Ok((nx, false)), false, false));
+        assert!(!wants_network_last_resort(&err, true, false));
+        assert!(!wants_network_last_resort(
+            &Ok((servfail, false)),
+            false,
+            true
+        ));
+        assert!(is_connectivity_check_name("connectivitycheck.gstatic.com"));
+        assert!(is_connectivity_check_name("ConnectivityCheck.Android.com."));
+        assert!(is_connectivity_check_name("captive.apple.com"));
+        assert!(!is_connectivity_check_name(
+            "x.connectivitycheck.gstatic.com"
+        ));
+        assert!(!is_connectivity_check_name("gstatic.com"));
+        assert!(is_local_or_private_domain("connectivitycheck.gstatic.com"));
+    }
+
     use super::*;
     use crate::config::Config;
-    use tokio::sync::RwLock;
+
+    /// Scam warning page (v1.0.150): only a filtered browser asking for a blocked security
+    /// host gets the sinkhole address (TTL 0); everyone else keeps the normal block answer.
+    #[tokio::test]
+    async fn v150_scam_sinkhole_only_for_filtered_browsers() {
+        let (filter, dir) = crate::filter::scam_test_engine(true);
+        let mut cfg = Config::default();
+        cfg.filter_lists.clear();
+        cfg.https_mitm_enabled = true;
+        cfg.system_ca_trust = true;
+        cfg.https_uids = vec![10123];
+        cfg.scam_warning_page = true;
+        let shared = Arc::new(crate::config::ConfigLock::new(cfg));
+        let ctx = DnsContext::new(shared.clone(), filter, crate::stats::Stats::new(), 64);
+        let sink = IpAddr::V4(Ipv4Addr::from(crate::scam::SINKHOLE_V4));
+        let zero = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let ask = |name: &str, qtype: u16, uid: Option<u32>| {
+            let ctx = ctx.clone();
+            let q = make_query(0x1234, name, qtype);
+            async move { ctx.handle_query_with_uid(&q, false, uid).await.unwrap() }
+        };
+        let r = ask("login.scam-a.example", QTYPE_A, Some(10123)).await;
+        assert_eq!(extract_first_a_record(&r), Some(sink));
+        // TTL 0: never cached (by us or netd), so never handed to another app.
+        let qend = parse_dns_query(&make_query(0x1234, "login.scam-a.example", QTYPE_A))
+            .unwrap()
+            .question_end;
+        assert_eq!(&r[qend + 6..qend + 10], &[0, 0, 0, 0]);
+        assert_eq!(extract_response_ttl(&r), None);
+        let r6 = ask("login.scam-a.example", QTYPE_AAAA, Some(10123)).await;
+        assert_eq!(u16::from_be_bytes([r6[6], r6[7]]), 0, "AAAA: no address");
+        // Another app, an unknown requester, a blocked non-security host: unchanged.
+        assert_eq!(
+            extract_first_a_record(&ask("login.scam-a.example", QTYPE_A, Some(10999)).await),
+            Some(zero)
+        );
+        assert_eq!(
+            extract_first_a_record(&ask("login.scam-a.example", QTYPE_A, None).await),
+            Some(zero)
+        );
+        assert_eq!(
+            extract_first_a_record(&ask("ads.example", QTYPE_A, Some(10123)).await),
+            Some(zero)
+        );
+        // HTTPS filtering off (DNS-only) or the page off: unchanged.
+        shared.write().await.https_mitm_enabled = false;
+        assert_eq!(
+            extract_first_a_record(&ask("scam-a.example", QTYPE_A, Some(10123)).await),
+            Some(zero)
+        );
+        {
+            let mut c = shared.write().await;
+            c.https_mitm_enabled = true;
+            c.scam_warning_page = false;
+        }
+        assert_eq!(
+            extract_first_a_record(&ask("scam-a.example", QTYPE_A, Some(10123)).await),
+            Some(zero)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn make_query(id: u16, domain: &str, qtype: u16) -> Vec<u8> {
         let mut pkt = Vec::new();
@@ -4383,7 +5567,9 @@ mod tests {
     #[test]
     fn test_decode_compression_pointer_and_loop_guard() {
         let mut pkt = vec![0u8; 12];
-        pkt.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0]);
+        pkt.extend_from_slice(&[
+            7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
+        ]);
         let ptr_start = pkt.len();
         pkt.extend_from_slice(&[3, b'w', b'w', b'w', 0xC0, 12]);
         let (name, next) = decode_dns_name(&pkt, ptr_start).expect("valid compressed name");
@@ -4445,14 +5631,23 @@ mod tests {
 
         // 1. null_ip
         let r_null = build_blocked_response(&q, &parsed, "null_ip");
-        assert_eq!(u16::from_be_bytes([r_null[2], r_null[3]]) & 0x000F, RCODE_NOERROR);
+        assert_eq!(
+            u16::from_be_bytes([r_null[2], r_null[3]]) & 0x000F,
+            RCODE_NOERROR
+        );
         assert_eq!(u16::from_be_bytes([r_null[6], r_null[7]]), 1); // ANCOUNT=1
         assert_eq!(u16::from_be_bytes([r_null[10], r_null[11]]), 1); // ARCOUNT=1 (EDNS0)
-        assert_eq!(extract_first_a_record(&r_null), Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        assert_eq!(
+            extract_first_a_record(&r_null),
+            Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        );
 
         // 2. nxdomain
         let r_nx = build_blocked_response(&q, &parsed, "nxdomain");
-        assert_eq!(u16::from_be_bytes([r_nx[2], r_nx[3]]) & 0x000F, RCODE_NXDOMAIN);
+        assert_eq!(
+            u16::from_be_bytes([r_nx[2], r_nx[3]]) & 0x000F,
+            RCODE_NXDOMAIN
+        );
         assert_eq!(u16::from_be_bytes([r_nx[6], r_nx[7]]), 0); // ANCOUNT=0
         assert_eq!(u16::from_be_bytes([r_nx[8], r_nx[9]]), 1); // NSCOUNT=1 (SOA)
         assert_eq!(u16::from_be_bytes([r_nx[10], r_nx[11]]), 1); // ARCOUNT=1 (EDNS0)
@@ -4460,14 +5655,20 @@ mod tests {
 
         // 3. refused
         let r_ref = build_blocked_response(&q, &parsed, "refused");
-        assert_eq!(u16::from_be_bytes([r_ref[2], r_ref[3]]) & 0x000F, RCODE_REFUSED);
+        assert_eq!(
+            u16::from_be_bytes([r_ref[2], r_ref[3]]) & 0x000F,
+            RCODE_REFUSED
+        );
         assert_eq!(u16::from_be_bytes([r_ref[6], r_ref[7]]), 0); // ANCOUNT=0
         assert_eq!(u16::from_be_bytes([r_ref[8], r_ref[9]]), 0); // NSCOUNT=0
         assert_eq!(u16::from_be_bytes([r_ref[10], r_ref[11]]), 1); // ARCOUNT=1 (EDNS0)
 
         // 4. nodata
         let r_nd = build_blocked_response(&q, &parsed, "nodata");
-        assert_eq!(u16::from_be_bytes([r_nd[2], r_nd[3]]) & 0x000F, RCODE_NOERROR);
+        assert_eq!(
+            u16::from_be_bytes([r_nd[2], r_nd[3]]) & 0x000F,
+            RCODE_NOERROR
+        );
         assert_eq!(u16::from_be_bytes([r_nd[6], r_nd[7]]), 0); // ANCOUNT=0
         assert_eq!(u16::from_be_bytes([r_nd[8], r_nd[9]]), 1); // NSCOUNT=1 (SOA)
         assert_eq!(u16::from_be_bytes([r_nd[10], r_nd[11]]), 1); // ARCOUNT=1 (EDNS0)
@@ -4483,7 +5684,7 @@ mod tests {
         let p1 = parse_dns_query(&q1).unwrap();
         let r1 = build_blocked_response(&q1, &p1, "null_ip");
         let k1 = CacheKey {
-            qname: "one.example.com".to_string(),
+            qname: "one.example.com".into(),
             qtype: QTYPE_A,
             qclass: QCLASS_IN,
             do_bit: false,
@@ -4493,7 +5694,7 @@ mod tests {
         let p2 = parse_dns_query(&q2).unwrap();
         let r2 = build_blocked_response(&q2, &p2, "null_ip");
         let k2 = CacheKey {
-            qname: "two.example.com".to_string(),
+            qname: "two.example.com".into(),
             qtype: QTYPE_A,
             qclass: QCLASS_IN,
             do_bit: false,
@@ -4503,7 +5704,7 @@ mod tests {
         let p3 = parse_dns_query(&q3).unwrap();
         let r3 = build_blocked_response(&q3, &p3, "null_ip");
         let k3 = CacheKey {
-            qname: "three.example.com".to_string(),
+            qname: "three.example.com".into(),
             qtype: QTYPE_A,
             qclass: QCLASS_IN,
             do_bit: false,
@@ -4517,7 +5718,10 @@ mod tests {
             .get(&k1, 0x9999, FLAG_RD, base + Duration::from_secs(5))
             .expect("k1 should hit");
         assert!(!hit.needs_refresh);
-        assert_eq!(u16::from_be_bytes([hit.response[0], hit.response[1]]), 0x9999);
+        assert_eq!(
+            u16::from_be_bytes([hit.response[0], hit.response[1]]),
+            0x9999
+        );
         assert_eq!(extract_response_ttl(&hit.response), Some(BLOCKED_TTL - 5));
 
         cache.insert(k3.clone(), r3, 30, base + Duration::from_secs(6));
@@ -4534,7 +5738,10 @@ mod tests {
             .get(&k1, 0x1113, FLAG_RD, base + Duration::from_secs(31))
             .expect("k1 should serve stale within 300s grace window");
         assert!(stale_hit.needs_refresh);
-        assert_eq!(extract_response_ttl(&stale_hit.response), Some(MIN_CACHE_TTL)); // 5s clamped to MIN_CACHE_TTL=10 on extract, check raw RR TTL=5 below
+        assert_eq!(
+            extract_response_ttl(&stale_hit.response),
+            Some(MIN_CACHE_TTL)
+        ); // 5s clamped to MIN_CACHE_TTL=10 on extract, check raw RR TTL=5 below
 
         // Second concurrent stale hit does NOT trigger duplicate refresh
         let stale_hit_2 = cache
@@ -4558,7 +5765,7 @@ mod tests {
         let p = parse_dns_query(&q).unwrap();
         let resp = build_blocked_response(&q, &p, "null_ip");
         let key = CacheKey {
-            qname: "swr.example.com".to_string(),
+            qname: "swr.example.com".into(),
             qtype: QTYPE_A,
             qclass: QCLASS_IN,
             do_bit: false,
@@ -4571,7 +5778,10 @@ mod tests {
             .get(&key, 0x7002, FLAG_RD, base + Duration::from_secs(65))
             .expect("stale hit expected");
         assert!(hit.needs_refresh);
-        assert_eq!(u16::from_be_bytes([hit.response[0], hit.response[1]]), 0x7002);
+        assert_eq!(
+            u16::from_be_bytes([hit.response[0], hit.response[1]]),
+            0x7002
+        );
         // Answer RR TTL is at the last 10 bytes (before 4-byte IP): [ttl(4), rdlen(2), ip(4)]
         let ttl_offset = hit.response.len() - 10;
         let wire_ttl = u32::from_be_bytes([
@@ -4592,7 +5802,7 @@ mod tests {
         let filter = FilterEngine::new();
         filter.load_from_disk(&cfg);
         let stats = Stats::new();
-        let shared_cfg = Arc::new(RwLock::new(cfg));
+        let shared_cfg = Arc::new(crate::config::ConfigLock::new(cfg));
         let ctx = DnsContext::new(shared_cfg, filter, stats.clone(), 64);
 
         let q = make_query(0xBEEF, "sub.ads.test.local", QTYPE_A);
@@ -4620,7 +5830,7 @@ mod tests {
         let filter = FilterEngine::new();
         filter.load_from_disk(&cfg);
         let stats = Stats::new();
-        let shared_cfg = Arc::new(RwLock::new(cfg));
+        let shared_cfg = Arc::new(crate::config::ConfigLock::new(cfg));
         let ctx = DnsContext::new(shared_cfg, filter, stats.clone(), 64);
 
         let seed_q = make_query(0x0001, "allowed.example.com", QTYPE_A);
@@ -4630,7 +5840,7 @@ mod tests {
             let mut guard = ctx.cache.lock().unwrap();
             guard.insert(
                 CacheKey {
-                    qname: "allowed.example.com".to_string(),
+                    qname: "allowed.example.com".into(),
                     qtype: QTYPE_A,
                     qclass: QCLASS_IN,
                     do_bit: false,
@@ -4722,7 +5932,12 @@ mod tests {
         let filter = FilterEngine::new();
         filter.load_from_disk(&cfg);
         let stats = Stats::new();
-        let ctx = DnsContext::new(Arc::new(RwLock::new(cfg)), filter, stats, 32);
+        let ctx = DnsContext::new(
+            Arc::new(crate::config::ConfigLock::new(cfg)),
+            filter,
+            stats,
+            32,
+        );
 
         let server = tokio::spawn(run_udp_tproxy_v6_loop(listener, port, ctx));
 
@@ -4755,7 +5970,10 @@ mod tests {
         let mut p = ProxyConfig::default();
         // Disabled -> None
         assert!(active_tcp_proxy(&p).is_none());
-        assert_eq!(tls_pool_key("doh", "dns.google", 443, None), "doh:dns.google:443");
+        assert_eq!(
+            tls_pool_key("doh", "dns.google", 443, None),
+            "doh:dns.google:443"
+        );
 
         // WireGuard enabled -> None (handled at kernel routing level, not TCP proxy)
         p.enabled = true;
@@ -4800,7 +6018,7 @@ mod tests {
         let p = parse_dns_query(&q).unwrap();
         let resp = build_blocked_response(&q, &p, "null_ip");
         let key = CacheKey {
-            qname: "r1---sn.googlevideo.com".to_string(),
+            qname: "r1---sn.googlevideo.com".into(),
             qtype: QTYPE_A,
             qclass: QCLASS_IN,
             do_bit: false,
@@ -4831,7 +6049,7 @@ mod tests {
             0x00, 0x00, // padding before start
             0x00, 0x01, // priority = 1
             0x01, b'a', // unterminated TargetName ending at `end`
-            0x00,       // NUL terminator OUTSIDE `end`
+            0x00, // NUL terminator OUTSIDE `end`
             0x00, 0x04, 0x00, 0x04, 127, 0, 0, 1, // private ipv4hint OUTSIDE `end`
         ];
         assert!(!svcb_hints_private(&buf, rdata_start, end));
@@ -4844,11 +6062,8 @@ mod tests {
         // 1. Exact Content-Length -> can_reuse = true
         let (mut client, mut server) = tokio::io::duplex(1024);
         let body = [0u8; 12];
-        let mut msg = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
+        let mut msg =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
         msg.extend_from_slice(&body);
         server.write_all(&msg).await.unwrap();
         drop(server);
@@ -4858,11 +6073,8 @@ mod tests {
 
         // 2. Trailing extra bytes past Content-Length -> can_reuse = false
         let (mut client2, mut server2) = tokio::io::duplex(1024);
-        let mut msg2 = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
+        let mut msg2 =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
         msg2.extend_from_slice(&body);
         msg2.extend_from_slice(b"EXTRA");
         server2.write_all(&msg2).await.unwrap();
@@ -4920,15 +6132,21 @@ mod tests {
         // Copy-pasted URLs with NBSP / ZWSP / spaces must parse cleanly
         let (h1, p1, path1) =
             parse_doh_url("\u{00a0} https://dns.alidns.com/dns-query\u{200b} ").unwrap();
-        assert_eq!((h1.as_str(), p1, path1.as_str()), ("dns.alidns.com", 443, "/dns-query"));
+        assert_eq!(
+            (h1.as_str(), p1, path1.as_str()),
+            ("dns.alidns.com", 443, "/dns-query")
+        );
         let (h2, p2, path2) = parse_doh_url("https://doh.pub\u{feff}/dns-query").unwrap();
-        assert_eq!((h2.as_str(), p2, path2.as_str()), ("doh.pub", 443, "/dns-query"));
+        assert_eq!(
+            (h2.as_str(), p2, path2.as_str()),
+            ("doh.pub", 443, "/dns-query")
+        );
     }
 
     #[tokio::test]
     #[ignore = "requires live internet access to AliDNS & DNSPod"]
     async fn live_verify_alidns_and_dnspod_forward_doh() {
-        let cfg = Arc::new(tokio::sync::RwLock::new(Config::default()));
+        let cfg = Arc::new(crate::config::ConfigLock::new(Config::default()));
         let filter = FilterEngine::new();
         let stats = Stats::new();
         let ctx = DnsContext::new(cfg, filter, stats, 64);
@@ -4963,33 +6181,18 @@ mod tests {
         // Private IPv4 answer -> detected
         let q4 = make_query(0x1010, "rebind.example.com", QTYPE_A);
         let p4 = parse_dns_query(&q4).unwrap();
-        let resp_private_v4 = build_synthetic_ip_response(
-            &q4,
-            &p4,
-            Some(Ipv4Addr::new(192, 168, 1, 1)),
-            None,
-            60,
-        );
+        let resp_private_v4 =
+            build_synthetic_ip_response(&q4, &p4, Some(Ipv4Addr::new(192, 168, 1, 1)), None, 60);
         assert!(has_dns_rebinding_answer(&resp_private_v4));
 
         // Loopback IPv4 answer -> detected
-        let resp_loop_v4 = build_synthetic_ip_response(
-            &q4,
-            &p4,
-            Some(Ipv4Addr::new(127, 0, 0, 1)),
-            None,
-            60,
-        );
+        let resp_loop_v4 =
+            build_synthetic_ip_response(&q4, &p4, Some(Ipv4Addr::new(127, 0, 0, 1)), None, 60);
         assert!(has_dns_rebinding_answer(&resp_loop_v4));
 
         // Public IPv4 answer -> allowed
-        let resp_pub_v4 = build_synthetic_ip_response(
-            &q4,
-            &p4,
-            Some(Ipv4Addr::new(93, 184, 216, 34)),
-            None,
-            60,
-        );
+        let resp_pub_v4 =
+            build_synthetic_ip_response(&q4, &p4, Some(Ipv4Addr::new(93, 184, 216, 34)), None, 60);
         assert!(!has_dns_rebinding_answer(&resp_pub_v4));
 
         // Private IPv6 (fc00::/7, fe80::/10, ::1) -> detected; global 2001:4860:: -> allowed
@@ -5022,7 +6225,12 @@ mod tests {
         let filter = FilterEngine::new();
         filter.load_from_disk(&cfg);
         let stats = Stats::new();
-        let ctx = DnsContext::new(Arc::new(RwLock::new(cfg)), filter, stats.clone(), 64);
+        let ctx = DnsContext::new(
+            Arc::new(crate::config::ConfigLock::new(cfg)),
+            filter,
+            stats.clone(),
+            64,
+        );
 
         // Google A -> 216.239.38.120
         let q_g = make_query(0x3001, "www.google.com", QTYPE_A);
@@ -5060,13 +6268,21 @@ mod tests {
         );
 
         // HTTPS (QTYPE=65) RR on SafeSearch domains -> NODATA so Chromium uses SafeSearch VIPs
-        for (idx, dom) in ["www.google.com", "www.youtube.com", "www.bing.com", "duckduckgo.com"]
-            .iter()
-            .enumerate()
+        for (idx, dom) in [
+            "www.google.com",
+            "www.youtube.com",
+            "www.bing.com",
+            "duckduckgo.com",
+        ]
+        .iter()
+        .enumerate()
         {
             let q_https = make_query(0x3100 + idx as u16, dom, QTYPE_HTTPS);
             let r_https = ctx.handle_query(&q_https, false).await.unwrap();
-            assert_eq!(u16::from_be_bytes([r_https[2], r_https[3]]) & 0x000F, RCODE_NOERROR);
+            assert_eq!(
+                u16::from_be_bytes([r_https[2], r_https[3]]) & 0x000F,
+                RCODE_NOERROR
+            );
             assert_eq!(u16::from_be_bytes([r_https[6], r_https[7]]), 0); // ANCOUNT=0 NODATA
             assert_eq!(u16::from_be_bytes([r_https[8], r_https[9]]), 1); // NSCOUNT=1 SOA
         }
@@ -5087,7 +6303,12 @@ mod tests {
         let filter = FilterEngine::new();
         filter.load_from_disk(&cfg);
         let stats = Stats::new();
-        let ctx = DnsContext::new(Arc::new(RwLock::new(cfg)), filter, stats.clone(), 64);
+        let ctx = DnsContext::new(
+            Arc::new(crate::config::ConfigLock::new(cfg)),
+            filter,
+            stats.clone(),
+            64,
+        );
 
         // 0.0.0.0 and :: (upstream adblock null-IP responses) are NOT flagged as rebinding
         let q4 = make_query(0x4100, "adblock-upstream.example.com", QTYPE_A);
@@ -5103,12 +6324,18 @@ mod tests {
         // Seed cache with a private RFC1918 IP (simulating entry cached before protection was enabled)
         let q_reb = make_query(0x4102, "rebind-cached.example.com", QTYPE_A);
         let p_reb = parse_dns_query(&q_reb).unwrap();
-        let r_priv = build_synthetic_ip_response(&q_reb, &p_reb, Some(Ipv4Addr::new(10, 0, 0, 5)), None, 120);
+        let r_priv = build_synthetic_ip_response(
+            &q_reb,
+            &p_reb,
+            Some(Ipv4Addr::new(10, 0, 0, 5)),
+            None,
+            120,
+        );
         {
             let mut guard = ctx.cache.lock().unwrap();
             guard.insert(
                 CacheKey {
-                    qname: "rebind-cached.example.com".to_string(),
+                    qname: "rebind-cached.example.com".into(),
                     qtype: QTYPE_A,
                     qclass: QCLASS_IN,
                     do_bit: false,
@@ -5121,7 +6348,10 @@ mod tests {
 
         // Cache hit must be caught by DNS rebinding protection, blocked, and evicted
         let resp = ctx.handle_query(&q_reb, false).await.unwrap();
-        assert_eq!(extract_first_a_record(&resp), Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        assert_eq!(
+            extract_first_a_record(&resp),
+            Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        );
         let snap = stats.snapshot(5);
         assert_eq!(snap.dns_blocked, 1);
         assert_eq!(stats.recent_logs(1)[0].reason.as_deref(), Some("rebinding"));
@@ -5135,10 +6365,15 @@ mod tests {
         let filter = FilterEngine::new();
         filter.load_from_disk(&cfg);
         let stats = Stats::new();
-        let ctx = DnsContext::new(Arc::new(RwLock::new(cfg)), filter, stats.clone(), 64);
+        let ctx = DnsContext::new(
+            Arc::new(crate::config::ConfigLock::new(cfg)),
+            filter,
+            stats.clone(),
+            64,
+        );
 
         let key = CacheKey {
-            qname: "coalesce.example.com".to_string(),
+            qname: "coalesce.example.com".into(),
             qtype: QTYPE_A,
             qclass: QCLASS_IN,
             do_bit: false,
@@ -5204,7 +6439,7 @@ mod tests {
         let p = parse_dns_query(&q).unwrap();
         let resp = build_blocked_response(&q, &p, "null_ip");
         let key = CacheKey {
-            qname: "hot.example.com".to_string(),
+            qname: "hot.example.com".into(),
             qtype: QTYPE_A,
             qclass: QCLASS_IN,
             do_bit: false,
@@ -5214,25 +6449,35 @@ mod tests {
         cache.insert(key.clone(), resp, 100, base);
 
         // Hit #2 at +90s (10% remaining, but hits == 2 < 3) -> should NOT prefetch
-        let h2 = cache.get(&key, 0x8802, FLAG_RD, base + Duration::from_secs(90)).unwrap();
+        let h2 = cache
+            .get(&key, 0x8802, FLAG_RD, base + Duration::from_secs(90))
+            .unwrap();
         assert!(!h2.needs_refresh);
 
         // Hit #3 at +50s (hits == 3 >= 3, but 50% remaining >= 15%) -> should NOT prefetch
-        let h3 = cache.get(&key, 0x8803, FLAG_RD, base + Duration::from_secs(50)).unwrap();
+        let h3 = cache
+            .get(&key, 0x8803, FLAG_RD, base + Duration::from_secs(50))
+            .unwrap();
         assert!(!h3.needs_refresh);
 
         // Hit #4 at +88s (hits == 4 >= 3 AND 12% remaining < 15%) -> triggers proactive prefetch!
-        let h4 = cache.get(&key, 0x8804, FLAG_RD, base + Duration::from_secs(88)).unwrap();
+        let h4 = cache
+            .get(&key, 0x8804, FLAG_RD, base + Duration::from_secs(88))
+            .unwrap();
         assert!(h4.needs_refresh);
 
         // Hit #5 at +89s (already refreshing) -> deduplicated, needs_refresh == false
-        let h5 = cache.get(&key, 0x8805, FLAG_RD, base + Duration::from_secs(89)).unwrap();
+        let h5 = cache
+            .get(&key, 0x8805, FLAG_RD, base + Duration::from_secs(89))
+            .unwrap();
         assert!(!h5.needs_refresh);
     }
 
     #[test]
     fn test_never_filtered_carrier_and_arpa_names() {
-        assert!(is_never_filtered_name("epdg.epc.mnc001.mcc240.pub.3gppnetwork.org"));
+        assert!(is_never_filtered_name(
+            "epdg.epc.mnc001.mcc240.pub.3gppnetwork.org"
+        ));
         assert!(is_never_filtered_name("ims.mnc001.mcc240.3GPPNETWORK.org."));
         assert!(is_never_filtered_name("ipv4only.arpa"));
         assert!(is_never_filtered_name("1.0.168.192.in-addr.arpa"));
@@ -5279,6 +6524,33 @@ mod tests {
     }
 
     #[test]
+    fn small_lru_evicts_least_recently_used() {
+        let mut c = LruSmall::new(3);
+        c.insert(1, "a");
+        c.insert(2, "b");
+        c.insert(3, "c");
+        assert_eq!(c.get(&1), Some("a"));
+        c.insert(4, "d");
+        assert_eq!(c.get(&2), None, "least recently used evicted");
+        assert_eq!(c.get(&1), Some("a"));
+        assert_eq!(c.get(&3), Some("c"));
+        c.insert(3, "c2");
+        assert_eq!(c.map.len(), 3);
+        c.remove(&3);
+        assert_eq!(c.get(&3), None);
+    }
+
+    #[test]
+    fn bootstrap_query_ids_are_random() {
+        let ids: std::collections::HashSet<u16> = (0..64)
+            .map(|_| {
+                u16::from_be_bytes(build_simple_a_query("dns.example")[..2].try_into().unwrap())
+            })
+            .collect();
+        assert!(ids.len() > 32, "{} distinct ids", ids.len());
+    }
+
+    #[test]
     fn test_parse_proc_net_udp_uid() {
         let sample = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
@@ -5288,6 +6560,13 @@ mod tests {
         assert_eq!(parse_proc_net_udp_uid(sample, ":9F1A"), Some(10189));
         assert_eq!(parse_proc_net_udp_uid(sample, ":0035"), Some(0));
         assert_eq!(parse_proc_net_udp_uid(sample, ":FFFF"), None);
+        // Same port, two owners (another address): the sender is unknown.
+        let two = format!(
+            "{}  14: 0A000005:9F1A 00000000:0000 07 00000000:00000000 00:00000000 00000000 10200        0 12347 2 0000000000000000 0\n",
+            sample
+        );
+        assert_eq!(parse_proc_net_udp_uid(&two, ":9F1A"), None);
+        assert_eq!(parse_proc_net_udp_uid(&two, ":0035"), Some(0));
     }
 
     #[tokio::test]
@@ -5301,7 +6580,12 @@ mod tests {
         let filter = FilterEngine::new();
         filter.load_from_disk(&cfg);
         let stats = Stats::new();
-        let ctx = DnsContext::new(Arc::new(RwLock::new(cfg)), filter, stats, 64);
+        let ctx = DnsContext::new(
+            Arc::new(crate::config::ConfigLock::new(cfg)),
+            filter,
+            stats,
+            64,
+        );
 
         // Allowed domain HTTPS (65) with EDNS0 over UDP -> NOERROR, ANCOUNT=0, NSCOUNT=1, ARCOUNT=1
         let mut q_https = make_query(0x5001, "smailpro.com", QTYPE_HTTPS);
@@ -5315,7 +6599,10 @@ mod tests {
 
         let r_https = ctx.handle_query(&q_https, false).await.unwrap();
         assert_eq!(u16::from_be_bytes([r_https[0], r_https[1]]), 0x5001);
-        assert_eq!(u16::from_be_bytes([r_https[2], r_https[3]]) & 0x000F, RCODE_NOERROR);
+        assert_eq!(
+            u16::from_be_bytes([r_https[2], r_https[3]]) & 0x000F,
+            RCODE_NOERROR
+        );
         assert_eq!(u16::from_be_bytes([r_https[6], r_https[7]]), 0); // ANCOUNT=0
         assert_eq!(u16::from_be_bytes([r_https[8], r_https[9]]), 1); // NSCOUNT=1 (SOA)
         assert_eq!(u16::from_be_bytes([r_https[10], r_https[11]]), 1); // ARCOUNT=1 (EDNS0)
@@ -5324,14 +6611,48 @@ mod tests {
         let q_svcb = make_query(0x5002, "smailpro.com", QTYPE_SVCB);
         let r_svcb = ctx.handle_query(&q_svcb, true).await.unwrap();
         assert_eq!(u16::from_be_bytes([r_svcb[0], r_svcb[1]]), 0x5002);
-        assert_eq!(u16::from_be_bytes([r_svcb[2], r_svcb[3]]) & 0x000F, RCODE_NOERROR);
+        assert_eq!(
+            u16::from_be_bytes([r_svcb[2], r_svcb[3]]) & 0x000F,
+            RCODE_NOERROR
+        );
         assert_eq!(u16::from_be_bytes([r_svcb[6], r_svcb[7]]), 0); // ANCOUNT=0
         assert_eq!(u16::from_be_bytes([r_svcb[8], r_svcb[9]]), 1); // NSCOUNT=1 (SOA)
 
         // Blocked domain still respects dns_block_mode (NXDOMAIN) before step 1c
         let q_blk = make_query(0x5003, "blocked.example.com", QTYPE_HTTPS);
         let r_blk = ctx.handle_query(&q_blk, false).await.unwrap();
-        assert_eq!(u16::from_be_bytes([r_blk[2], r_blk[3]]) & 0x000F, RCODE_NXDOMAIN);
+        assert_eq!(
+            u16::from_be_bytes([r_blk[2], r_blk[3]]) & 0x000F,
+            RCODE_NXDOMAIN
+        );
+    }
+
+    /// The DNS path's config copy is reused while the config is unchanged and rebuilt after
+    /// every write (DN-13).
+    #[tokio::test]
+    async fn dns_snapshot_follows_config_writes() {
+        let mut cfg = Config::default();
+        cfg.filter_lists.clear();
+        cfg.excluded_uids = vec![10_123, 110_123, 10_050];
+        cfg.dns_direct_uids = vec![10_050, 10_200];
+        let filter = FilterEngine::new();
+        filter.load_from_disk(&cfg);
+        let shared = Arc::new(crate::config::ConfigLock::new(cfg));
+        let ctx = DnsContext::new(shared.clone(), filter, Stats::new(), 32);
+        let a = ctx.snapshot().await;
+        assert_eq!(a.bypass_apps, vec![10_050, 10_123, 10_200]);
+        assert!(a.is_bypassed(1_010_200) && !a.is_bypassed(10_201) && !a.is_bypassed(50));
+        let b = ctx.snapshot().await;
+        assert!(Arc::ptr_eq(&a, &b));
+        let before = shared.revision();
+        shared.write().await.strict_encrypted_dns = true;
+        assert_ne!(shared.revision(), before);
+        let c = ctx.snapshot().await;
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert!(c.strict_encrypted_dns);
+        shared.write().await.enabled = false;
+        let d = ctx.snapshot().await;
+        assert!(!d.enabled && d.bypass_apps.is_empty() && d.app_block_mode == "null_ip");
     }
 }
 

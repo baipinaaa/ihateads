@@ -1,7 +1,7 @@
 /* IHateAds WebUI internationalisation (i18n).
  *
- * Loaded by index.html BEFORE app.js. It picks the UI language synchronously, loads
- * locales/en.js (catalog + plural forms) and locales/<lang>.js with document.write so
+ * Loaded by index.html BEFORE app.js. It picks the UI language synchronously and loads
+ * locales/<lang>.js (en.js = English catalog + plural forms) with document.write so
  * that every string is available before app.js renders anything.
  *
  * Keys are the English source strings (gettext style), so a missing translation always
@@ -22,7 +22,7 @@
 (function () {
   'use strict';
 
-  var I18N_VERSION = '11';
+  var I18N_VERSION = '22';
   var DATA_DIR = '/data/adb/ihateads';
   var LS_USER = 'ihateads_lang';
   var LS_DEVICE = 'ihateads_lang_device';
@@ -108,9 +108,9 @@
   try {
     if (document.readyState === 'loading') {
       var v = '?v=' + I18N_VERSION + (window.IHA_I18N_BUST ? '.' + window.IHA_I18N_BUST : '');
-      var tags = '<script src="locales/en.js' + v + '"><\/script>';
-      if (lang !== 'en') tags += '<script src="locales/' + lang + '.js' + v + '"><\/script>';
-      document.write(tags);
+      // Only the page's own locale: every locale carries every key (en.js is the English
+      // catalog itself), so a non-English page never needs the 72 KB English file.
+      document.write('<script src="locales/' + lang + '.js' + v + '"><\/script>');
     }
   } catch (e) { /* stays English */ }
 
@@ -139,7 +139,9 @@
       if (!Object.prototype.hasOwnProperty.call(vars, k)) return m;
       var val = vars[k];
       if (typeof val === 'number' && isFinite(val)) return num(val);
-      return val == null ? '' : String(val);
+      if (val == null) return '';
+      // In RTL, isolate inserted text (domains, paths, names) so punctuation stays in place.
+      return info && info.rtl && val !== '' ? '\u2068' + String(val) + '\u2069' : String(val);
     });
   }
 

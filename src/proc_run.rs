@@ -31,6 +31,20 @@ where
     c
 }
 
+/// Helper scripts (`sh ...`) read `config.json`; they must see the latest saved settings.
+fn is_script_runner(prog: &std::ffi::OsStr) -> bool {
+    let p = prog.to_string_lossy();
+    p == "sh" || p.ends_with("/sh")
+}
+
+/// Config saves run in the background; a script started right after a change waits for
+/// them so it never reads the previous settings.
+async fn wait_config_for(prog: &std::ffi::OsStr) {
+    if is_script_runner(prog) {
+        crate::config::wait_saves().await;
+    }
+}
+
 fn kill_group(pid: Option<u32>) {
     if let Some(pid) = pid {
         if pid > 1 && pid <= i32::MAX as u32 {
@@ -45,7 +59,11 @@ fn kill_group(pid: Option<u32>) {
 fn timed_out(what: &str, limit: Duration) -> io::Error {
     io::Error::new(
         io::ErrorKind::TimedOut,
-        format!("{} timed out after {} s (process group killed)", what, limit.as_secs()),
+        format!(
+            "{} timed out after {} s (process group killed)",
+            what,
+            limit.as_secs()
+        ),
     )
 }
 
@@ -63,6 +81,7 @@ fn describe(cmd: &tokio::process::Command) -> String {
 /// on the daemon's stdin). On timeout the child's process group is killed and `TimedOut` is
 /// returned.
 pub async fn output(mut cmd: tokio::process::Command, limit: Duration) -> io::Result<Output> {
+    wait_config_for(cmd.as_std().get_program()).await;
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -75,14 +94,22 @@ pub async fn output(mut cmd: tokio::process::Command, limit: Duration) -> io::Re
         Ok(r) => r,
         Err(_) => {
             kill_group(pid);
-            eprintln!("[proc] {} timed out after {} s; process group killed", what, limit.as_secs());
+            eprintln!(
+                "[proc] {} timed out after {} s; process group killed",
+                what,
+                limit.as_secs()
+            );
             Err(timed_out(&what, limit))
         }
     }
 }
 
 /// Exit status only (stdout/stderr discarded), with a deadline.
-pub async fn status(mut cmd: tokio::process::Command, limit: Duration) -> io::Result<std::process::ExitStatus> {
+pub async fn status(
+    mut cmd: tokio::process::Command,
+    limit: Duration,
+) -> io::Result<std::process::ExitStatus> {
+    wait_config_for(cmd.as_std().get_program()).await;
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
     cmd.stdin(Stdio::null());
@@ -95,7 +122,11 @@ pub async fn status(mut cmd: tokio::process::Command, limit: Duration) -> io::Re
         Ok(r) => r,
         Err(_) => {
             kill_group(pid);
-            eprintln!("[proc] {} timed out after {} s; process group killed", what, limit.as_secs());
+            eprintln!(
+                "[proc] {} timed out after {} s; process group killed",
+                what,
+                limit.as_secs()
+            );
             Err(timed_out(&what, limit))
         }
     }
@@ -104,12 +135,23 @@ pub async fn status(mut cmd: tokio::process::Command, limit: Duration) -> io::Re
 /// Blocking variant for non-async contexts (shutdown path, config discovery). Stdout is
 /// discarded unless `capture` is set; then it is drained on a helper thread, because
 /// `pm list packages` output can exceed the pipe buffer and would otherwise block the child.
-pub fn blocking_output(mut cmd: std::process::Command, limit: Duration, capture: bool) -> io::Result<Output> {
+pub fn blocking_output(
+    mut cmd: std::process::Command,
+    limit: Duration,
+    capture: bool,
+) -> io::Result<Output> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
+    if is_script_runner(cmd.get_program()) {
+        crate::config::flush_config_saves(Duration::from_secs(10));
+    }
     cmd.stdin(Stdio::null());
     cmd.stderr(Stdio::null());
-    cmd.stdout(if capture { Stdio::piped() } else { Stdio::null() });
+    cmd.stdout(if capture {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     cmd.process_group(0);
     let mut child = cmd.spawn()?;
     let pid = child.id();
@@ -131,13 +173,20 @@ pub fn blocking_output(mut cmd: std::process::Command, limit: Duration, capture:
                 if let Some(r) = reader {
                     let _ = r.join();
                 }
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "child timed out (process group killed)"));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "child timed out (process group killed)",
+                ));
             }
             None => std::thread::sleep(Duration::from_millis(50)),
         }
     };
     let stdout = reader.and_then(|r| r.join().ok()).unwrap_or_default();
-    Ok(Output { status, stdout, stderr: Vec::new() })
+    Ok(Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -158,7 +207,10 @@ mod tests {
         let marker = std::env::temp_dir().join(format!("iha-proc-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
         // The grandchild writes its pid, then would sleep 30 s; the group kill must take it too.
-        let script = format!("sh -c 'echo $$ > {}; exec sleep 30' & wait", marker.display());
+        let script = format!(
+            "sh -c 'echo $$ > {}; exec sleep 30' & wait",
+            marker.display()
+        );
         let mut c = tokio::process::Command::new("sh");
         c.args(["-c", &script]);
         let t0 = Instant::now();
@@ -166,7 +218,11 @@ mod tests {
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(t0.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(300));
-        let gpid: i32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+        let gpid: i32 = std::fs::read_to_string(&marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         let _ = std::fs::remove_file(&marker);
         // kill(pid, 0) fails with ESRCH once the grandchild is gone (zombies are reaped by init).
         let alive = unsafe { libc::kill(gpid, 0) } == 0
@@ -202,7 +258,10 @@ mod tests {
     #[test]
     fn blocking_output_drains_large_stdout() {
         let mut c = std::process::Command::new("sh");
-        c.args(["-c", "i=0; while [ $i -lt 20000 ]; do echo package:com.example.app$i; i=$((i+1)); done"]);
+        c.args([
+            "-c",
+            "i=0; while [ $i -lt 20000 ]; do echo package:com.example.app$i; i=$((i+1)); done",
+        ]);
         let o = blocking_output(c, Duration::from_secs(20), true).unwrap();
         assert!(o.stdout.len() > 200_000);
     }

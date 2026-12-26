@@ -5,8 +5,10 @@ export PATH="/system/bin:/system/xbin:/vendor/bin:/data/adb/ksu/bin:/data/adb/ap
 # The daemon's own watchdog cannot run when the daemon is dead (abort, OEM task killer,
 # kill -9) or wedged (frozen cgroup, deadlocked runtime). Then the redirect rules would
 # point DNS / browsers at closed or silent ports until reboot. This loop:
-#   - fails open (removes the redirect rules) when the daemon is gone or unresponsive,
-#     then respawns it (at most 3 times per 10 minutes);
+#   - fails open (removes the redirect rules, and the WireGuard routing while the kill switch
+#     is off) when the daemon is gone or unresponsive, then respawns it (at most 3 times per
+#     10 minutes); copies of the scripts on tmpfs keep this working when the module files
+#     are gone;
 #   - probes the daemon's health every 30 s (`ihateadsd --health`: API + DNS answer);
 #   - ignores a stale restart marker (older than 2 min, same rule as the daemon);
 #   - writes an honest module.prop description when it gives up;
@@ -26,6 +28,12 @@ PID_FILE="${DATA_DIR}/ihateadsd.pid"
 BOOT_FILE="${DATA_DIR}/ihateadsd.boot"
 DAEMON="${MODDIR}/bin/ihateadsd"
 RUN_DIR="${IHATEADS_RUN_DIR:-/dev}"   # overridable for off-device tests only
+# Daemon pid on tmpfs (service.sh writes it next to the legacy file on /data, whose write can
+# fail on a full /data and leave it empty).
+RUN_PID_FILE="${RUN_DIR}/.ihateads_daemon.pid"
+# Fail-open copies of iptables.sh / wireguard.sh on tmpfs, so the redirect and tunnel rules can
+# still be removed when the module files are gone (failed update, module dir deleted).
+FAILOPEN_DIR="${RUN_DIR}/ihateads"
 RESTART_MARKER="${RUN_DIR}/.ihateads_restarting"
 START_FAILED_MARKER="${RUN_DIR}/.ihateads_start_failed"
 DEACTIVATED_MARKER="${RUN_DIR}/.ihateads_deactivated"
@@ -34,7 +42,7 @@ USER_CACERTS="${IHATEADS_USER_CACERTS:-/data/misc/user/0/cacerts-added}"
 
 TICK="${IHATEADS_SUP_TICK:-5}"   # seconds between liveness checks
 HEALTH_EVERY=6         # health probe every 6 ticks (30 s)
-HEALTH_FAILS_MAX=2     # consecutive failed probes before failing open (~60 s)
+HEALTH_FAILS_MAX=2     # consecutive failed probes before failing open (~60 s); Advanced setting
 RESPAWN_MAX=3
 RESPAWN_WINDOW=600
 
@@ -55,14 +63,13 @@ log() {
 }
 
 set_prop_desc() {
-    for prop in "$MODDIR/module.prop"; do
-        [ -f "$prop" ] || continue
-        if grep -q '^description=' "$prop" 2>/dev/null; then
-            awk -v d="$1" '/^description=/ { print "description=" d; next } { print }' "$prop" > "$prop.sup.tmp" 2>/dev/null \
-                && mv -f "$prop.sup.tmp" "$prop" 2>/dev/null
-            rm -f "$prop.sup.tmp" 2>/dev/null
-        fi
-    done
+    prop="$MODDIR/module.prop"
+    [ -f "$prop" ] || return 0
+    if grep -q '^description=' "$prop" 2>/dev/null; then
+        awk -v d="$1" '/^description=/ { print "description=" d; next } { print }' "$prop" > "$prop.sup.tmp" 2>/dev/null \
+            && mv -f "$prop.sup.tmp" "$prop" 2>/dev/null
+        rm -f "$prop.sup.tmp" 2>/dev/null
+    fi
 }
 
 # run_bounded <secs> <cmd...>: run a child with a deadline (v1.0.123). The supervisor is the
@@ -97,12 +104,41 @@ run_bounded() {
     wait "$_rb_p" 2>/dev/null
 }
 
-ipt() {
-    [ -f "$MODDIR/scripts/iptables.sh" ] && run_bounded 120 sh "$MODDIR/scripts/iptables.sh" "$@"
+# Copy the scripts the fail-open path needs to tmpfs (once per supervisor start: a zero-reboot
+# update restarts the supervisor, so the copies always match the installed version).
+cache_failopen_scripts() {
+    mkdir -p "$FAILOPEN_DIR" 2>/dev/null || return 0
+    chmod 0700 "$FAILOPEN_DIR" 2>/dev/null
+    for _cf in iptables.sh wireguard.sh; do
+        [ -s "$MODDIR/scripts/$_cf" ] || continue
+        cp -f "$MODDIR/scripts/$_cf" "$FAILOPEN_DIR/.$_cf.tmp" 2>/dev/null \
+            && mv -f "$FAILOPEN_DIR/.$_cf.tmp" "$FAILOPEN_DIR/$_cf" 2>/dev/null
+        rm -f "$FAILOPEN_DIR/.$_cf.tmp" 2>/dev/null
+    done
 }
 
+# script_path <name>: the module's copy, else the tmpfs copy (empty when neither exists).
+script_path() {
+    if [ -f "$MODDIR/scripts/$1" ]; then
+        echo "$MODDIR/scripts/$1"
+    elif [ -f "$FAILOPEN_DIR/$1" ]; then
+        echo "$FAILOPEN_DIR/$1"
+    fi
+}
+
+ipt() {
+    _ipt_sh="$(script_path iptables.sh)"
+    [ -n "$_ipt_sh" ] && run_bounded 120 sh "$_ipt_sh" "$@"
+}
+
+# Fail open: remove the redirect rules, and the WireGuard policy routing unless the kill switch
+# is on (wireguard.sh failopen decides; with nobody left to follow network changes, a tunnel
+# pinned to the old network would cut the internet).
 fail_open() {
     ipt stop
+    _wg_sh="$(script_path wireguard.sh)"
+    [ -n "$_wg_sh" ] && run_bounded 90 sh "$_wg_sh" failopen
+    return 0
 }
 
 # A PID from the pid file is ours only if it is alive, not a zombie and is ihateadsd
@@ -124,6 +160,30 @@ thaw_pid() {
     done
     kill -CONT "$1" 2>/dev/null
 }
+
+# PID of the running daemon: the tmpfs pid file, else the one on /data, else (empty or failed
+# pid write) the process name. Only a plain `ihateadsd` process counts (no `--health` & co.).
+daemon_pid() {
+    _dp_rec=""
+    for _dpf in "$RUN_PID_FILE" "$PID_FILE"; do
+        _dp=""
+        [ -r "$_dpf" ] && read -r _dp < "$_dpf" 2>/dev/null
+        [ -n "$_dp" ] || continue
+        [ -n "$_dp_rec" ] || _dp_rec="$_dp"
+        daemon_alive "$_dp" && { echo "$_dp"; return 0; }
+    done
+    for _dp in $(pidof ihateadsd 2>/dev/null); do
+        daemon_alive "$_dp" || continue
+        pid_cmdline_has "$_dp" "--" && continue
+        echo "$_dp"
+        return 0
+    done
+    # Nothing alive: report the recorded pid, or the last one supervised, so the caller sees
+    # "died" rather than "stopped on purpose".
+    [ -n "$_dp_rec" ] || _dp_rec="$LAST_DAEMON_PID"
+    echo "$_dp_rec"
+}
+LAST_DAEMON_PID=""
 
 stop_daemon() {
     _p="$1"
@@ -186,22 +246,40 @@ module_off() {
 # Module disabled or marked for removal: Magisk/KernelSU will not start it after the
 # next reboot, and no script of a disabled module runs then. Clean up now so trust
 # changes do not linger (finding 13) and stop filtering in a fail-open way.
+# Put back the kernel network values saved before IHateAds changed them (this boot only).
+restore_sysctls() {
+    [ -f /dev/.ihateads_sysctl.orig ] || return 0
+    while IFS='=' read -r _k _v; do
+        case "$_k" in net/ipv4/tcp_*|net/core/netdev_max_backlog|net/core/default_qdisc) ;; *) continue ;; esac
+        case "$_k" in *..*|*' '*) continue ;; esac
+        [ -n "$_v" ] && [ -f "/proc/sys/$_k" ] && echo "$_v" > "/proc/sys/$_k" 2>/dev/null
+    done < /dev/.ihateads_sysctl.orig
+    rm -f /dev/.ihateads_sysctl.orig 2>/dev/null
+}
+
 deactivate() {
     log "module disabled/removed: stopping daemon, removing rules, CA and CT changes"
     touch "$DEACTIVATED_MARKER" 2>/dev/null
-    stop_daemon "$(cat "$PID_FILE" 2>/dev/null)"
-    rm -f "$PID_FILE" "$BOOT_FILE" 2>/dev/null
-    fail_open
-    [ -f "$MODDIR/scripts/wireguard.sh" ] && run_bounded 90 sh "$MODDIR/scripts/wireguard.sh" stop
+    stop_daemon "$(daemon_pid)"
+    rm -f "$PID_FILE" "$BOOT_FILE" "$RUN_PID_FILE" 2>/dev/null
+    LAST_DAEMON_PID=""
+    ipt stop
+    _wg_sh="$(script_path wireguard.sh)"
+    [ -n "$_wg_sh" ] && run_bounded 90 sh "$_wg_sh" stop
     if [ -d "$DATA_DIR/cacerts" ] && [ -d "$USER_CACERTS" ]; then
         for cert in "$DATA_DIR"/cacerts/*.0; do
             [ -f "$cert" ] || continue
             rm -f "$USER_CACERTS/${cert##*/}" 2>/dev/null
         done
     fi
+    restore_sysctls
+    # Only undo what IHateAds set ("false"); a value the system synced stays.
     if command -v device_config >/dev/null 2>&1; then
-        device_config delete network_security com.android.org.conscrypt.net.flags.certificate_transparency_default_enabled >/dev/null 2>&1
-        device_config delete network_security CertificateTransparencyLogList__service_enabled >/dev/null 2>&1
+        for _f in com.android.org.conscrypt.net.flags.certificate_transparency_default_enabled CertificateTransparencyLogList__service_enabled; do
+            if [ "$(device_config get network_security "$_f" 2>/dev/null)" = "false" ]; then
+                device_config delete network_security "$_f" >/dev/null 2>&1
+            fi
+        done
     fi
     # Non-destructive CA/CT cleanup across init, zygotes, and running app namespaces:
     # remove only IHateAds certs if other CAs share the tmpfs.
@@ -344,22 +422,36 @@ if [ -n "$old" ] && [ "$old" != "$$" ] && pid_cmdline_has "$old" supervise; then
     exit 0
 fi
 echo $$ > "$SUPERVISOR_PID_FILE"
+cache_failopen_scripts
 trap 'if [ "$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null)" = "$$" ]; then rm -f "$SUPERVISOR_PID_FILE" 2>/dev/null; fi' EXIT
 trap 'exit 0' INT TERM HUP
 
 respawns=0
-window_start=$(date +%s)
+# Seconds since boot: a clock correction must not freeze or reset the respawn budget.
+window_start=$(cut -d. -f1 /proc/uptime 2>/dev/null || date +%s)
 ticks=0
 health_fails=0
 off_seen=0
+gone_seen=0
 gave_up=0
 
 while true; do
     sleep "$TICK"
     ticks=$((ticks + 1))
 
-    # Module files gone (uninstalled while running): stop supervising.
-    [ -f "$MODDIR/service.sh" ] || [ -f "$MODDIR/scripts/supervise.sh" ] || break
+    # Module files gone (uninstalled while running, failed update): fail open with the tmpfs
+    # copies, then stop supervising. Two ticks in a row, so the instant a zero-reboot update
+    # swaps the directories never triggers it.
+    if [ ! -f "$MODDIR/service.sh" ] && [ ! -f "$MODDIR/scripts/supervise.sh" ]; then
+        gone_seen=$((gone_seen + 1))
+        if [ "$gone_seen" -ge 2 ]; then
+            log "module files are gone: removing redirect rules (fail open) and exiting"
+            fail_open
+            break
+        fi
+        continue
+    fi
+    gone_seen=0
 
     # Disabled / marked for removal (two ticks in a row, so a transient state during an
     # update never triggers it).
@@ -379,22 +471,34 @@ while true; do
     # A deliberate restart is in progress (service.sh re-run, self-update): leave it alone.
     marker_fresh "$RESTART_MARKER" && continue
 
-    pid="$(cat "$PID_FILE" 2>/dev/null)"
+    pid="$(daemon_pid)"
     if [ -z "$pid" ]; then
         # No pid file = stopped on purpose (uninstall / user stop) unless the last start
         # failed: then keep retrying within the respawn budget.
         [ -e "$START_FAILED_MARKER" ] || continue
     elif daemon_alive "$pid"; then
+        LAST_DAEMON_PID="$pid"
         if [ $((ticks % HEALTH_EVERY)) -eq 0 ]; then
             if probe_health; then
                 health_fails=0
                 continue
             fi
             health_fails=$((health_fails + 1))
+            # "watchdog_checks" in config.json (Advanced settings), 2..10; anything else = 2.
+            _wc="$(grep -o '"watchdog_checks"[[:space:]]*:[[:space:]]*[0-9]*' "$DATA_DIR/config.json" 2>/dev/null | grep -o '[0-9]*$' | head -n 1)"
+            case "$_wc" in
+                [2-9]|10) HEALTH_FAILS_MAX="$_wc" ;;
+                *) HEALTH_FAILS_MAX=2 ;;
+            esac
             log "health probe failed (${health_fails}/${HEALTH_FAILS_MAX})"
             [ "$health_fails" -lt "$HEALTH_FAILS_MAX" ] && continue
             # Alive but unresponsive: fail open FIRST, then replace it.
             log "daemon ${pid} unresponsive: removing redirect rules (fail open) and restarting it"
+            # A script run the daemon started (iptables.sh start / sync, each in its own
+            # process group) must not finish after the fail-open and put the redirects back.
+            for _c in $(pgrep -P "$pid" 2>/dev/null); do
+                kill -9 -- "-$_c" 2>/dev/null || kill -9 "$_c" 2>/dev/null
+            done
             fail_open
             stop_daemon "$pid"
         else
@@ -403,14 +507,15 @@ while true; do
     fi
     health_fails=0
 
-    now=$(date +%s)
+    now=$(cut -d. -f1 /proc/uptime 2>/dev/null || date +%s)
     if [ $((now - window_start)) -gt "$RESPAWN_WINDOW" ]; then respawns=0; window_start=$now; gave_up=0; fi
     # Already failed open and out of respawns: nothing to do until the window resets.
     [ "$gave_up" -eq 1 ] && [ -z "$pid" ] && continue
 
     # Daemon died / is wedged / never started: fail open first so the phone keeps internet.
     fail_open
-    rm -f "$PID_FILE" "$BOOT_FILE"
+    rm -f "$PID_FILE" "$BOOT_FILE" "$RUN_PID_FILE"
+    LAST_DAEMON_PID=""
     if [ "$respawns" -lt "$RESPAWN_MAX" ]; then
         respawns=$((respawns + 1))
         log "respawning daemon (${respawns}/${RESPAWN_MAX})"
@@ -423,6 +528,8 @@ while true; do
         set_prop_desc "[🔴 Stopped] Daemon failed, filtering off (fail open, internet OK). Retrying in 10 min | Ultra-lightweight Rust AdBlocker with WebUI"
     fi
 done
+# Only reached when the module files are gone: the tmpfs copies are not needed any more.
+rm -rf "$FAILOPEN_DIR" 2>/dev/null
 if [ "$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null)" = "$$" ]; then
     rm -f "$SUPERVISOR_PID_FILE" 2>/dev/null
 fi

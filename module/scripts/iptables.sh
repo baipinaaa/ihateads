@@ -26,6 +26,12 @@ HTTP_CHAIN="IHATEADS_HTTP"
 LAN_V4="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10"
 LAN_V6="fc00::/7 fe80::/10"
 DOT_CHAIN="IHATEADS_DOT"
+# DoH3 providers Android's DnsResolver upgrades to in Automatic Private DNS mode when the
+# network hands out one of these IPs (copy of DnsResolver mAvailableDoHProviders). netd then
+# sends every system DNS query as HTTP/3 over UDP 443, past the port-53 redirect. Rejecting
+# UDP 443 to them (all uids, Off/Automatic mode only) makes it fall back to port 53.
+DOH3_PROVIDERS_V4="8.8.8.8 8.8.4.4 104.16.248.249 104.16.249.249"
+DOH3_PROVIDERS_V6="2001:4860:4860::8888 2001:4860:4860::8844 2001:4860:4860::64 2001:4860:4860::6464 2606:4700::6810:f8f9 2606:4700::6810:f9f9"
 # Opt-in "Block DoH bypass" (review module #6b): QUIC / DoH3 (UDP 443) from apps rejected so
 # browsers and apps fall back to TCP; never applied to root/netd (Android Private DNS).
 QUIC_CHAIN="IHATEADS_QUIC"
@@ -79,18 +85,27 @@ HTTPS_UIDS=""
 EXCLUDED_UIDS=""
 DNS_DIRECT_UIDS=""
 GAMING_UIDS=""
+QUIC_OK_UIDS=""
+EXTRA_PORTS=""
+NEVER_RANGES=""
+NEVER_V4=""
+NEVER_V6=""
 FIREWALL_RULES=""
 # Root-manager / WebUI host apps whose WebUI talks to the API (keep in sync with
 # TOKEN_TRUSTED_PACKAGES in src/api.rs and the managers in scripts/open_webui.sh).
 API_TRUSTED_PACKAGES="me.weishu.kernelsu com.rifsxd.ksunext com.sukisu.ultra com.sukisu.nova org.bakasu.bakasu com.resukisu.resukisu me.bmax.apatch com.topjohnwu.magisk io.github.vvb2060.magisk io.github.huskydg.magisk io.github.a13e300.ksuwebui com.dergoogler.mmrl com.dergoogler.mmrl.wx"
 # Opt-out: with this file present the API port is left open to every local app (pre-1.0.133).
 API_OPEN_FLAG="${DATA_DIR}/webui_open_access"
+# Trusted Wi-Fi (daemon, RAM only): space separated parts to pause on this network (dns https fw).
+TRUSTED_FLAG="${IHATEADS_TRUSTED_FLAG:-/dev/.ihateads_trusted}"
 # Dedicated daemon GID bypassed to prevent redirect loops without bypassing netd (UID 0 / GID 0)
 BYPASS_GID="${IHATEADS_BYPASS_GID:-19999}"
 
 PID_FILE="${DATA_DIR}/ihateadsd.pid"
 # RAM-only runtime files (overridable for off-device tests only).
 RUN_DIR="${IHATEADS_RUN_DIR:-/dev}"
+# Daemon pid on tmpfs (written by service.sh next to the legacy file on /data).
+RUN_PID_FILE="${RUN_DIR}/.ihateads_daemon.pid"
 # Temporary API grants, one "<uid> <expiry epoch s>" per line (RAM only, gone on reboot).
 API_GRANTS_FILE="${RUN_DIR}/.ihateads_api_grants"
 PACKAGES_LIST="${IHATEADS_PACKAGES_LIST:-/data/system/packages.list}"
@@ -104,7 +119,11 @@ VPN_IFACES="tun+ ppp+ ipsec+"
 
 # Detect iptables wait flag support
 IPT_WAIT=""
-if iptables -w 5 -L -n >/dev/null 2>&1; then
+# From the help text, not from a list command: that one fails when netd holds the xtables lock
+# for over 5 s at boot and would drop -w for the whole run.
+if iptables --help 2>&1 | grep -q -- '--wait'; then
+    IPT_WAIT="-w 5"
+elif iptables -w 5 -L -n >/dev/null 2>&1; then
     IPT_WAIT="-w 5"
 fi
 
@@ -219,8 +238,77 @@ json_get_top_scalar() {
     }' "$CONFIG_FILE" 2>/dev/null
 }
 
+# json_get_top_scalars <key>...: like json_get_top_scalar for several keys in ONE pass over the
+# config (the char-by-char walk is the expensive part). Prints "<key>=<value>" for the first
+# top-level occurrence of each key that is present; missing keys print nothing.
+json_get_top_scalars() {
+    [ -f "$CONFIG_FILE" ] || return 0
+    awk -v targets="$*" '
+    BEGIN {
+        nt = split(targets, tl, " ");
+        for (t = 1; t <= nt; t++) want[tl[t]] = 1;
+        seen = 0; depth = 0; in_str = 0; esc = 0;
+        content = "";
+    }
+    { content = content $0 " "; }
+    END {
+        n = length(content);
+        i = 1;
+        while (i <= n) {
+            c = substr(content, i, 1);
+            if (in_str) {
+                if (esc) { esc = 0; }
+                else if (c == "\\") { esc = 1; }
+                else if (c == "\"") { in_str = 0; }
+                i++;
+                continue;
+            }
+            if (c == "\"") {
+                j = i + 1;
+                s = "";
+                while (j <= n) {
+                    cj = substr(content, j, 1);
+                    if (cj == "\\") { j += 2; continue; }
+                    if (cj == "\"") { break; }
+                    s = s cj;
+                    j++;
+                }
+                i = j + 1;
+                if (depth == 1 && (s in want) && !(s in got)) {
+                    while (i <= n && substr(content, i, 1) ~ /[ \t\r\n]/) i++;
+                    if (substr(content, i, 1) == ":") {
+                        i++;
+                        while (i <= n && substr(content, i, 1) ~ /[ \t\r\n]/) i++;
+                        val = "";
+                        while (i <= n && substr(content, i, 1) ~ /[A-Za-z0-9_.-]/) {
+                            val = val substr(content, i, 1);
+                            i++;
+                        }
+                        print s "=" val;
+                        got[s] = 1;
+                        if (++seen >= nt) exit 0;
+                    }
+                }
+                continue;
+            }
+            if (c == "{") depth++;
+            else if (c == "}") depth--;
+            i++;
+        }
+    }' "$CONFIG_FILE" 2>/dev/null
+}
+
+# Stripped config of the current run (set by load_config): the json_get_* readers below share
+# one read + strip instead of each running cat | tr | awk over the whole file.
+IPT_JSON_CACHE=""
+IPT_JSON_CACHED=0
+
 # Strip "userscripts":[...] from single-line JSON so embedded JS/strings cannot shadow top-level keys.
 json_strip_userscripts() {
+    if [ "$IPT_JSON_CACHED" = 1 ]; then
+        printf '%s\n' "$IPT_JSON_CACHE"
+        return 0
+    fi
     [ -f "$CONFIG_FILE" ] || return 0
     cat "$CONFIG_FILE" 2>/dev/null | tr -d '\r\n' | awk '
     {
@@ -277,32 +365,109 @@ json_get_uint_array() {
         | tr -cd '0-9 '
 }
 
-# Extract firewall_rules array objects as lines: "<uid> <block_wifi> <block_mobile>"
+# Like json_get_uint_array, for a list of IP ranges ("10.8.0.0/16", "fd00::/8").
+json_get_cidr_array() {
+    json_get_uint_array_raw "$1" | tr ',' ' ' | tr -d '"' | tr -cd '0-9a-fA-F:./ '
+}
+
+json_get_uint_array_raw() {
+    key="$1"
+    [ -f "$CONFIG_FILE" ] || return 0
+    json_strip_userscripts | awk -v k="\"$key\"" '
+    {
+        s = $0; pos = 1; out = ""; found = 0
+        while ((j = index(substr(s, pos), k)) > 0) {
+            at = pos + j - 1 + length(k)
+            r = substr(s, at)
+            if (match(r, /^[[:space:]]*:[[:space:]]*\[/)) {
+                r = substr(r, RLENGTH + 1)
+                e = index(r, "]")
+                if (e > 0) { out = substr(r, 1, e - 1); found = 1 }
+            }
+            pos = at
+        }
+        if (found) print out
+    }'
+}
+
+# Roaming on any SIM (gsm.operator.isroaming is "false,true" on dual-SIM phones).
+fw_roaming() {
+    case "$(getprop gsm.operator.isroaming 2>/dev/null)" in
+        *true*) echo 1 ;;
+        *) echo 0 ;;
+    esac
+}
+
+# Rules that apply right now, one per line: "<uid> <block_wifi> <block_mobile> <block_lan>".
+# A rule with a schedule (sched_days bitmask, Mon = bit 0) only applies inside its window;
+# block_roaming blocks mobile data while roaming. The 30 s sync re-evaluates both.
+# Focus mode (v1.0.147, "focus_mode":{"uids":[..],"sched_days","sched_start","sched_end","until"})
+# blocks Wi-Fi and mobile data for its apps inside its window, or until the Unix time `until`
+# ("Focus now"). A uid in both gets the union of the blocks, printed once.
 json_get_firewall_rules() {
     [ -f "$CONFIG_FILE" ] || return 0
-    json_strip_userscripts | awk '
+    _fw_dow="$(date +%u 2>/dev/null)"; case "$_fw_dow" in [1-7]) ;; *) _fw_dow=1 ;; esac
+    _fw_h="$(date +%H 2>/dev/null)"; _fw_m="$(date +%M 2>/dev/null)"
+    case "$_fw_h$_fw_m" in ''|*[!0-9]*) _fw_h=0; _fw_m=0 ;; esac
+    _fw_min=$(( ${_fw_h#0} * 60 + ${_fw_m#0} ))
+    _fw_now="$(date +%s 2>/dev/null)"; case "$_fw_now" in ''|*[!0-9]*) _fw_now=0 ;; esac
+    json_strip_userscripts | awk -v dow="$_fw_dow" -v mins="$_fw_min" -v roam="$(fw_roaming)" -v now="$_fw_now" '
+    function num(obj, key,   v) {
+        if (match(obj, "\"" key "\"[[:space:]]*:[[:space:]]*[0-9]+")) { v = substr(obj, RSTART, RLENGTH); sub(/.*:[[:space:]]*/, "", v); return v + 0; }
+        return 0;
+    }
+    function inwin(days, st, en,   on) {
+        if (days <= 0) return 1;
+        on = 0;
+        if (int(days / (2 ^ (dow - 1))) % 2 == 1) {
+            if (st == en) on = 1;
+            else if (st < en) on = (mins >= st && mins < en);
+            else on = (mins >= st || mins < en);
+        }
+        return on;
+    }
+    function add(uid, bw, bm, bl) {
+        if (!(uid in W)) { order[++n] = uid; W[uid] = "false"; M[uid] = "false"; L[uid] = "false"; }
+        if (bw == "true") W[uid] = "true";
+        if (bm == "true") M[uid] = "true";
+        if (bl == "true") L[uid] = "true";
+    }
     { content = content $0 " "; }
     END {
-        if (!match(content, /"firewall_rules"[[:space:]]*:[[:space:]]*\[/)) exit 0;
-        rest = substr(content, RSTART + RLENGTH);
-        end_idx = index(rest, "]");
-        if (end_idx == 0) exit 0;
-        arr = substr(rest, 1, end_idx - 1);
-        while (match(arr, /\{[^}]*\}/)) {
-            obj = substr(arr, RSTART, RLENGTH);
-            arr = substr(arr, RSTART + RLENGTH);
-            uid = ""; bw = "false"; bm = "false";
-            if (match(obj, /"uid"[[:space:]]*:[[:space:]]*[0-9]+/)) {
-                u = substr(obj, RSTART, RLENGTH);
-                sub(/.*:[[:space:]]*/, "", u);
-                uid = u;
-            }
-            if (match(obj, /"block_wifi"[[:space:]]*:[[:space:]]*true/)) bw = "true";
-            if (match(obj, /"block_mobile"[[:space:]]*:[[:space:]]*true/)) bm = "true";
-            if (uid != "" && (bw == "true" || bm == "true")) {
-                print uid " " bw " " bm;
+        n = 0;
+        if (match(content, /"firewall_rules"[[:space:]]*:[[:space:]]*\[/)) {
+            rest = substr(content, RSTART + RLENGTH);
+            end_idx = index(rest, "]");
+            arr = end_idx > 0 ? substr(rest, 1, end_idx - 1) : "";
+            while (match(arr, /\{[^}]*\}/)) {
+                obj = substr(arr, RSTART, RLENGTH);
+                arr = substr(arr, RSTART + RLENGTH);
+                uid = ""; bw = "false"; bm = "false"; bl = "false";
+                if (match(obj, /"uid"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+                    u = substr(obj, RSTART, RLENGTH);
+                    sub(/.*:[[:space:]]*/, "", u);
+                    uid = u;
+                }
+                if (match(obj, /"block_wifi"[[:space:]]*:[[:space:]]*true/)) bw = "true";
+                if (match(obj, /"block_mobile"[[:space:]]*:[[:space:]]*true/)) bm = "true";
+                if (match(obj, /"block_lan"[[:space:]]*:[[:space:]]*true/)) bl = "true";
+                if (roam == 1 && match(obj, /"block_roaming"[[:space:]]*:[[:space:]]*true/)) bm = "true";
+                if (!inwin(num(obj, "sched_days"), num(obj, "sched_start"), num(obj, "sched_end"))) continue;
+                if (uid != "" && (bw == "true" || bm == "true" || bl == "true")) add(uid, bw, bm, bl);
             }
         }
+        if (match(content, /"focus_mode"[[:space:]]*:[[:space:]]*\{[^}]*\}/)) {
+            fo = substr(content, RSTART, RLENGTH);
+            until = num(fo, "until"); days = num(fo, "sched_days");
+            active = (until > 0 && now > 0 && now < until) || (days > 0 && inwin(days, num(fo, "sched_start"), num(fo, "sched_end")));
+            if (active && match(fo, /"uids"[[:space:]]*:[[:space:]]*\[[^]]*\]/)) {
+                ul = substr(fo, RSTART, RLENGTH);
+                sub(/^[^[]*\[/, "", ul); sub(/\]$/, "", ul);
+                k = split(ul, parts, /[^0-9]+/);
+                for (i = 1; i <= k; i++) if (parts[i] != "" && parts[i] + 0 >= 10000) add(parts[i] + 0, "true", "true", "false");
+            }
+        }
+        for (i = 1; i <= n; i++) { u = order[i]; print u " " W[u] " " M[u] " " L[u]; }
     }' 2>/dev/null
 }
 
@@ -370,42 +535,45 @@ json_get_sni_proxy_uids() {
 }
 
 load_config() {
+    IPT_JSON_CACHED=0
+    IPT_JSON_CACHE=""
     if [ -f "$CONFIG_FILE" ]; then
-        val="$(json_get_top_scalar enabled)"
-        [ -n "$val" ] && ENABLED="$val"
-
-        val="$(json_get_top_scalar dns_port)"
-        [ -n "$val" ] && DNS_PORT="$val"
-
-        val="$(json_get_top_scalar dns6_port)"
-        [ -n "$val" ] && DNS6_PORT="$val"
-
-        val="$(json_get_top_scalar http_port)"
-        [ -n "$val" ] && HTTP_PORT="$val"
-
-        val="$(json_get_top_scalar https_mitm_enabled)"
-        [ -n "$val" ] && HTTPS_MITM_ENABLED="$val"
-
-        val="$(json_get_top_scalar system_ca_trust)"
-        [ -n "$val" ] && CA_TRUST="$val"
-
-        val="$(json_get_top_scalar block_doh_bypass)"
-        [ -n "$val" ] && BLOCK_DOH_BYPASS="$val"
-
-        val="$(json_get_top_scalar sni_block)"
-        [ -n "$val" ] && SNI_BLOCK="$val"
-
-        val="$(json_get_top_scalar sni_block_port)"
-        case "$val" in ''|0|*[!0-9]*) ;; *) SNI_PORT="$val" ;; esac
-
-        val="$(json_get_top_scalar api_port)"
-        case "$val" in ''|0|*[!0-9]*) ;; *) API_PORT="$val" ;; esac
+        IPT_JSON_CACHE="$(json_strip_userscripts)"
+        IPT_JSON_CACHED=1
+        # Every top-level scalar in one pass (same first-occurrence, depth-1 rule as
+        # json_get_top_scalar). Values only ever contain [A-Za-z0-9_.-].
+        _lc_out="$(json_get_top_scalars enabled dns_port dns6_port http_port https_mitm_enabled \
+            system_ca_trust block_doh_bypass sni_block sni_block_port api_port)"
+        _lc_ifs="$IFS"
+        IFS='
+'
+        for _lc_line in $_lc_out; do
+            val="${_lc_line#*=}"
+            case "$_lc_line" in
+                enabled=*) [ -n "$val" ] && ENABLED="$val" ;;
+                dns_port=*) [ -n "$val" ] && DNS_PORT="$val" ;;
+                dns6_port=*) [ -n "$val" ] && DNS6_PORT="$val" ;;
+                http_port=*) [ -n "$val" ] && HTTP_PORT="$val" ;;
+                https_mitm_enabled=*) [ -n "$val" ] && HTTPS_MITM_ENABLED="$val" ;;
+                system_ca_trust=*) [ -n "$val" ] && CA_TRUST="$val" ;;
+                block_doh_bypass=*) [ -n "$val" ] && BLOCK_DOH_BYPASS="$val" ;;
+                sni_block=*) [ -n "$val" ] && SNI_BLOCK="$val" ;;
+                sni_block_port=*) case "$val" in ''|0|*[!0-9]*) ;; *) SNI_PORT="$val" ;; esac ;;
+                api_port=*) case "$val" in ''|0|*[!0-9]*) ;; *) API_PORT="$val" ;; esac ;;
+            esac
+        done
+        IFS="$_lc_ifs"
 
         HTTPS_UIDS="$(json_get_uint_array https_uids)"
         SNI_PROXY_UIDS="$(json_get_sni_proxy_uids)"
         EXCLUDED_UIDS="$(expand_uids_all_users "$(json_get_uint_array excluded_uids)")"
         DNS_DIRECT_UIDS="$(expand_uids_all_users "$(json_get_uint_array dns_direct_uids)")"
         GAMING_UIDS="$(expand_uids_all_users "$(json_get_uint_array gaming_uids)")"
+        QUIC_OK_UIDS="$(expand_uids_all_users "$(json_get_uint_array quic_allowed_uids)")"
+        EXTRA_PORTS="$(json_get_uint_array https_extra_ports)"
+        NEVER_RANGES="$(json_get_cidr_array never_filter_ranges)"
+        NEVER_V4="$(for r in $NEVER_RANGES; do case "$r" in *:*) ;; *) printf '%s ' "$r" ;; esac; done)"
+        NEVER_V6="$(for r in $NEVER_RANGES; do case "$r" in *:*) printf '%s ' "$r" ;; esac; done)"
         FIREWALL_RULES="$(json_get_firewall_rules)"
         if [ "$SNI_BLOCK" = "true" ]; then
             val="$(json_get_proxy_token route_https | tr -cd 'a-z')"
@@ -420,6 +588,8 @@ load_config() {
     # Issue #17: without the IHateAds CA in the system trust store, MITM would only break TLS
     # for the selected apps, so the TCP/443 redirect for HTTPS apps is never installed.
     # SNI-proxy rules (no decryption) keep working.
+    TRUSTED_PAUSE=""
+    [ -r "$TRUSTED_FLAG" ] && TRUSTED_PAUSE=" $(head -c 64 "$TRUSTED_FLAG" 2>/dev/null | tr -cd 'a-z ') "
     [ -e "$CA_DISABLE_FLAG" ] && CA_TRUST="false"
     [ "$CA_TRUST" = "false" ] && HTTPS_MITM_ENABLED="false"
     # Trust switched on is not enough: the 443 redirect is only installed once the CURRENT
@@ -443,6 +613,11 @@ load_config() {
 # /system/etc/security/cacerts). Read-only. IHATEADS_CA_REF_ROOTS overrides the roots to look
 # in (off-device tests only).
 ca_in_trust_store() {
+    # Conscrypt reads the APEX store only on Android 14+ (SDK 34); 11-13 with an updated
+    # Conscrypt module have the folder but keep reading /system. Unknown SDK -> APEX if present.
+    _sdk="${IHATEADS_SDK:-$(getprop ro.build.version.sdk 2>/dev/null)}"
+    _apex_ok=1
+    case "$_sdk" in ''|*[!0-9]*) ;; *) [ "$_sdk" -ge 34 ] || _apex_ok=0 ;; esac
     _roots="${IHATEADS_CA_REF_ROOTS:-}"
     if [ -z "$_roots" ]; then
         for _zp in $(pidof zygote64 2>/dev/null) $(pidof zygote 2>/dev/null); do
@@ -456,7 +631,7 @@ ca_in_trust_store() {
         [ -f "$_cert" ] || continue
         _cn="${_cert##*/}"
         for _r in $_roots; do
-            if [ -d "$_r/apex/com.android.conscrypt/cacerts" ]; then
+            if [ "$_apex_ok" -eq 1 ] && [ -d "$_r/apex/com.android.conscrypt/cacerts" ]; then
                 _store="$_r/apex/com.android.conscrypt/cacerts"
             else
                 _store="$_r/system/etc/security/cacerts"
@@ -532,6 +707,26 @@ add_dns_direct_returns() {
 }
 
 # Helper to add RETURN rules for all gaming_uids (skip HTTPS MITM / QUIC reject)
+# RETURN rules for the user's "never filter" IP ranges (v4 or v6, by the command).
+add_never_returns() {
+    cmd="$1"
+    table="$2"
+    chain="$3"
+    case "$cmd" in *6*) _nr="$NEVER_V6" ;; *) _nr="$NEVER_V4" ;; esac
+    for net in $_nr; do $cmd -t "$table" -A "$chain" -d "$net" -j RETURN; done
+}
+
+# RETURN rules for apps whose QUIC (UDP 443) is never blocked.
+add_quic_ok_returns() {
+    cmd="$1"
+    table="$2"
+    chain="$3"
+    for uid in $QUIC_OK_UIDS; do
+        case "$uid" in ''|*[!0-9]*) continue ;; esac
+        $cmd -t "$table" -A "$chain" -p udp --dport 443 -m owner --uid-owner "$uid" -j RETURN
+    done
+}
+
 add_gaming_returns() {
     cmd="$1"
     table="$2"
@@ -715,8 +910,10 @@ collect_daemon_sockets() {
     DAEMON_ALIVE=0
     SOCK_INODES=" "
     _pids=""
-    _pf="$(cat "$PID_FILE" 2>/dev/null)"
-    is_daemon_pid "$_pf" && _pids="$_pf"
+    for _pf in "$(cat "$RUN_PID_FILE" 2>/dev/null)" "$(cat "$PID_FILE" 2>/dev/null)"; do
+        case " $_pids " in *" $_pf "*) continue ;; esac
+        is_daemon_pid "$_pf" && _pids="$_pids $_pf"
+    done
     for _p in $(pidof ihateadsd 2>/dev/null); do
         case " $_pids " in *" $_p "*) continue ;; esac
         is_daemon_pid "$_p" && _pids="$_pids $_p"
@@ -856,10 +1053,6 @@ private_dns_server_ips() {
     done
 }
 
-file_mtime() {
-    stat -c %Y "$1" 2>/dev/null || echo 0
-}
-
 # Decide what may be applied right now. Sets W_* (want) flags and DESIRED_SIG.
 compute_desired() {
     collect_daemon_sockets
@@ -868,16 +1061,39 @@ compute_desired() {
     PDNS_MODE="n/a"
     SNI_GATE="n/a"
 
+    # Trusted Wi-Fi: the parts the user chose stay off while the phone is on a saved network.
+    TW_DNS=0; TW_HTTPS=0; TW_FW=0
+    case "$TRUSTED_PAUSE" in *" dns "*) TW_DNS=1 ;; esac
+    case "$TRUSTED_PAUSE" in *" https "*) TW_HTTPS=1 ;; esac
+    case "$TRUSTED_PAUSE" in *" fw "*) TW_FW=1 ;; esac
+
     TARGET_UIDS=""
-    [ "$HTTPS_MITM_ENABLED" = "true" ] && TARGET_UIDS="$HTTPS_UIDS"
-    [ -n "$(echo "$SNI_PROXY_UIDS" | tr -d ' ')" ] && TARGET_UIDS="$TARGET_UIDS $SNI_PROXY_UIDS"
+    if [ "$TW_HTTPS" -eq 0 ]; then
+        [ "$HTTPS_MITM_ENABLED" = "true" ] && TARGET_UIDS="$HTTPS_UIDS"
+        [ -n "$(echo "$SNI_PROXY_UIDS" | tr -d ' ')" ] && TARGET_UIDS="$TARGET_UIDS $SNI_PROXY_UIDS"
+    fi
     TARGET_UIDS="$(echo "$TARGET_UIDS" | tr ' ' '\n' | grep -E '^[0-9]+$' | grep -v '^0$' | sort -u | tr '\n' ' ')"
+    # An app the firewall blocks on the network in use is never sent to the HTTPS proxy: the
+    # proxy's own connection would carry its traffic past the firewall.
+    _fw_net="n/a"
+    FW_BLOCKED_NOW=""
+    if [ "$ENABLED" = "true" ] && [ -n "$FIREWALL_RULES" ] && [ "$TW_FW" -eq 0 ]; then
+        _fw_net="$(get_active_net_type)"
+        FW_BLOCKED_NOW="$(printf '%s\n' "$FIREWALL_RULES" | awk -v net="$_fw_net" '
+            ($2 == "true" && $3 == "true") || ($2 == "true" && net == "wifi") || ($3 == "true" && net == "mobile") || (net == "unknown" && ($2 == "true" || $3 == "true")) { print $1 }' | tr '\n' ' ')"
+        if [ -n "$(echo "$FW_BLOCKED_NOW" | tr -d ' ')" ]; then
+            _fwb=" $(expand_uids_all_users "$FW_BLOCKED_NOW") "
+            TARGET_UIDS="$(for _u in $TARGET_UIDS; do case "$_fwb" in *" $_u "*) ;; *) printf '%s ' "$_u" ;; esac; done)"
+        fi
+    fi
 
     if [ "$ENABLED" = "true" ]; then
-        listener_up /proc/net/udp "$DNS_PORT" 0 && W_DNS4_UDP=1
-        listener_up /proc/net/tcp "$DNS_PORT" 1 && W_DNS4_TCP=1
-        listener_up /proc/net/udp6 "$DNS6_PORT" 0 && W_DNS6_UDP=1
-        listener_up /proc/net/tcp6 "$DNS6_PORT" 1 && W_DNS6_TCP=1
+        if [ "$TW_DNS" -eq 0 ]; then
+            listener_up /proc/net/udp "$DNS_PORT" 0 && W_DNS4_UDP=1
+            listener_up /proc/net/tcp "$DNS_PORT" 1 && W_DNS4_TCP=1
+            listener_up /proc/net/udp6 "$DNS6_PORT" 0 && W_DNS6_UDP=1
+            listener_up /proc/net/tcp6 "$DNS6_PORT" 1 && W_DNS6_TCP=1
+        fi
         if [ -n "$(echo "$TARGET_UIDS" | tr -d ' ')" ]; then
             listener_up /proc/net/tcp "$HTTP_PORT" 1 && W_HTTP4=1
             [ "$W_HTTP4" -eq 1 ] && listener_up /proc/net/tcp6 "$HTTP_PORT" 1 && W_HTTP6=1
@@ -896,7 +1112,7 @@ compute_desired() {
     # is up, the daemon's own HTTPS follows route_https and is marked as daemon traffic, so the
     # check only runs where that is the way the app's traffic goes anyway: exclude mode with
     # route_https on. Otherwise it pauses (apps keep their own route, fail open).
-    if [ "$ENABLED" = "true" ] && [ "$SNI_BLOCK" = "true" ]; then
+    if [ "$ENABLED" = "true" ] && [ "$SNI_BLOCK" = "true" ] && [ "$TW_HTTPS" -eq 0 ]; then
         SNI_GATE="ok"
         if ip link show dev "$WG_IF" >/dev/null 2>&1; then
             if [ "$PROXY_VPN_MODE" != "exclude" ] || [ "$PROXY_ROUTE_HTTPS" = "false" ]; then
@@ -913,11 +1129,7 @@ compute_desired() {
     [ "$BLOCK_DOH_BYPASS" = "true" ] && [ "$W_DNS4_UDP" -eq 1 ] && W_QUIC=1
     [ "$W_SNI4" -eq 1 ] && W_QUIC=1
     # The per-app firewall is a user block list, independent of the daemon's listeners.
-    [ "$ENABLED" = "true" ] && [ -n "$FIREWALL_RULES" ] && W_FW=1
-    _fw_net="n/a"
-    if [ "$W_FW" -eq 1 ] && ip link show dev "$WG_IF" >/dev/null 2>&1; then
-        _fw_net="$(get_active_net_type)"
-    fi
+    [ "$ENABLED" = "true" ] && [ -n "$FIREWALL_RULES" ] && [ "$TW_FW" -eq 0 ] && W_FW=1
 
     # WebUI / API gate: whenever the daemon runs (also with protection paused), unless opted out.
     W_API=0
@@ -927,7 +1139,15 @@ compute_desired() {
         API_ALLOW_UIDS="$(printf '%s\n' $(api_trusted_uids) $(api_grant_uids) | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ')"
     fi
 
-    DESIRED_SIG="e=${ENABLED} d4u=${W_DNS4_UDP} d4t=${W_DNS4_TCP} d6u=${W_DNS6_UDP} d6t=${W_DNS6_TCP} h4=${W_HTTP4} h6=${W_HTTP6} dot=${W_DOT} quic=${W_QUIC} sni=${W_SNI4}${W_SNI6} snig=${SNI_GATE} fw=${W_FW} fwnet=${_fw_net} ca=${CA_TRUST} cap=${CA_PRESENT:-n/a} mitm=${HTTPS_MITM_ENABLED} pdns=${PDNS_MODE} spec=${PDNS_SPEC} cfg=$(file_mtime "$CONFIG_FILE") users=$(list_user_ids | tr '\n' ',') api=${W_API}:${API_PORT}:$(echo "$API_ALLOW_UIDS" | tr ' ' ',')"
+    # Every config value start_rules turns into a rule, hashed. The config file's mtime is not
+    # part of the signature any more: a save that changes nothing the rules use (list updates,
+    # stats, UI settings) no longer forces a full rebuild on the next sync.
+    _cfgv="$(printf '%s|' "$DNS_PORT" "$DNS6_PORT" "$HTTP_PORT" "$SNI_PORT" "$TARGET_UIDS" \
+        "$EXCLUDED_UIDS" "$DNS_DIRECT_UIDS" "$GAMING_UIDS" "$QUIC_OK_UIDS" "$EXTRA_PORTS" \
+        "$NEVER_RANGES" "$FIREWALL_RULES" "$SNI_FW_UIDS" "$SNI_BLOCK" "$PROXY_ROUTE_HTTPS" \
+        "$PROXY_VPN_MODE" "$BLOCK_DOH_BYPASS" | cksum)"
+    _cfgv="${_cfgv%% *}"
+    DESIRED_SIG="e=${ENABLED} tw=${TW_DNS}${TW_HTTPS}${TW_FW} d4u=${W_DNS4_UDP} d4t=${W_DNS4_TCP} d6u=${W_DNS6_UDP} d6t=${W_DNS6_TCP} h4=${W_HTTP4} h6=${W_HTTP6} dot=${W_DOT} doh3=v1 quic=${W_QUIC} sni=${W_SNI4}${W_SNI6} snig=${SNI_GATE} fw=${W_FW} fwnet=${_fw_net} cfgv=${_cfgv} ca=${CA_TRUST} cap=${CA_PRESENT:-n/a} mitm=${HTTPS_MITM_ENABLED} pdns=${PDNS_MODE} spec=${PDNS_SPEC} users=$(list_user_ids | tr '\n' ',') api=${W_API}:${API_PORT}:$(echo "$API_ALLOW_UIDS" | tr ' ' ',')"
 }
 
 start_input_guard_v6() {
@@ -1086,6 +1306,8 @@ start_quic_block() {
         $_q -t filter -A "$QUIC_CHAIN" -m owner --gid-owner "$BYPASS_GID" -j RETURN
         add_excluded_returns "$_q" filter "$QUIC_CHAIN"
         add_gaming_returns "$_q" filter "$QUIC_CHAIN"
+        add_never_returns "$_q" filter "$QUIC_CHAIN"
+        add_quic_ok_returns "$_q" filter "$QUIC_CHAIN"
         if [ "$BLOCK_DOH_BYPASS" != "true" ]; then
             # Here only for the SNI check: skip exactly what it skips (LAN, DNS-direct,
             # firewalled apps, other users' system UIDs).
@@ -1101,8 +1323,8 @@ start_quic_block() {
     done
 }
 
-# Block TCP & UDP port 853 (DoT / DoQ) so Android opportunistic Private DNS
-# falls back cleanly to port 53 -> ihateadsd DoH/DoT upstream.
+# Block TCP & UDP port 853 (DoT / DoQ) and UDP 443 to the DoH3 providers so Android
+# opportunistic Private DNS falls back cleanly to port 53 -> ihateadsd DoH/DoT upstream.
 # NEVER applied in strict (hostname) mode: there Android has no fallback, and a reject
 # means "Private DNS server cannot be accessed" = no DNS for the whole phone.
 start_dot_block() {
@@ -1119,6 +1341,9 @@ start_dot_block() {
     ipt4 -t filter -A "$DOT_CHAIN" -m owner --gid-owner "$BYPASS_GID" -j RETURN
     add_excluded_returns ipt4 filter "$DOT_CHAIN"
     add_dns_direct_returns ipt4 filter "$DOT_CHAIN"
+    for _ip in $DOH3_PROVIDERS_V4; do
+        ipt4 -t filter -A "$DOT_CHAIN" -p udp --dport 443 -d "$_ip" -j REJECT
+    done
     for _ip in $PDNS_IPS4; do
         ipt4 -t filter -A "$DOT_CHAIN" -d "$_ip" -j RETURN
     done
@@ -1135,6 +1360,9 @@ start_dot_block() {
         ipt6 -t filter -A "$DOT_CHAIN" -m owner --gid-owner "$BYPASS_GID" -j RETURN
         add_excluded_returns ipt6 filter "$DOT_CHAIN"
         add_dns_direct_returns ipt6 filter "$DOT_CHAIN"
+        for _ip in $DOH3_PROVIDERS_V6; do
+            ipt6 -t filter -A "$DOT_CHAIN" -p udp --dport 443 -d "$_ip" -j REJECT
+        done
         for _ip in $PDNS_IPS6; do
             ipt6 -t filter -A "$DOT_CHAIN" -d "$_ip" -j RETURN
         done
@@ -1166,6 +1394,7 @@ start_http_mitm() {
     ipt4 -t nat -A "$HTTP_CHAIN" -o lo -j RETURN
     ipt4 -t nat -A "$HTTP_CHAIN" -d 127.0.0.0/8 -j RETURN
     for net in $LAN_V4; do ipt4 -t nat -A "$HTTP_CHAIN" -d "$net" -j RETURN; done
+    add_never_returns ipt4 nat "$HTTP_CHAIN"
     ipt4 -t nat -A "$HTTP_CHAIN" -m owner --gid-owner "$BYPASS_GID" -j RETURN
     add_excluded_returns ipt4 nat "$HTTP_CHAIN"
     add_gaming_returns ipt4 nat "$HTTP_CHAIN"
@@ -1175,9 +1404,11 @@ start_http_mitm() {
     ipt4 -t filter -A "$HTTP_CHAIN" -o lo -j RETURN
     ipt4 -t filter -A "$HTTP_CHAIN" -d 127.0.0.0/8 -j RETURN
     for net in $LAN_V4; do ipt4 -t filter -A "$HTTP_CHAIN" -d "$net" -j RETURN; done
+    add_never_returns ipt4 filter "$HTTP_CHAIN"
     ipt4 -t filter -A "$HTTP_CHAIN" -m owner --gid-owner "$BYPASS_GID" -j RETURN
     add_excluded_returns ipt4 filter "$HTTP_CHAIN"
     add_gaming_returns ipt4 filter "$HTTP_CHAIN"
+    add_quic_ok_returns ipt4 filter "$HTTP_CHAIN"
 
     for uid in $TARGET_UIDS; do
         case "$uid" in
@@ -1186,6 +1417,9 @@ start_http_mitm() {
         [ "$uid" = "0" ] && continue
         ipt4 -t nat -A "$HTTP_CHAIN" -p tcp --dport 80 -m owner --uid-owner "$uid" -j REDIRECT --to-ports "$HTTP_PORT"
         ipt4 -t nat -A "$HTTP_CHAIN" -p tcp --dport 443 -m owner --uid-owner "$uid" -j REDIRECT --to-ports "$HTTP_PORT"
+        for _p in $EXTRA_PORTS; do
+            ipt4 -t nat -A "$HTTP_CHAIN" -p tcp --dport "$_p" -m owner --uid-owner "$uid" -j REDIRECT --to-ports "$HTTP_PORT"
+        done
         ipt4 -t filter -A "$HTTP_CHAIN" -p udp --dport 443 -m owner --uid-owner "$uid" -j REJECT
     done
 
@@ -1200,6 +1434,7 @@ start_http_mitm() {
         ipt6 -t nat -A "$HTTP_CHAIN" -o lo -j RETURN
         ipt6 -t nat -A "$HTTP_CHAIN" -d ::1/128 -j RETURN
         for net in $LAN_V6; do ipt6 -t nat -A "$HTTP_CHAIN" -d "$net" -j RETURN; done
+        add_never_returns ipt6 nat "$HTTP_CHAIN"
         ipt6 -t nat -A "$HTTP_CHAIN" -m owner --gid-owner "$BYPASS_GID" -j RETURN
         add_excluded_returns ipt6 nat "$HTTP_CHAIN"
         add_gaming_returns ipt6 nat "$HTTP_CHAIN"
@@ -1210,6 +1445,9 @@ start_http_mitm() {
             [ "$uid" = "0" ] && continue
             ipt6 -t nat -A "$HTTP_CHAIN" -p tcp --dport 80 -m owner --uid-owner "$uid" -j REDIRECT --to-ports "$HTTP_PORT"
             ipt6 -t nat -A "$HTTP_CHAIN" -p tcp --dport 443 -m owner --uid-owner "$uid" -j REDIRECT --to-ports "$HTTP_PORT"
+            for _p in $EXTRA_PORTS; do
+                ipt6 -t nat -A "$HTTP_CHAIN" -p tcp --dport "$_p" -m owner --uid-owner "$uid" -j REDIRECT --to-ports "$HTTP_PORT"
+            done
         done
         ensure_jump ipt6 nat OUTPUT "$HTTP_CHAIN" 2
     elif command -v ip6tables >/dev/null 2>&1; then
@@ -1223,9 +1461,11 @@ start_http_mitm() {
         ipt6 -t filter -A "$HTTP_CHAIN" -o lo -j RETURN
         ipt6 -t filter -A "$HTTP_CHAIN" -d ::1/128 -j RETURN
         for net in $LAN_V6; do ipt6 -t filter -A "$HTTP_CHAIN" -d "$net" -j RETURN; done
+        add_never_returns ipt6 filter "$HTTP_CHAIN"
         ipt6 -t filter -A "$HTTP_CHAIN" -m owner --gid-owner "$BYPASS_GID" -j RETURN
         add_excluded_returns ipt6 filter "$HTTP_CHAIN"
         add_gaming_returns ipt6 filter "$HTTP_CHAIN"
+        add_quic_ok_returns ipt6 filter "$HTTP_CHAIN"
         for uid in $TARGET_UIDS; do
             case "$uid" in
                 ''|*[!0-9]*) continue ;;
@@ -1248,6 +1488,7 @@ sni_chain() {
     $_sc -t nat -A "$SNI_CHAIN" -o lo -j RETURN
     $_sc -t nat -A "$SNI_CHAIN" -d "$2" -j RETURN
     for net in $3; do $_sc -t nat -A "$SNI_CHAIN" -d "$net" -j RETURN; done
+    add_never_returns $_sc nat "$SNI_CHAIN"
     add_vpn_returns "$_sc" nat "$SNI_CHAIN"
     $_sc -t nat -A "$SNI_CHAIN" -m owner --gid-owner "$BYPASS_GID" -j RETURN
     add_excluded_returns "$_sc" nat "$SNI_CHAIN"
@@ -1294,20 +1535,32 @@ start_sni_block() {
 
 # Detect whether the active underlying internet interface is Wi-Fi or Mobile
 # so IHATEADS_FW can also block wg_ihateads when WireGuard is active.
-get_active_net_type() {
-    tbl="$(ip rule show 2>/dev/null | awk '/fwmark 0x0\/0xffff .*lookup / && $NF != "unreachable" && $NF != "local_network" && $NF != "198" { t=$NF } END { if (t != "") print t }')"
-    dev=""
-    if [ -n "$tbl" ]; then
-        dev="$(ip route show table "$tbl" 2>/dev/null | awk '/^default /{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
-    fi
-    if [ -z "$dev" ]; then
-        dev="$(ip route show table all 2>/dev/null | awk '/^default via .* dev (wlan|rmnet|ccmni)/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
-    fi
-    case "$dev" in
-        wlan*) echo "wifi" ;;
-        rmnet*|ccmni*) echo "mobile" ;;
+# wifi / mobile / unknown for an interface or table name (Android names a network's table
+# after its interface). clat's "v4-" prefix is ignored (IPv6-only mobile / Wi-Fi with 464xlat).
+net_type_of() {
+    _n="${1#v4-}"
+    case "$_n" in
+        wlan*|swlan*) echo "wifi" ;;
+        rmnet*|r_rmnet*|rev_rmnet*|ccmni*|seth_lte*|sipa_eth*) echo "mobile" ;;
         *) echo "unknown" ;;
     esac
+}
+
+get_active_net_type() {
+    tbl="$(ip rule show 2>/dev/null | awk '/fwmark 0x0\/0xffff .*lookup / && $NF != "unreachable" && $NF != "local_network" && $NF != "198" { t=$NF } END { if (t != "") print t }')"
+    _ty="unknown"
+    [ -n "$tbl" ] && _ty="$(net_type_of "$tbl")"
+    if [ "$_ty" = "unknown" ] && [ -n "$tbl" ]; then
+        dev="$(ip route show table "$tbl" 2>/dev/null | awk '/^default /{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+        # IPv6-only network: no IPv4 default in its table.
+        [ -n "$dev" ] || dev="$(ip -6 route show table "$tbl" 2>/dev/null | awk '/^default /{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+        [ -n "$dev" ] && _ty="$(net_type_of "$dev")"
+    fi
+    if [ "$_ty" = "unknown" ]; then
+        dev="$(ip route show table all 2>/dev/null | awk '/^default via .* dev (v4-)?(wlan|swlan|rmnet|r_rmnet|ccmni|seth_lte|sipa_eth)/{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+        [ -n "$dev" ] && _ty="$(net_type_of "$dev")"
+    fi
+    echo "$_ty"
 }
 
 # Per-App Firewall (block Wi-Fi and/or Mobile data by UID in filter OUTPUT)
@@ -1320,7 +1573,7 @@ apply_fw_chain() {
     $cmd -t filter -A "$FW_CHAIN" -d "$lo_net" -j RETURN
     $cmd -t filter -A "$FW_CHAIN" -m owner --gid-owner "$BYPASS_GID" -j RETURN
 
-    printf '%s\n' "$FIREWALL_RULES" | while IFS=' ' read -r cfg_uid bw bm; do
+    printf '%s\n' "$FIREWALL_RULES" | while IFS=' ' read -r cfg_uid bw bm bl; do
         case "$cfg_uid" in ''|*[!0-9]*) continue ;; esac
         [ "$cfg_uid" = "0" ] && continue
         # The same app in the work profile / clone / other users is blocked too (NET #9)
@@ -1333,15 +1586,27 @@ apply_fw_chain() {
             fi
             if [ "$bm" = "true" ]; then
                 # v4-rmnet+/v4-ccmni+ = 464xlat (clat) on IPv6-only carriers; seth_lte+/sipa_eth+ = Unisoc; r_rmnet+ = rev rmnet
-                for ifc in rmnet+ ccmni+ v4-rmnet+ v4-ccmni+ r_rmnet+ seth_lte+ sipa_eth+; do
+                for ifc in rmnet+ ccmni+ v4-rmnet+ v4-ccmni+ r_rmnet+ seth_lte+ sipa_eth+ v4-seth_lte+ v4-sipa_eth+; do
                     $cmd -t filter -A "$FW_CHAIN" -o "$ifc" -m owner --uid-owner "$uid" -p tcp -j REJECT --reject-with tcp-reset
                     $cmd -t filter -A "$FW_CHAIN" -o "$ifc" -m owner --uid-owner "$uid" -j REJECT
+                done
+            fi
+            if [ "$bl" = "true" ]; then
+                # Local network (router admin, printers, casting, other devices). DNS to the
+                # router keeps working so the app still resolves names.
+                $cmd -t filter -A "$FW_CHAIN" -m owner --uid-owner "$uid" -p udp --dport 53 -j RETURN
+                $cmd -t filter -A "$FW_CHAIN" -m owner --uid-owner "$uid" -p tcp --dport 53 -j RETURN
+                if [ "$cmd" = "ipt6" ]; then _lans="fc00::/7 fe80::/10"; else _lans="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16"; fi
+                for net in $_lans; do
+                    $cmd -t filter -A "$FW_CHAIN" -d "$net" -m owner --uid-owner "$uid" -p tcp -j REJECT --reject-with tcp-reset
+                    $cmd -t filter -A "$FW_CHAIN" -d "$net" -m owner --uid-owner "$uid" -j REJECT
                 done
             fi
             # Prevent bypassing Per-App Firewall over WireGuard (wg_ihateads)
             if { [ "$bw" = "true" ] && [ "$bm" = "true" ]; } || \
                { [ "$bw" = "true" ] && [ "$active_net" = "wifi" ]; } || \
-               { [ "$bm" = "true" ] && [ "$active_net" = "mobile" ]; }; then
+               { [ "$bm" = "true" ] && [ "$active_net" = "mobile" ]; } || \
+               { [ "$active_net" = "unknown" ] && { [ "$bw" = "true" ] || [ "$bm" = "true" ]; }; }; then
                 $cmd -t filter -A "$FW_CHAIN" -o "$WG_IF" -m owner --uid-owner "$uid" -p tcp -j REJECT --reject-with tcp-reset
                 $cmd -t filter -A "$FW_CHAIN" -o "$WG_IF" -m owner --uid-owner "$uid" -j REJECT
             fi
@@ -1414,7 +1679,7 @@ api_grant_add() {
 
 # Package of the activity on screen (empty when it cannot be read).
 foreground_package() {
-    _top="$(dumpsys activity activities 2>/dev/null | grep -m 1 -E 'topResumedActivity|mResumedActivity')"
+    _top="$(dumpsys activity activities 2>/dev/null | awk '/^Display #/ { d = $2 } /topResumedActivity|mResumedActivity/ { if (d == "#0") { print; f = 1; exit } if (a == "") a = $0 } END { if (!f && a != "") print a }')"
     _fp="$(printf '%s' "$_top" | grep -o '[A-Za-z][A-Za-z0-9_.]*/[A-Za-z0-9_.$]*' | head -n 1)"
     echo "${_fp%%/*}"
 }
@@ -1693,6 +1958,36 @@ if [ -n "${IHATEADS_IPT_LIB:-}" ]; then
     return 0 2>/dev/null || exit 0
 fi
 
+# 0 when <pid> is alive and still a shell running this script (not a reused pid).
+lock_owner_alive() {
+    kill -0 "$1" 2>/dev/null || return 1
+    [ -r "/proc/$1/cmdline" ] || return 0
+    pid_cmdline_has "$1" iptables
+}
+
+# lock_older_than <dir> <seconds>: 0 when <dir> was created more than <seconds> ago.
+lock_older_than() {
+    # Seconds since boot written by the owner (monotonic, counts sleep): a boot-time clock
+    # correction (NITZ / NTP) can never make a live lock look stale.
+    _lt_u="$(cat "$1.up" 2>/dev/null)"
+    _lt_now="$(cut -d. -f1 /proc/uptime 2>/dev/null)"
+    case "$_lt_u:$_lt_now" in
+        [0-9]*:[0-9]*)
+            case "$_lt_u$_lt_now" in *[!0-9]*) ;; *) [ $((_lt_now - _lt_u)) -gt "$2" ]; return $? ;; esac
+            ;;
+    esac
+    _lt_m="$(stat -c %Y "$1" 2>/dev/null)"
+    _lt_n="$(date +%s 2>/dev/null)"
+    case "$_lt_m:$_lt_n" in
+        :*|*:|*[!0-9:]*)
+            # No stat / date: whole minutes only (find -mmin +N means more than N minutes).
+            [ -n "$(find "$1" -maxdepth 0 -mmin +$(( $2 / 60 )) 2>/dev/null)" ]
+            return $?
+            ;;
+    esac
+    [ $((_lt_n - _lt_m)) -gt "$2" ]
+}
+
 # Serialize concurrent runs (watchdog, config reload, service.sh, daemon shutdown,
 # uninstall). Without this, a stop interleaved with a start can leave a chain with no
 # OUTPUT jump (filtering silently off) or a jump to a half-built chain.
@@ -1700,14 +1995,16 @@ LOCK_DIR="${RUN_DIR}/.ihateads_ipt.lock"
 acquire_lock() {
     n=0
     while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-        # Break a stale lock: its owner (pid in $LOCK_DIR.pid, v1.0.123) is gone, or it is older
-        # than 60 s (killed run / pre-1.0.123 owner). `continue` only when the break really
-        # happened, so a lock that cannot be removed waits (and times out) instead of
-        # spinning without sleep.
+        # Break a stale lock only when its owner (pid in $LOCK_DIR.pid, v1.0.123) is gone, or when
+        # the lock is older than 120 s (the daemon's and the supervisor's deadline for one run, so
+        # a run that old has been killed). A slow but live start / reload (xtables lock waits,
+        # many users and rules) keeps its lock. `continue` only when the break really happened,
+        # so a lock that cannot be removed waits (and times out) instead of spinning.
         _lo="$(cat "$LOCK_DIR.pid" 2>/dev/null)"
         case "$_lo" in ''|*[!0-9]*) _lo="" ;; esac
-        if { [ -n "$_lo" ] && [ "$_lo" != "$$" ] && ! kill -0 "$_lo" 2>/dev/null; } \
-            || [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+        if { [ -n "$_lo" ] && [ "$_lo" != "$$" ] && ! lock_owner_alive "$_lo"; } \
+            || lock_older_than "$LOCK_DIR" 120; then
+            rm -f "$LOCK_DIR.up" 2>/dev/null
             rmdir "$LOCK_DIR" 2>/dev/null && continue
         fi
         n=$((n + 1))
@@ -1717,6 +2014,7 @@ acquire_lock() {
     # Owner pid lives NEXT to the dir (a file inside it would make older scripts' `rmdir`
     # fail). Release removes the lock only while it is still ours: a run whose lock was
     # broken never deletes the next owner's lock on exit.
+    cut -d. -f1 /proc/uptime > "$LOCK_DIR.up" 2>/dev/null
     echo "$$" > "$LOCK_DIR.pid" 2>/dev/null
     trap 'acquire_lock_release' EXIT
     trap 'acquire_lock_release; exit 1' INT TERM
@@ -1725,7 +2023,7 @@ acquire_lock() {
 
 acquire_lock_release() {
     if [ "$(cat "$LOCK_DIR.pid" 2>/dev/null)" = "$$" ]; then
-        rm -f "$LOCK_DIR.pid" 2>/dev/null
+        rm -f "$LOCK_DIR.pid" "$LOCK_DIR.up" 2>/dev/null
         rmdir "$LOCK_DIR" 2>/dev/null
     fi
 }

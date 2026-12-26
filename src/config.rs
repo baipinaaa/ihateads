@@ -8,7 +8,86 @@ use tokio::sync::RwLock;
 pub const DEFAULT_DATA_DIR: &str = "/data/adb/ihateads";
 pub const DEFAULT_CONFIG_PATH: &str = "/data/adb/ihateads/config.json";
 
-pub type SharedConfig = Arc<RwLock<Config>>;
+pub type SharedConfig = Arc<ConfigLock>;
+
+/// The live config behind a lock, with a revision that moves on every write, so readers can
+/// keep a derived copy (the DNS hot path) and rebuild it only after a change.
+pub struct ConfigLock {
+    inner: RwLock<Config>,
+    revision: std::sync::atomic::AtomicU64,
+}
+
+/// Write access to the config. The revision moves when the guard is dropped, while the lock is
+/// still held, so a reader that sees the new revision reads the new config.
+pub struct ConfigWriteGuard<'a> {
+    guard: tokio::sync::RwLockWriteGuard<'a, Config>,
+    revision: &'a std::sync::atomic::AtomicU64,
+}
+
+impl std::ops::Deref for ConfigWriteGuard<'_> {
+    type Target = Config;
+    fn deref(&self) -> &Config {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for ConfigWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Config {
+        &mut self.guard
+    }
+}
+
+impl Drop for ConfigWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl ConfigLock {
+    pub fn new(cfg: Config) -> Self {
+        Self {
+            inner: RwLock::new(cfg),
+            revision: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Changes with every write (also one that changed nothing).
+    pub fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub async fn read(&self) -> tokio::sync::RwLockReadGuard<'_, Config> {
+        self.inner.read().await
+    }
+
+    pub fn try_read(
+        &self,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, Config>, tokio::sync::TryLockError> {
+        self.inner.try_read()
+    }
+
+    pub async fn write(&self) -> ConfigWriteGuard<'_> {
+        ConfigWriteGuard {
+            guard: self.inner.write().await,
+            revision: &self.revision,
+        }
+    }
+
+    /// For non-async callers only (panics inside the runtime, like the tokio lock).
+    pub fn blocking_read(&self) -> tokio::sync::RwLockReadGuard<'_, Config> {
+        self.inner.blocking_read()
+    }
+
+    /// For non-async callers only (panics inside the runtime, like the tokio lock).
+    #[allow(dead_code)]
+    pub fn blocking_write(&self) -> ConfigWriteGuard<'_> {
+        ConfigWriteGuard {
+            guard: self.inner.blocking_write(),
+            revision: &self.revision,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilterList {
@@ -184,10 +263,120 @@ pub fn normalize_dns_block_mode(raw: &str) -> String {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FirewallRule {
     pub uid: u32,
+    /// Package that owned `uid` when the rule was made. A rule whose package is gone is
+    /// dropped, so an app that later gets the same uid never inherits it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pkg: String,
     #[serde(default)]
     pub block_wifi: bool,
     #[serde(default)]
     pub block_mobile: bool,
+    /// Block mobile data only while the phone is roaming.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub block_roaming: bool,
+    /// Block the local network (router, printers, other devices); DNS keeps working.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub block_lan: bool,
+    /// Days the blocks apply (bit 0 = Monday … bit 6 = Sunday); 0 = every day, all day.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub sched_days: u8,
+    /// Window on those days in minutes after midnight (`start == end` = the whole day;
+    /// `end < start` runs past midnight).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub sched_start: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub sched_end: u16,
+}
+
+impl FirewallRule {
+    /// True when the rule blocks anything at all.
+    pub fn blocks_any(&self) -> bool {
+        self.block_wifi || self.block_mobile || self.block_roaming || self.block_lan
+    }
+
+    /// Clamps the schedule to valid values.
+    pub fn sanitize(&mut self) {
+        self.sched_days &= 0x7f;
+        self.sched_start = self.sched_start.min(1439);
+        self.sched_end = self.sched_end.min(1439);
+    }
+}
+
+impl Config {
+    /// Drops uid-keyed per-app settings of uninstalled apps (`app_ids` = uid % 100000), so an app that
+    /// gets a recycled uid starts clean. Lists where an empty list means "all apps" are kept.
+    /// Returns true when something changed.
+    pub fn forget_app_ids(&mut self, app_ids: &std::collections::BTreeSet<u32>) -> bool {
+        if app_ids.is_empty() {
+            return false;
+        }
+        let gone = |u: &u32| *u >= 10_000 && app_ids.contains(&(*u % 100_000));
+        let mut changed = false;
+        for list in [
+            &mut self.https_uids,
+            &mut self.excluded_uids,
+            &mut self.dns_direct_uids,
+            &mut self.quic_allowed_uids,
+            &mut self.gaming_uids,
+            &mut self.focus_mode.uids,
+            &mut self.proxy.vpn_exclude_uids,
+        ] {
+            let n = list.len();
+            list.retain(|u| !gone(u));
+            changed |= list.len() != n;
+        }
+        let n = self.app_rules.len();
+        self.app_rules.retain(|r| !gone(&r.uid));
+        changed |= self.app_rules.len() != n;
+        changed
+    }
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
+/// Focus mode (v1.0.147): its apps lose Wi-Fi and mobile data inside the schedule, or until
+/// `until` ("Focus now"). Applied by `iptables.sh` (`json_get_firewall_rules`) with the
+/// per-app firewall; the 30 s sync turns it on and off.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FocusMode {
+    #[serde(default)]
+    pub uids: Vec<u32>,
+    /// Days (bit 0 = Monday … bit 6 = Sunday); 0 = no schedule.
+    #[serde(default)]
+    pub sched_days: u8,
+    /// Window in minutes after midnight (`end < start` runs past midnight, equal = all day).
+    #[serde(default)]
+    pub sched_start: u16,
+    #[serde(default)]
+    pub sched_end: u16,
+    /// "Focus now": on until this Unix time in seconds (0 = off).
+    #[serde(default)]
+    pub until: u64,
+}
+
+impl FocusMode {
+    /// Clamps the schedule, keeps app uids only (>= 10000), no duplicates, at most 500 apps.
+    pub fn sanitize(&mut self) {
+        self.sched_days &= 0x7f;
+        self.sched_start = self.sched_start.min(1439);
+        self.sched_end = self.sched_end.min(1439);
+        let mut seen = std::collections::HashSet::new();
+        self.uids.retain(|u| *u >= 10_000 && seen.insert(*u));
+        self.uids.truncate(500);
+        // "Focus now" never lasts more than a day.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now > 0 && self.until > now + 86_400 {
+            self.until = now + 86_400;
+        }
+    }
 }
 
 /// Per-app DNS rule (issue #15, AdGuard-style "only for this app"): `action` is "block" or
@@ -286,6 +475,11 @@ pub struct UserScript {
     /// Sites (host and its subdomains) where the user switched this script off.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_sites: Vec<String>,
+    /// "Allow HTML on strict sites": on Trusted Types pages, a pass-through `default` policy is
+    /// created right before this script runs (only when the site has none), so scripts that set
+    /// `innerHTML` work. Off by default: it relaxes that page's own Trusted Types protection.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_html: bool,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -349,6 +543,13 @@ pub struct Config {
     /// Collapse the empty boxes/space blocked ads leave behind (injected `collapse-ads` scriptlet).
     #[serde(default = "default_true")]
     pub collapse_empty_ads: bool,
+    /// Answer cookie / consent banners with "Reject all" (injected `cookie-reject` scriptlet).
+    #[serde(default = "default_true")]
+    pub cookie_auto_reject: bool,
+    /// Browsers get a local warning page instead of a connection error for hosts on a
+    /// security (scam / phishing) list (`src/scam.rs`). Needs HTTPS filtering.
+    #[serde(default = "default_true")]
+    pub scam_warning_page: bool,
     #[serde(default = "default_true")]
     pub query_logging_enabled: bool,
     /// In-app update channel: "stable" (GitHub latest release) or "canary"
@@ -400,6 +601,63 @@ pub struct Config {
     /// Per-app Wi-Fi / Mobile firewall rules.
     #[serde(default)]
     pub firewall_rules: Vec<FirewallRule>,
+    /// Focus mode: cut chosen apps off on a schedule or for a while (`FocusMode`).
+    #[serde(default)]
+    pub focus_mode: FocusMode,
+    /// Newly installed apps get a firewall rule blocking Wi-Fi and/or mobile data.
+    #[serde(default)]
+    pub fw_new_apps_wifi: bool,
+    #[serde(default)]
+    pub fw_new_apps_mobile: bool,
+    // ---- Advanced settings: performance limits (v1.0.157, see tuning.rs) ----
+    #[serde(default = "default_html_buffer_mb")]
+    pub html_buffer_mb: u32,
+    #[serde(default = "default_us_parallel_requests")]
+    pub us_parallel_requests: u32,
+    #[serde(default = "default_max_filtered_conns")]
+    pub max_filtered_conns: u32,
+    /// Failed health checks (30 s apart) before the watchdog turns filtering off.
+    #[serde(default = "default_watchdog_checks")]
+    pub watchdog_checks: u32,
+    // ---- Advanced settings (v1.0.142) ----
+    /// How long apps keep a blocked answer, in seconds (0..=86400).
+    #[serde(default = "default_blocked_ttl")]
+    pub blocked_ttl: u32,
+    /// Address returned for blocked A / AAAA lookups in "null IP" mode; empty = 0.0.0.0 / ::.
+    #[serde(default)]
+    pub block_ip4: String,
+    #[serde(default)]
+    pub block_ip6: String,
+    /// Plain DNS servers (IP or IP:port, comma separated) that look up the encrypted DNS
+    /// server's own name; empty = automatic.
+    #[serde(default)]
+    pub bootstrap_dns: String,
+    /// Names (and their subdomains) answered by the DNS server of the network in use, not
+    /// the chosen upstream: intranet, router, captive portals.
+    #[serde(default)]
+    pub fallback_domains: Vec<String>,
+    /// Local names (.lan, .home, .internal, .home.arpa, single-label) go to the network's DNS.
+    #[serde(default = "default_true")]
+    pub local_names_to_network: bool,
+    /// Remove the Encrypted Client Hello key from HTTPS DNS records, so browsers send the
+    /// site name in the clear where the HTTPS filter and the SNI check can see it.
+    #[serde(default)]
+    pub block_ech: bool,
+    /// Test a new upstream DNS server in the WebUI before it is saved.
+    #[serde(default = "default_true")]
+    pub validate_upstream: bool,
+    /// Extra TCP ports filtered like 443 / 80 for HTTPS-filtered apps (e.g. 8080, 8443).
+    #[serde(default)]
+    pub https_extra_ports: Vec<u16>,
+    /// IPv4 / IPv6 ranges (CIDR) the HTTPS filter, SNI check and QUIC block never touch.
+    #[serde(default)]
+    pub never_filter_ranges: Vec<String>,
+    /// Apps whose QUIC (UDP 443) is never blocked.
+    #[serde(default)]
+    pub quic_allowed_uids: Vec<u32>,
+    /// Trusted Wi-Fi: saved networks and what pauses while the phone is on one of them.
+    #[serde(default)]
+    pub trusted_wifi: TrustedWifi,
     /// Per-app DNS allow/block rules (issue #15).
     #[serde(default)]
     pub app_rules: Vec<AppRule>,
@@ -468,6 +726,10 @@ pub struct Config {
     /// The one-time move to the web filter lists (v1.0.131) has run on this config.
     #[serde(default)]
     pub web_filters_migrated: bool,
+    /// Settings this version does not know (written by a newer version), kept as they are so
+    /// a downgrade or a channel switch does not drop them on the next save.
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn default_update_channel() -> String {
@@ -546,6 +808,114 @@ pub fn normalize_update_channel(v: &str) -> String {
     match v.trim().to_ascii_lowercase().as_str() {
         "canary" | "dev" | "developer" | "beta" => "canary".to_string(),
         _ => "stable".to_string(),
+    }
+}
+
+fn default_blocked_ttl() -> u32 {
+    60
+}
+
+fn default_html_buffer_mb() -> u32 {
+    crate::tuning::HTML_MB_DEFAULT
+}
+fn default_us_parallel_requests() -> u32 {
+    crate::tuning::US_PARALLEL_DEFAULT
+}
+fn default_max_filtered_conns() -> u32 {
+    crate::tuning::FILTER_CONNS_DEFAULT
+}
+fn default_watchdog_checks() -> u32 {
+    crate::tuning::WATCHDOG_CHECKS_DEFAULT
+}
+
+/// Ports the HTTPS filter already covers or that must never be redirected.
+const RESERVED_EXTRA_PORTS: &[u16] = &[53, 80, 443, 853];
+
+/// `a.b.c.d/n` or `x::y/n` (prefix optional). Returns the normalized text.
+pub fn normalize_cidr(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let (ip, pfx) = match t.split_once('/') {
+        Some((a, b)) => (a.trim(), Some(b.trim())),
+        None => (t, None),
+    };
+    let addr: std::net::IpAddr = ip.parse().ok()?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    let n: u32 = match pfx {
+        Some(p) => p.parse().ok().filter(|n| *n <= max)?,
+        None => max,
+    };
+    Some(format!("{}/{}", addr, n))
+}
+
+/// Comma / space separated plain DNS servers: each an IP or IP:port ([v6]:port).
+pub fn parse_dns_server_list(raw: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for part in raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+    {
+        if part.parse::<std::net::IpAddr>().is_ok() || part.parse::<std::net::SocketAddr>().is_ok()
+        {
+            out.push(part.to_string());
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Lowercase domain without leading "*." / "." / trailing dot; None when it is not a name.
+pub fn normalize_domain_entry(raw: &str) -> Option<String> {
+    let d = raw
+        .trim()
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if d.is_empty()
+        || d.len() > 253
+        || !d
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+    {
+        return None;
+    }
+    Some(d)
+}
+
+/// Trusted Wi-Fi settings. By default DNS blocking and HTTPS filtering pause on a saved
+/// network; the firewall and the VPN keep running unless the user turns those on too.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TrustedWifi {
+    #[serde(default)]
+    pub ssids: Vec<String>,
+    #[serde(default = "default_true")]
+    pub pause_dns: bool,
+    #[serde(default = "default_true")]
+    pub pause_https: bool,
+    #[serde(default)]
+    pub pause_firewall: bool,
+    #[serde(default)]
+    pub pause_vpn: bool,
+    /// Pause only on the access points saved for a network, not on any network with that name.
+    #[serde(default)]
+    pub bind_bssid: bool,
+    /// Saved access points (lower-case BSSIDs) per network name, used when `bind_bssid` is on.
+    #[serde(default)]
+    pub bssids: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl Default for TrustedWifi {
+    fn default() -> Self {
+        Self {
+            ssids: Vec::new(),
+            pause_dns: true,
+            pause_https: true,
+            pause_firewall: false,
+            pause_vpn: false,
+            bind_bssid: false,
+            bssids: std::collections::BTreeMap::new(),
+        }
     }
 }
 
@@ -685,6 +1055,18 @@ pub fn default_filter_lists() -> Vec<FilterList> {
             "HaGeZi Native Tracker: OPPO / Realme / OnePlus",
             "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/native.oppo-realme.txt",
             true,
+            "privacy",
+        ),
+        mk(
+            "HaGeZi Native Tracker: Huawei / Honor",
+            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/native.huawei.txt",
+            false,
+            "privacy",
+        ),
+        mk(
+            "HaGeZi Native Tracker: vivo / iQOO",
+            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/native.vivo.txt",
+            false,
             "privacy",
         ),
         // Web filters (HTTPS filtering engine, `src/webfilter.rs`): network rules, cosmetic
@@ -900,25 +1282,76 @@ pub fn default_filter_lists() -> Vec<FilterList> {
 /// web filter lists replace them: an untouched one is removed once, one the user switched
 /// moves to the web filters as it is (`Config::migrate_web_lists`).
 const RETIRED_PRESETS_V131: &[(&str, bool)] = &[
-    ("https://filters.adtidy.org/android/filters/11_optimized.txt", true),
-    ("https://filters.adtidy.org/android/filters/2_optimized.txt", true),
-    ("https://filters.adtidy.org/android/filters/4_optimized.txt", false),
-    ("https://filters.adtidy.org/android/filters/5_optimized.txt", false),
-    ("https://filters.adtidy.org/android/filters/18_optimized.txt", true),
+    (
+        "https://filters.adtidy.org/android/filters/11_optimized.txt",
+        true,
+    ),
+    (
+        "https://filters.adtidy.org/android/filters/2_optimized.txt",
+        true,
+    ),
+    (
+        "https://filters.adtidy.org/android/filters/4_optimized.txt",
+        false,
+    ),
+    (
+        "https://filters.adtidy.org/android/filters/5_optimized.txt",
+        false,
+    ),
+    (
+        "https://filters.adtidy.org/android/filters/18_optimized.txt",
+        true,
+    ),
     ("https://secure.fanboy.co.nz/fanboy-cookiemonster.txt", true),
-    ("https://filters.adtidy.org/android/filters/19_optimized.txt", true),
-    ("https://filters.adtidy.org/android/filters/20_optimized.txt", false),
-    ("https://filters.adtidy.org/android/filters/14_optimized.txt", true),
-    ("https://filters.adtidy.org/android/filters/3_optimized.txt", false),
-    ("https://ublockorigin.github.io/uAssets/filters/filters.txt", true),
-    ("https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt", false),
-    ("https://ublockorigin.github.io/uAssets/filters/unbreak.txt", false),
-    ("https://filters.adtidy.org/android/filters/21_optimized.txt", false),
-    ("https://filters.adtidy.org/android/filters/22_optimized.txt", false),
+    (
+        "https://filters.adtidy.org/android/filters/19_optimized.txt",
+        true,
+    ),
+    (
+        "https://filters.adtidy.org/android/filters/20_optimized.txt",
+        false,
+    ),
+    (
+        "https://filters.adtidy.org/android/filters/14_optimized.txt",
+        true,
+    ),
+    (
+        "https://filters.adtidy.org/android/filters/3_optimized.txt",
+        false,
+    ),
+    (
+        "https://ublockorigin.github.io/uAssets/filters/filters.txt",
+        true,
+    ),
+    (
+        "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt",
+        false,
+    ),
+    (
+        "https://ublockorigin.github.io/uAssets/filters/unbreak.txt",
+        false,
+    ),
+    (
+        "https://filters.adtidy.org/android/filters/21_optimized.txt",
+        false,
+    ),
+    (
+        "https://filters.adtidy.org/android/filters/22_optimized.txt",
+        false,
+    ),
     ("https://easylist.to/easylist/fanboy-annoyance.txt", false),
-    ("https://filters.adtidy.org/android/filters/17_optimized.txt", false),
-    ("https://ublockorigin.github.io/uAssets/filters/privacy.txt", true),
-    ("https://ublockorigin.github.io/uAssets/filters/badware.txt", true),
+    (
+        "https://filters.adtidy.org/android/filters/17_optimized.txt",
+        false,
+    ),
+    (
+        "https://ublockorigin.github.io/uAssets/filters/privacy.txt",
+        true,
+    ),
+    (
+        "https://ublockorigin.github.io/uAssets/filters/badware.txt",
+        true,
+    ),
 ];
 
 /// Former default-on presets and the web presets that replace them (new URLs). A user who had
@@ -970,23 +1403,40 @@ pub fn infer_filter_category(name: &str, url: &str) -> String {
         }
     }
     let n = name.to_ascii_lowercase();
-    if n.contains("cookie") || n.contains("popup") || n.contains("banner") || n.contains("annoyance")
-        || u.contains("/filters/14_") || u.contains("/filters/18_")
-        || u.contains("/filters/19_") || u.contains("/filters/20_")
+    if n.contains("cookie")
+        || n.contains("popup")
+        || n.contains("banner")
+        || n.contains("annoyance")
+        || u.contains("/filters/14_")
+        || u.contains("/filters/18_")
+        || u.contains("/filters/19_")
+        || u.contains("/filters/20_")
     {
         "annoyances".to_string()
-    } else if n.contains("cosmetic") || n.contains("mobile") || n.contains("base filter")
-        || n.contains("social") || n.contains("experimental")
-        || u.contains("/filters/2_") || u.contains("/filters/4_")
-        || u.contains("/filters/5_") || u.contains("/filters/11_")
+    } else if n.contains("cosmetic")
+        || n.contains("mobile")
+        || n.contains("base filter")
+        || n.contains("social")
+        || n.contains("experimental")
+        || u.contains("/filters/2_")
+        || u.contains("/filters/4_")
+        || u.contains("/filters/5_")
+        || u.contains("/filters/11_")
     {
         "cosmetic".to_string()
-    } else if n.contains("tracking") || n.contains("privacy") || n.contains("threat")
-        || n.contains("tif") || n.contains("peter lowe") || u.contains("/filters/3_")
+    } else if n.contains("tracking")
+        || n.contains("privacy")
+        || n.contains("threat")
+        || n.contains("tif")
+        || n.contains("peter lowe")
+        || u.contains("/filters/3_")
     {
         "privacy".to_string()
-    } else if n.contains("dns") || n.contains("hagezi") || n.contains("oisd")
-        || n.contains("stevenblack") || n.contains("hosts")
+    } else if n.contains("dns")
+        || n.contains("hagezi")
+        || n.contains("oisd")
+        || n.contains("stevenblack")
+        || n.contains("hosts")
     {
         "dns".to_string()
     } else {
@@ -997,6 +1447,7 @@ pub fn infer_filter_category(name: &str, url: &str) -> String {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            extra: serde_json::Map::new(),
             enabled: default_true(),
             dns_port: default_dns_port(),
             dns6_port: default_dns6_port(),
@@ -1013,6 +1464,8 @@ impl Default for Config {
             strip_tracking_params: default_true(),
             element_picker_enabled: false,
             collapse_empty_ads: default_true(),
+            cookie_auto_reject: default_true(),
+            scam_warning_page: default_true(),
             query_logging_enabled: default_true(),
             update_channel: default_update_channel(),
             dns_rebinding_protection: default_true(),
@@ -1026,6 +1479,25 @@ impl Default for Config {
             excluded_uids: Vec::new(),
             dns_direct_uids: Vec::new(),
             firewall_rules: Vec::new(),
+            focus_mode: FocusMode::default(),
+            fw_new_apps_wifi: false,
+            fw_new_apps_mobile: false,
+            html_buffer_mb: default_html_buffer_mb(),
+            us_parallel_requests: default_us_parallel_requests(),
+            max_filtered_conns: default_max_filtered_conns(),
+            watchdog_checks: default_watchdog_checks(),
+            blocked_ttl: default_blocked_ttl(),
+            block_ip4: String::new(),
+            block_ip6: String::new(),
+            bootstrap_dns: String::new(),
+            fallback_domains: Vec::new(),
+            local_names_to_network: true,
+            block_ech: false,
+            validate_upstream: true,
+            https_extra_ports: Vec::new(),
+            never_filter_ranges: Vec::new(),
+            quic_allowed_uids: Vec::new(),
+            trusted_wifi: TrustedWifi::default(),
             app_rules: Vec::new(),
             stats_retention_days: 0,
             webui_idle_minutes: default_webui_idle_minutes(),
@@ -1074,6 +1546,30 @@ fn valid_token(t: &str) -> bool {
     t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Config revision: moves on every `Config::save()`, so the WebUI can skip re-reading the
+/// full config (with every site script's code) while nothing changed. Starts at the daemon's
+/// start time in ms, so a restarted daemon never repeats a revision the WebUI already saw.
+static CONFIG_REV_BUMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONFIG_REV_BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+fn config_rev_base() -> u64 {
+    *CONFIG_REV_BASE.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1)
+    })
+}
+
+pub fn config_rev() -> u64 {
+    config_rev_base() + CONFIG_REV_BUMPS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn bump_config_rev() {
+    config_rev_base();
+    CONFIG_REV_BUMPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 pub fn webui_token() -> String {
     let path = data_dir().join("webui_token");
     let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -1097,20 +1593,43 @@ pub fn webui_token() -> String {
     token
 }
 
+/// Key for `<img>` app icon URLs (`/api/app-icon?k=`). Kept in its own file (never rotated
+/// with the WebUI token), so the WebView's icon cache stays valid across token changes and
+/// daemon restarts. An unreadable or damaged file gets a new key.
+pub fn icon_key() -> String {
+    let path = data_dir().join("icon_key");
+    match std::fs::read_to_string(&path) {
+        Ok(s) if valid_token(s.trim()) => s.trim().to_string(),
+        _ => regenerate_webui_token(&path),
+    }
+}
+
 fn regenerate_webui_token(path: &Path) -> String {
     let t = generate_webui_token();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    // Written to a temp file and renamed, so a reader never sees a half-written token.
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}.0",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("webui_token"),
+        std::process::id()
+    ));
+    let written = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(path)
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "{}", t);
+        .open(&tmp)
+        .and_then(|mut f| {
+            use std::io::Write;
+            writeln!(f, "{}", t)?;
+            f.sync_all()
+        });
+    if written.is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
     t
 }
@@ -1197,7 +1716,10 @@ impl Config {
     pub fn load_or_recover(path: &Path) -> Self {
         let (mut cfg, mut persist) = match read_config_with_retry(path) {
             Ok(raw) => match serde_json::from_str::<Config>(&raw) {
-                Ok(c) => (c, false),
+                Ok(c) => {
+                    mark_known_good(path);
+                    (c, false)
+                }
                 Err(e) => {
                     eprintln!(
                         "[config] !!! {} is not a valid config ({}); NOT overwriting it with defaults",
@@ -1213,17 +1735,19 @@ impl Config {
                     (c, kept)
                 }
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => match Self::load_from(&backup_path(path)) {
-                Ok(c) => {
-                    eprintln!(
-                        "[config] {} missing; restored settings from {}",
-                        path.display(),
-                        backup_path(path).display()
-                    );
-                    (c, true)
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match Self::load_from(&backup_path(path)) {
+                    Ok(c) => {
+                        eprintln!(
+                            "[config] {} missing; restored settings from {}",
+                            path.display(),
+                            backup_path(path).display()
+                        );
+                        (c, true)
+                    }
+                    Err(_) => (Self::default(), true),
                 }
-                Err(_) => (Self::default(), true),
-            },
+            }
             Err(e) => {
                 eprintln!(
                     "[config] !!! cannot read {} ({}); running with backup/default settings and NOT saving over it",
@@ -1254,7 +1778,11 @@ impl Config {
         }
         if persist {
             if let Err(e) = cfg.save_to(path) {
-                eprintln!("[config] could not persist config to {}: {}", path.display(), e);
+                eprintln!(
+                    "[config] could not persist config to {}: {}",
+                    path.display(),
+                    e
+                );
             }
         }
         cfg
@@ -1289,7 +1817,9 @@ impl Config {
                     }
                 }
                 l.category = crate::webfilter::WEB_CATEGORY.to_string();
-            } else if let Some((_, old_on)) = MOVED_TO_WEB_V131.iter().find(|(u, _)| same(u, &l.url)) {
+            } else if let Some((_, old_on)) =
+                MOVED_TO_WEB_V131.iter().find(|(u, _)| same(u, &l.url))
+            {
                 if l.enabled == *old_on {
                     if let Some(p) = defaults.iter().find(|p| same(&p.url, &l.url)) {
                         l.enabled = p.enabled;
@@ -1310,9 +1840,15 @@ impl Config {
                 }
             }
         }
-        const RETIRED_SCRIPTS: &[&str] = &["adguard-extra", "adguard-popup-blocker", "adguard-disable-amp"];
+        const RETIRED_SCRIPTS: &[&str] = &[
+            "adguard-extra",
+            "adguard-popup-blocker",
+            "adguard-disable-amp",
+        ];
         for us in &mut self.userscripts {
-            if RETIRED_SCRIPTS.contains(&us.id.as_str()) && us.source_url.contains("userscripts.adtidy.org/") {
+            if RETIRED_SCRIPTS.contains(&us.id.as_str())
+                && us.source_url.contains("userscripts.adtidy.org/")
+            {
                 us.enabled = false;
             }
         }
@@ -1352,8 +1888,14 @@ impl Config {
         // v1.0.103, which gets the old behaviour once (re-add missing presets).
         let first_run = self.known_preset_lists.is_empty();
         for (old, new) in MOVED {
-            if self.known_preset_lists.iter().any(|k| k.eq_ignore_ascii_case(old))
-                && !self.known_preset_lists.iter().any(|k| k.eq_ignore_ascii_case(new))
+            if self
+                .known_preset_lists
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(old))
+                && !self
+                    .known_preset_lists
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(new))
             {
                 self.known_preset_lists.push((*new).to_string());
                 changed = true;
@@ -1442,8 +1984,32 @@ impl Config {
         serde_json::from_str(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
+    /// Persist the config. Inside the daemon (a tokio runtime is running) this only takes a
+    /// snapshot and returns: the write, fsync and `.bak` rotation run on a background saver
+    /// thread, so a caller holding the config write lock never stalls DNS / HTTPS lookups on
+    /// disk I/O. Saves are coalesced and the newest snapshot always wins. Outside a runtime
+    /// (CLI, tests) the save is synchronous. A path whose saves are refused for this run
+    /// still returns the error at once.
     pub fn save(&self) -> io::Result<()> {
-        self.save_to(&config_path())
+        // Every change to the live config is saved: the WebUI sees the new revision and
+        // reads the full config again only then (even when this save is refused).
+        bump_config_rev();
+        let path = config_path();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            if let Some(reason) = config_save_blocked(&path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "saving {} is disabled for this run: {}",
+                        path.display(),
+                        reason
+                    ),
+                ));
+            }
+            queue_background_save(path, self.clone());
+            return Ok(());
+        }
+        self.save_to(&path)
     }
 
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
@@ -1454,7 +2020,11 @@ impl Config {
         if let Some(reason) = config_save_blocked(path) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("saving {} is disabled for this run: {}", path.display(), reason),
+                format!(
+                    "saving {} is disabled for this run: {}",
+                    path.display(),
+                    reason
+                ),
             ));
         }
         if let Some(parent) = path.parent() {
@@ -1489,6 +2059,8 @@ impl Config {
             return Err(e);
         }
         fsync_parent_dir(path);
+        mark_known_good(path);
+        config_saved_tx().send_modify(|g| *g = g.wrapping_add(1));
         Ok(())
     }
 
@@ -1513,7 +2085,7 @@ impl Config {
         let mut current = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
         if let (Some(curr_obj), Some(patch_obj)) = (current.as_object_mut(), patch.as_object()) {
             for (k, v) in patch_obj {
-                if k == "proxy" || k == "tuning" {
+                if k == "proxy" || k == "tuning" || k == "trusted_wifi" {
                     if let (Some(curr_sub), Some(patch_sub)) = (
                         curr_obj.get_mut(k).and_then(|x| x.as_object_mut()),
                         v.as_object(),
@@ -1544,7 +2116,12 @@ impl Config {
         if let Some(v) = patch.get("webui_idle_minutes") {
             match v.as_u64() {
                 Some(m) if WEBUI_IDLE_CHOICES.iter().any(|&x| x as u64 == m) => {}
-                _ => return Err(format!("webui_idle_minutes must be one of {:?}", WEBUI_IDLE_CHOICES)),
+                _ => {
+                    return Err(format!(
+                        "webui_idle_minutes must be one of {:?}",
+                        WEBUI_IDLE_CHOICES
+                    ))
+                }
             }
         }
         if let Some(v) = patch.get("list_update_time") {
@@ -1557,12 +2134,144 @@ impl Config {
             let n = match (v.as_u64(), v.as_i64()) {
                 (Some(n), _) => n,
                 (None, Some(_)) => 0,
-                _ => return Err("list_download_concurrency must be a whole number from 1 to 10".to_string()),
+                _ => {
+                    return Err(
+                        "list_download_concurrency must be a whole number from 1 to 10".to_string(),
+                    )
+                }
             };
-            current["list_download_concurrency"] = serde_json::json!(clamp_list_download_concurrency(n));
+            current["list_download_concurrency"] =
+                serde_json::json!(clamp_list_download_concurrency(n));
+        }
+        if let Some(v) = patch.get("block_ip4") {
+            let t = v.as_str().ok_or("block_ip4 must be text")?.trim();
+            if !t.is_empty() && t.parse::<std::net::Ipv4Addr>().is_err() {
+                return Err("Block IPv4 address is not a valid IPv4 address".to_string());
+            }
+            current["block_ip4"] = serde_json::json!(t);
+        }
+        if let Some(v) = patch.get("block_ip6") {
+            let t = v.as_str().ok_or("block_ip6 must be text")?.trim();
+            if !t.is_empty() && t.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err("Block IPv6 address is not a valid IPv6 address".to_string());
+            }
+            current["block_ip6"] = serde_json::json!(t);
+        }
+        if let Some(v) = patch.get("bootstrap_dns") {
+            let list = v.as_str().and_then(parse_dns_server_list).ok_or(
+                "Bootstrap DNS must be IP addresses (optionally with :port), separated by commas",
+            )?;
+            current["bootstrap_dns"] = serde_json::json!(list.join(", "));
+        }
+        for (key, range) in [
+            ("html_buffer_mb", crate::tuning::HTML_MB_RANGE),
+            ("us_parallel_requests", crate::tuning::US_PARALLEL_RANGE),
+            ("max_filtered_conns", crate::tuning::FILTER_CONNS_RANGE),
+            ("watchdog_checks", crate::tuning::WATCHDOG_CHECKS_RANGE),
+        ] {
+            if let Some(v) = patch.get(key) {
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| format!("{} must be a whole number", key))?;
+                let n = (n.min(u32::MAX as u64) as u32).clamp(range.0, range.1);
+                current[key] = serde_json::json!(n);
+            }
+        }
+        if let Some(v) = patch.get("blocked_ttl") {
+            let n = v
+                .as_u64()
+                .ok_or("blocked_ttl must be a whole number of seconds")?;
+            current["blocked_ttl"] = serde_json::json!(n.min(86_400));
+        }
+        if let Some(v) = patch.get("fallback_domains") {
+            let arr = v.as_array().ok_or("fallback_domains must be a list")?;
+            let mut out: Vec<String> = Vec::new();
+            for d in arr {
+                let s = d.as_str().unwrap_or("");
+                let n = normalize_domain_entry(s).ok_or_else(|| format!("Not a domain: {}", s))?;
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+            current["fallback_domains"] = serde_json::json!(out);
+        }
+        if let Some(v) = patch.get("https_skip_domains") {
+            // One domain per entry; an older "a.com, b.com" entry is split into its domains.
+            let arr = v.as_array().ok_or("https_skip_domains must be a list")?;
+            let mut out: Vec<String> = Vec::new();
+            for d in arr {
+                let s = d.as_str().unwrap_or("");
+                for part in s.split(|c: char| c == ',' || c.is_whitespace()) {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let n = normalize_domain_entry(part)
+                        .ok_or_else(|| format!("Not a domain: {}", part))?;
+                    if !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+            }
+            current["https_skip_domains"] = serde_json::json!(out);
+        }
+        if let Some(v) = patch.get("never_filter_ranges") {
+            let arr = v.as_array().ok_or("never_filter_ranges must be a list")?;
+            let mut out: Vec<String> = Vec::new();
+            for r in arr {
+                let s = r.as_str().unwrap_or("");
+                let n = normalize_cidr(s).ok_or_else(|| format!("Not an IP range: {}", s))?;
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+            current["never_filter_ranges"] = serde_json::json!(out);
+        }
+        if let Some(v) = patch.get("https_extra_ports") {
+            let arr = v.as_array().ok_or("https_extra_ports must be a list")?;
+            let mut out: Vec<u16> = Vec::new();
+            for p in arr {
+                let n = p
+                    .as_u64()
+                    .filter(|n| (1..=65_535).contains(n))
+                    .ok_or("Ports are whole numbers from 1 to 65535")?
+                    as u16;
+                if RESERVED_EXTRA_PORTS.contains(&n) {
+                    return Err(format!("Port {} is already handled", n));
+                }
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+            if out.len() > 16 {
+                return Err("At most 16 extra ports".to_string());
+            }
+            out.sort_unstable();
+            current["https_extra_ports"] = serde_json::json!(out);
+        }
+        if let Some(v) = patch.get("trusted_wifi") {
+            let obj = v.as_object().ok_or("trusted_wifi must be an object")?;
+            if let Some(list) = obj.get("ssids") {
+                let arr = list.as_array().ok_or("trusted_wifi.ssids must be a list")?;
+                current["trusted_wifi"]["ssids"] =
+                    serde_json::json!(crate::trusted_wifi::sanitize_ssids(arr)?);
+            }
+            // Saved access points: valid BSSIDs only, and only for networks still in the list
+            // (removing a network forgets its access points).
+            let ssids: Vec<String> = current["trusted_wifi"]["ssids"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let aps =
+                crate::trusted_wifi::sanitize_bssids(&current["trusted_wifi"]["bssids"], &ssids)?;
+            current["trusted_wifi"]["bssids"] = serde_json::json!(aps);
         }
         let mut updated: Config = serde_json::from_value(current).map_err(|e| e.to_string())?;
         updated.tuning.clamp_bounds();
+        updated.focus_mode.sanitize();
         updated.dns_block_mode = normalize_dns_block_mode(&updated.dns_block_mode);
         updated.update_channel = normalize_update_channel(&updated.update_channel);
         updated.normalize_list_update();
@@ -1585,8 +2294,11 @@ impl Config {
         Ok(())
     }
 
-    /// Reset DNS, cache, protection toggles, privacy shield, anti-adblock, and tuning
-    /// to optimal defaults while optionally preserving saved VPN profiles and filter metadata.
+    /// Reset every option (DNS, cache, protection toggles, privacy shield, anti-adblock,
+    /// tuning, list schedule, ...) to optimal defaults. The user's own data is kept: custom
+    /// rules, added filter lists, userscripts, firewall rules, Focus, Trusted Wi-Fi, the
+    /// HTTPS bypass and SNI lists and excluded apps. Saved VPN profiles are kept when
+    /// `keep_profiles` is set.
     pub fn reset_to_defaults(&mut self, keep_profiles: bool) {
         let old_lists = self.filter_lists.clone();
         let old_profiles = self.proxy_profiles.clone();
@@ -1612,6 +2324,29 @@ impl Config {
                 item.rule_count = prev.rule_count;
             }
         }
+        // Lists the user added stay (with their on/off state); built-in lists go back to
+        // their default state.
+        let added: Vec<FilterList> = old_lists
+            .iter()
+            .filter(|l| {
+                !fresh
+                    .filter_lists
+                    .iter()
+                    .any(|d| d.url.trim().eq_ignore_ascii_case(l.url.trim()))
+            })
+            .cloned()
+            .collect();
+        fresh.filter_lists.extend(added);
+        fresh.custom_block = std::mem::take(&mut self.custom_block);
+        fresh.custom_allow = std::mem::take(&mut self.custom_allow);
+        fresh.userscripts = std::mem::take(&mut self.userscripts);
+        fresh.firewall_rules = std::mem::take(&mut self.firewall_rules);
+        fresh.focus_mode = std::mem::take(&mut self.focus_mode);
+        fresh.trusted_wifi = self.trusted_wifi.clone();
+        fresh.https_skip_domains = std::mem::take(&mut self.https_skip_domains);
+        fresh.sni_spoof_rules = std::mem::take(&mut self.sni_spoof_rules);
+        fresh.sni_proxy_rules = std::mem::take(&mut self.sni_proxy_rules);
+        fresh.excluded_uids = std::mem::take(&mut self.excluded_uids);
         if keep_profiles {
             fresh.proxy_profiles = old_profiles;
             fresh.active_proxy_id = old_active_id;
@@ -1628,8 +2363,17 @@ impl Config {
             return Vec::new();
         }
         let found = discover_default_browser_uids();
-        if found.is_empty() {
-            return found;
+        self.apply_discovered_browser_uids(found)
+    }
+
+    /// Same as `auto_populate_browser_uids`, with the browsers already looked up (that lookup
+    /// runs `cmd package` / `pm` for seconds, so callers holding the config lock do it first).
+    pub fn apply_discovered_browser_uids(
+        &mut self,
+        found: Vec<(String, u32)>,
+    ) -> Vec<(String, u32)> {
+        if !self.https_uids.is_empty() || self.https_uids_customized || found.is_empty() {
+            return Vec::new();
         }
         self.https_uids = found.iter().map(|(_, uid)| *uid).collect();
         self.https_mitm_enabled = true;
@@ -1720,6 +2464,26 @@ pub fn discover_default_browser_uids() -> Vec<(String, u32)> {
         }
     }
 
+    // Only apps that are browsers (APP_BROWSER), not every app that takes https links
+    // (download managers, link interceptors): those often pin certificates and would break
+    // under HTTPS filtering. Old ROMs without the category keep the VIEW result.
+    let mut cat = std::process::Command::new("cmd");
+    cat.args([
+        "package",
+        "query-activities",
+        "--brief",
+        "-a",
+        "android.intent.action.MAIN",
+        "-c",
+        "android.intent.category.APP_BROWSER",
+    ]);
+    if let Ok(out) = crate::proc_run::blocking_output(cat, crate::proc_run::TOOL_TIMEOUT, true) {
+        if out.status.success() {
+            let browsers = parse_activity_packages(&String::from_utf8_lossy(&out.stdout));
+            query_pkgs = only_browsers(query_pkgs, &browsers);
+        }
+    }
+
     let mut pm = std::process::Command::new("pm");
     pm.args(["list", "packages", "-U"]);
     let pm_out = match crate::proc_run::blocking_output(pm, crate::proc_run::TOOL_TIMEOUT, true) {
@@ -1728,6 +2492,26 @@ pub fn discover_default_browser_uids() -> Vec<(String, u32)> {
     };
 
     match_browser_uids(&pm_out, &query_pkgs)
+}
+
+/// Package names from `cmd package query-activities --brief` output (`pkg/activity` lines).
+fn parse_activity_packages(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| l.trim().split_once('/').map(|(p, _)| p))
+        .filter(|p| !p.is_empty() && p.contains('.') && !p.contains(' '))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Keeps the https handlers that are also browsers; unchanged when the browser list is empty.
+fn only_browsers(handlers: Vec<String>, browsers: &[String]) -> Vec<String> {
+    if browsers.is_empty() {
+        return handlers;
+    }
+    handlers
+        .into_iter()
+        .filter(|p| browsers.iter().any(|b| b == p))
+        .collect()
 }
 
 fn is_gecko_browser_package(pkg: &str) -> bool {
@@ -1763,8 +2547,8 @@ fn match_browser_uids(pm_list_output: &str, extra_pkgs: &[String]) -> Vec<(Strin
             if is_gecko_browser_package(p) {
                 continue;
             }
-            let is_known = DEFAULT_BROWSER_PACKAGES.contains(&p)
-                || extra_pkgs.iter().any(|ep| ep == p);
+            let is_known =
+                DEFAULT_BROWSER_PACKAGES.contains(&p) || extra_pkgs.iter().any(|ep| ep == p);
             if is_known && seen_uids.insert(u) {
                 found.push((p.to_string(), u));
             }
@@ -1827,14 +2611,46 @@ pub fn update_module_prop_status_at(
     if !path.is_file() {
         return Ok(());
     }
-    let raw = std::fs::read_to_string(path)?;
     let desc_line = format_module_description(running, enabled, https_mitm, total_rules, rss_kb);
+    write_module_description_at(path, &desc_line)
+}
 
+/// Shown while the daemon restarts (update or service restart), instead of "Stopped".
+pub const STARTING_DESCRIPTION: &str =
+    "description=[🔄 Starting] Starting protection… | Ultra-lightweight Rust AdBlocker with WebUI";
+
+/// Marks the module card as starting (the old daemon exits during a restart or update).
+pub fn update_module_prop_starting() {
+    let _ = write_module_description_at(&module_prop_path(), STARTING_DESCRIPTION);
+    if std::env::var("IHATEADS_MODULE_PROP")
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true)
+    {
+        let upd_path = Path::new(DEFAULT_MODULES_UPDATE_PROP_PATH);
+        if upd_path.is_file() {
+            let _ = write_module_description_at(upd_path, STARTING_DESCRIPTION);
+        }
+    }
+}
+
+fn write_module_description_at(path: &Path, desc_line: &str) -> io::Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    // A live install is replacing module.prop right now: never write over it.
+    if path.parent().is_some_and(|d| d.join(".iha_stage").exists()) {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(path)?;
+    // Only write when the text changes (flash wear, module manager refreshes).
+    if raw.lines().any(|l| l == desc_line) {
+        return Ok(());
+    }
     let mut out = String::with_capacity(raw.len() + 64);
     let mut replaced = false;
     for line in raw.lines() {
         if line.starts_with("description=") {
-            out.push_str(&desc_line);
+            out.push_str(desc_line);
             out.push('\n');
             replaced = true;
         } else {
@@ -1843,16 +2659,23 @@ pub fn update_module_prop_status_at(
         }
     }
     if !replaced {
-        out.push_str(&desc_line);
+        out.push_str(desc_line);
         out.push('\n');
     }
 
     let tmp = path.with_extension("prop.tmp");
-    if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, path).is_ok() {
-        return Ok(());
+    if std::fs::write(&tmp, &out).is_ok() {
+        // Rename only if module.prop is still the file that was read (an update may have
+        // swapped it in the meantime; putting the old version= back would undo it).
+        if std::fs::read_to_string(path).ok().as_deref() == Some(raw.as_str())
+            && std::fs::rename(&tmp, path).is_ok()
+        {
+            return Ok(());
+        }
     }
+    // Never rewrite module.prop in place: on a full disk that can leave it empty.
     let _ = std::fs::remove_file(&tmp);
-    std::fs::write(path, out)
+    Ok(())
 }
 
 fn format_module_description(
@@ -1924,10 +2747,62 @@ pub fn read_tuning_status() -> TuningStatus {
 
 /// Apply safe kernel TCP/network sysctl tuning when running as root (`uid 0`).
 /// Silently skips unsupported sysctls without failing.
+/// Kernel settings the tuning (and service.sh) may change. Their values before the first change
+/// of this boot are saved to `SYSCTL_ORIG_FILE` (RAM only) so disabling or removing the module
+/// puts them back. Keep in sync with service.sh / supervise.sh / uninstall.sh.
+pub const TUNED_SYSCTLS: &[&str] = &[
+    "net/ipv4/tcp_congestion_control",
+    "net/ipv4/tcp_fastopen",
+    "net/ipv4/tcp_low_latency",
+    "net/ipv4/tcp_mtu_probing",
+    "net/ipv4/tcp_slow_start_after_idle",
+    "net/ipv4/tcp_timestamps",
+    "net/ipv4/tcp_sack",
+    "net/ipv4/tcp_window_scaling",
+    "net/ipv4/tcp_ecn",
+    "net/core/netdev_max_backlog",
+    "net/core/default_qdisc",
+];
+pub const SYSCTL_ORIG_FILE: &str = "/dev/.ihateads_sysctl.orig";
+
+/// `key=value` lines of the current values (unreadable keys left out).
+fn sysctl_snapshot(read: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    for k in TUNED_SYSCTLS {
+        if let Some(v) = read(k) {
+            let v = v.trim();
+            if !v.is_empty() && !v.contains('\n') {
+                out.push_str(&format!("{}={}\n", k, v));
+            }
+        }
+    }
+    out
+}
+
+/// Value of `key` in a saved snapshot.
+fn snapshot_value<'a>(snap: &'a str, key: &str) -> Option<&'a str> {
+    snap.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+}
+
+/// Save the original values once per boot (the file lives in /dev, a tmpfs).
+fn save_original_sysctls() -> String {
+    if let Ok(s) = std::fs::read_to_string(SYSCTL_ORIG_FILE) {
+        return s;
+    }
+    let snap = sysctl_snapshot(|k| std::fs::read_to_string(format!("/proc/sys/{}", k)).ok());
+    let tmp = format!("{}.tmp", SYSCTL_ORIG_FILE);
+    if std::fs::write(&tmp, &snap).is_ok() {
+        let _ = std::fs::rename(&tmp, SYSCTL_ORIG_FILE);
+    }
+    snap
+}
+
 pub fn apply_network_tuning(t: &TuningConfig) -> TuningStatus {
     if unsafe { libc::geteuid() } != 0 {
         return read_tuning_status();
     }
+    let orig = save_original_sysctls();
     let avail = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_congestion_control")
         .unwrap_or_default();
     let bbr_available = avail.split_whitespace().any(|w| w == "bbr");
@@ -1945,7 +2820,11 @@ pub fn apply_network_tuning(t: &TuningConfig) -> TuningStatus {
                     if dev.starts_with("rmnet_data") {
                         let mut tc = std::process::Command::new("tc");
                         tc.args(["qdisc", "replace", "dev", dev, "root", "pfifo_fast"]);
-                        let _ = crate::proc_run::blocking_output(tc, crate::proc_run::TOOL_TIMEOUT, false);
+                        let _ = crate::proc_run::blocking_output(
+                            tc,
+                            crate::proc_run::TOOL_TIMEOUT,
+                            false,
+                        );
                     }
                 }
             }
@@ -1954,8 +2833,9 @@ pub fn apply_network_tuning(t: &TuningConfig) -> TuningStatus {
 
     if t.tcp_bbr && bbr_available {
         let _ = std::fs::write("/proc/sys/net/ipv4/tcp_congestion_control", "bbr");
-    } else {
-        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_congestion_control", "cubic");
+    } else if let Some(cc) = snapshot_value(&orig, "net/ipv4/tcp_congestion_control") {
+        // Tuning off: the phone's own algorithm, never a forced one.
+        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_congestion_control", cc);
     }
 
     let _ = std::fs::write(
@@ -1979,17 +2859,21 @@ pub fn apply_network_tuning(t: &TuningConfig) -> TuningStatus {
     read_tuning_status()
 }
 
-
 // ---------------------------------------------------------------------------------------
 // Config durability helpers (code review 2026-12-12 filter #1)
 // ---------------------------------------------------------------------------------------
 
 /// Paths whose saves are refused for this run (with the reason), because the file on disk
 /// could not be read or preserved and overwriting it could lose the user's settings.
-static CONFIG_SAVE_BLOCKS: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+static CONFIG_SAVE_BLOCKS: std::sync::Mutex<Vec<(PathBuf, String)>> =
+    std::sync::Mutex::new(Vec::new());
 
 fn block_config_saves(path: &Path, reason: &str) {
-    eprintln!("[config] saves to {} disabled for this run: {}", path.display(), reason);
+    eprintln!(
+        "[config] saves to {} disabled for this run: {}",
+        path.display(),
+        reason
+    );
     if let Ok(mut v) = CONFIG_SAVE_BLOCKS.lock() {
         v.push((path.to_path_buf(), reason.to_string()));
     }
@@ -2052,11 +2936,18 @@ fn preserve_corrupt_config(path: &Path, raw: &str) -> bool {
     match res {
         Ok(()) => {
             fsync_parent_dir(&dest);
-            eprintln!("[config] kept a copy of the unparsable config at {}", dest.display());
+            eprintln!(
+                "[config] kept a copy of the unparsable config at {}",
+                dest.display()
+            );
             true
         }
         Err(e) => {
-            eprintln!("[config] could not keep a copy at {}: {}", dest.display(), e);
+            eprintln!(
+                "[config] could not keep a copy at {}: {}",
+                dest.display(),
+                e
+            );
             false
         }
     }
@@ -2072,7 +2963,10 @@ fn recover_config(path: &Path, raw: &str) -> (Config, String) {
                 if dropped.is_empty() {
                     "the original file".to_string()
                 } else {
-                    format!("the original file (dropped invalid: {})", dropped.join(", "))
+                    format!(
+                        "the original file (dropped invalid: {})",
+                        dropped.join(", ")
+                    )
                 },
             );
         }
@@ -2080,7 +2974,10 @@ fn recover_config(path: &Path, raw: &str) -> (Config, String) {
     if let Ok(cfg) = Config::load_from(&backup_path(path)) {
         return (cfg, backup_path(path).display().to_string());
     }
-    (Config::default(), "built-in defaults (no usable original or backup)".to_string())
+    (
+        Config::default(),
+        "built-in defaults (no usable original or backup)".to_string(),
+    )
 }
 
 /// Deserialize `value` key by key on top of the defaults, keeping every top-level key,
@@ -2113,7 +3010,10 @@ pub fn lenient_config_from_value(value: &serde_json::Value) -> Option<(Config, V
             base[k.as_str()] = Value::Array(kept);
             continue;
         }
-        if let (Some(sub), Some(base_sub)) = (v.as_object(), base.get(k.as_str()).and_then(|b| b.as_object()).cloned()) {
+        if let (Some(sub), Some(base_sub)) = (
+            v.as_object(),
+            base.get(k.as_str()).and_then(|b| b.as_object()).cloned(),
+        ) {
             let mut merged = base_sub;
             for (sk, sv) in sub {
                 let mut t = base.clone();
@@ -2135,28 +3035,69 @@ pub fn lenient_config_from_value(value: &serde_json::Value) -> Option<(Config, V
     Some((cfg, dropped))
 }
 
-/// Copy the current config (if it is a valid config) to `<path>.bak` before it is replaced.
-fn backup_current_config(path: &Path) {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+/// Identity of a file on disk: (device, inode, size, mtime seconds, mtime nanoseconds).
+type FileIdentity = (u64, u64, u64, i64, i64);
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+}
+
+/// Config files this run knows to be valid as they are on disk (it parsed or wrote them),
+/// so the `.bak` rotation can skip re-reading and re-parsing them.
+static KNOWN_GOOD: std::sync::Mutex<Vec<(PathBuf, FileIdentity)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn mark_known_good(path: &Path) {
+    let Some(id) = file_identity(path) else {
         return;
     };
-    if serde_json::from_str::<Config>(&raw).is_err() {
+    if let Ok(mut v) = KNOWN_GOOD.lock() {
+        v.retain(|(p, _)| p != path);
+        v.push((path.to_path_buf(), id));
+    }
+}
+
+fn is_known_good(path: &Path) -> bool {
+    let Some(id) = file_identity(path) else {
+        return false;
+    };
+    KNOWN_GOOD
+        .lock()
+        .map(|v| v.iter().any(|(p, i)| p == path && *i == id))
+        .unwrap_or(false)
+}
+
+/// Keep the current config (if it is a valid config) as `<path>.bak` before it is replaced.
+///
+/// The current file is never modified in place (saves replace it by rename), so the backup
+/// is a hard link to it: no data is copied and nothing new needs an fsync. When the file
+/// system refuses hard links it falls back to a plain copy. A file this run did not parse
+/// or write itself (changed behind our back) is parsed once first, so a broken file never
+/// replaces a good backup.
+fn backup_current_config(path: &Path) {
+    if !path.is_file() {
         return;
+    }
+    if !is_known_good(path) {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        if serde_json::from_str::<Config>(&raw).is_err() {
+            return;
+        }
     }
     let bak = backup_path(path);
     let mut os = bak.as_os_str().to_os_string();
     os.push(format!(".tmp.{}", std::process::id()));
     let tmp = PathBuf::from(os);
+    let _ = std::fs::remove_file(&tmp);
     let res = (|| -> io::Result<()> {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(raw.as_bytes())?;
-        f.sync_all()?;
+        if std::fs::hard_link(path, &tmp).is_err() {
+            std::fs::copy(path, &tmp)?;
+            std::fs::File::open(&tmp)?.sync_all()?;
+        }
         std::fs::rename(&tmp, &bak)
     })();
     if res.is_err() {
@@ -2164,10 +3105,125 @@ fn backup_current_config(path: &Path) {
     }
 }
 
+fn config_saved_tx() -> &'static tokio::sync::watch::Sender<u64> {
+    static TX: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+/// Changes after every config file written to disk: background loops (iptables sync,
+/// proxy watchdogs) wake on it instead of polling the config.
+pub fn config_saved_events() -> tokio::sync::watch::Receiver<u64> {
+    config_saved_tx().subscribe()
+}
+
+/// Pending background saves: the newest snapshot per path, and whether the saver runs.
+struct SaveQueue {
+    pending: Vec<(PathBuf, Box<Config>)>,
+    running: bool,
+    /// Bumped whenever a queued snapshot was written (or failed), for `flush_config_saves`.
+    done_seq: u64,
+    queued_seq: u64,
+}
+
+static SAVE_QUEUE: std::sync::Mutex<SaveQueue> = std::sync::Mutex::new(SaveQueue {
+    pending: Vec::new(),
+    running: false,
+    done_seq: 0,
+    queued_seq: 0,
+});
+static SAVE_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Queue `cfg` to be written to `path` off the async runtime. A newer snapshot for the
+/// same path replaces one that is still waiting, so the last change always wins.
+pub fn queue_background_save(path: PathBuf, cfg: Config) {
+    let mut q = SAVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    q.queued_seq += 1;
+    q.pending.retain(|(p, _)| p != &path);
+    q.pending.push((path, Box::new(cfg)));
+    if q.running {
+        return;
+    }
+    q.running = true;
+    drop(q);
+    let spawned = std::thread::Builder::new()
+        .name("config-save".into())
+        .spawn(run_background_saves);
+    if spawned.is_err() {
+        // No thread available: write inline rather than lose the change.
+        run_background_saves();
+    }
+}
+
+fn run_background_saves() {
+    loop {
+        let (job, seq) = {
+            let mut q = SAVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if q.pending.is_empty() {
+                q.running = false;
+                q.done_seq = q.queued_seq;
+                SAVE_DONE.notify_all();
+                return;
+            }
+            let job = q.pending.remove(0);
+            (job, q.queued_seq)
+        };
+        // A panic in one save must not leave `running` set forever (nothing would be saved
+        // again and every script start would wait 10 s).
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.1.save_to(&job.0))) {
+            Ok(Err(e)) => eprintln!("[config] could not save {}: {}", job.0.display(), e),
+            Err(_) => eprintln!("[config] save of {} panicked", job.0.display()),
+            Ok(Ok(())) => {}
+        }
+        let mut q = SAVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.pending.is_empty() {
+            q.done_seq = q.done_seq.max(seq);
+        }
+        SAVE_DONE.notify_all();
+    }
+}
+
+/// True while a queued config save has not reached the disk yet.
+pub fn saves_pending() -> bool {
+    let q = SAVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    q.running || q.done_seq < q.queued_seq
+}
+
+/// Async wait until the saves queued so far are on disk (at most 10 s). Helper scripts read
+/// `config.json`, so they run only after this.
+pub async fn wait_saves() {
+    if !saves_pending() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(|| flush_config_saves(std::time::Duration::from_secs(10)))
+        .await;
+}
+
+/// Wait (up to `timeout`) until every queued config save is on disk. Used on shutdown.
+pub fn flush_config_saves(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut q = SAVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let target = q.queued_seq;
+    while q.running || q.done_seq < target {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        q = match SAVE_DONE.wait_timeout(q, left) {
+            Ok((g, _)) => g,
+            Err(e) => e.into_inner().0,
+        };
+    }
+    true
+}
+
 /// fsync the directory holding `path` so a completed rename survives a power loss.
 pub fn fsync_parent_dir(path: &Path) {
     if let Some(parent) = path.parent() {
-        let dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
         if let Ok(d) = std::fs::File::open(dir) {
             let _ = d.sync_all();
         }
@@ -2176,7 +3232,164 @@ pub fn fsync_parent_dir(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn icon_key_is_kept_and_separate_from_the_token() {
+        let dir = std::env::temp_dir().join(format!("iha-iconkey-{}", std::process::id()));
+        let path = dir.join("icon_key");
+        let k = super::regenerate_webui_token(&path);
+        assert!(super::valid_token(&k));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), k);
+        std::fs::write(&path, "damaged").unwrap();
+        let k2 = super::regenerate_webui_token(&path);
+        assert_ne!(k, k2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webui_token_file_is_replaced_whole() {
+        let dir = std::env::temp_dir().join(format!("iha-token-{}", std::process::id()));
+        let path = dir.join("webui_token");
+        let t = super::regenerate_webui_token(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), t);
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["webui_token".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_real_browsers_are_auto_selected() {
+        let view = super::parse_activity_packages(
+            "    com.android.chrome/com.google.android.apps.chrome.IntentDispatcher\n    io.github.muntashirakon.AppManager/.intercept.ActivityInterceptor\n",
+        );
+        let browsers = super::parse_activity_packages(
+            "    com.android.chrome/com.google.android.apps.chrome.Main\n    org.mozilla.firefox/org.mozilla.fenix.IntentReceiverActivity\n",
+        );
+        assert_eq!(
+            super::only_browsers(view.clone(), &browsers),
+            vec!["com.android.chrome".to_string()]
+        );
+        assert_eq!(super::only_browsers(view.clone(), &[]), view);
+    }
+
+    #[test]
+    fn unknown_settings_from_a_newer_version_survive_a_save() {
+        let raw = r#"{"enabled":true,"future_feature":{"on":true,"n":3},"future_flag":false}"#;
+        let cfg: super::Config = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            cfg.extra.get("future_flag"),
+            Some(&serde_json::json!(false))
+        );
+        let out: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(out["future_feature"]["n"], serde_json::json!(3));
+        assert_eq!(out["enabled"], serde_json::json!(true));
+        // Known fields never end up in `extra`.
+        assert!(!cfg.extra.contains_key("enabled"));
+        let plain = serde_json::to_value(super::Config::default()).unwrap();
+        assert!(plain.get("extra").is_none());
+    }
+
+    #[test]
+    fn sysctl_snapshot_round_trip() {
+        let snap = super::sysctl_snapshot(|k| match k {
+            "net/ipv4/tcp_congestion_control" => Some("cubic\n".into()),
+            "net/ipv4/tcp_ecn" => Some("2".into()),
+            "net/ipv4/tcp_sack" => Some("".into()),
+            _ => None,
+        });
+        assert_eq!(
+            snap,
+            "net/ipv4/tcp_congestion_control=cubic\nnet/ipv4/tcp_ecn=2\n"
+        );
+        assert_eq!(super::snapshot_value(&snap, "net/ipv4/tcp_ecn"), Some("2"));
+        assert_eq!(
+            super::snapshot_value(&snap, "net/ipv4/tcp_congestion_control"),
+            Some("cubic")
+        );
+        assert_eq!(super::snapshot_value(&snap, "net/ipv4/tcp_sack"), None);
+        assert_eq!(super::snapshot_value(&snap, "net/ipv4/tcp"), None);
+    }
+
     use super::*;
+
+    #[test]
+    fn performance_limits_are_clamped() {
+        let mut c = Config::default();
+        assert_eq!(
+            (
+                c.html_buffer_mb,
+                c.max_filtered_conns,
+                c.us_parallel_requests,
+                c.watchdog_checks
+            ),
+            (64, 512, 6, 2)
+        );
+        c.merge_json(&serde_json::json!({
+            "html_buffer_mb": 1, "max_filtered_conns": 99999, "us_parallel_requests": 4, "watchdog_checks": 50
+        }))
+        .unwrap();
+        assert_eq!(
+            (
+                c.html_buffer_mb,
+                c.max_filtered_conns,
+                c.us_parallel_requests,
+                c.watchdog_checks
+            ),
+            (8, 2048, 4, 10)
+        );
+        assert!(c
+            .merge_json(&serde_json::json!({ "watchdog_checks": "x" }))
+            .is_err());
+    }
+
+    #[test]
+    fn advanced_settings_are_checked_and_normalized() {
+        let mut c = Config::default();
+        assert_eq!(
+            (c.blocked_ttl, c.local_names_to_network, c.validate_upstream),
+            (60, true, true)
+        );
+        c.merge_json(&serde_json::json!({
+            "blocked_ttl": 999999, "block_ip4": " 10.0.0.9 ", "block_ip6": "",
+            "bootstrap_dns": "9.9.9.9 , [2620:fe::fe]:53", "fallback_domains": ["*.Corp.Example.", "corp.example"],
+            "never_filter_ranges": ["10.8.0.0/16", "fd00::/8", "1.2.3.4"], "https_extra_ports": [8443, 8080, 8080]
+        })).unwrap();
+        assert_eq!(c.blocked_ttl, 86_400);
+        assert_eq!(c.block_ip4, "10.0.0.9");
+        assert_eq!(c.bootstrap_dns, "9.9.9.9, [2620:fe::fe]:53");
+        assert_eq!(c.fallback_domains, vec!["corp.example"]);
+        assert_eq!(
+            c.never_filter_ranges,
+            vec!["10.8.0.0/16", "fd00::/8", "1.2.3.4/32"]
+        );
+        assert_eq!(c.https_extra_ports, vec![8080, 8443]);
+        c.merge_json(&serde_json::json!({"https_skip_domains": ["MyBank.com, cdn.example.net", "mybank.com"]}))
+            .unwrap();
+        assert_eq!(c.https_skip_domains, vec!["mybank.com", "cdn.example.net"]);
+        for bad in [
+            serde_json::json!({"block_ip4": "::1"}),
+            serde_json::json!({"block_ip6": "1.2.3.4"}),
+            serde_json::json!({"bootstrap_dns": "dns.google"}),
+            serde_json::json!({"fallback_domains": ["bad name"]}),
+            serde_json::json!({"https_skip_domains": ["bank/example"]}),
+            serde_json::json!({"never_filter_ranges": ["10.0.0.0/33"]}),
+            serde_json::json!({"https_extra_ports": [443]}),
+            serde_json::json!({"https_extra_ports": [0]}),
+        ] {
+            let before = serde_json::to_string(&c).unwrap();
+            assert!(c.merge_json(&bad).is_err(), "{bad}");
+            assert_eq!(serde_json::to_string(&c).unwrap(), before);
+        }
+        // Old configs without the keys load with the defaults.
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            (old.blocked_ttl, old.local_names_to_network, old.block_ech),
+            (60, true, false)
+        );
+    }
 
     fn tmp_cfg_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -2222,7 +3435,11 @@ mod tests {
         let corrupt: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with("config.json.corrupt-"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.corrupt-")
+            })
             .collect();
         assert_eq!(corrupt.len(), 1);
         assert_eq!(std::fs::read_to_string(corrupt[0].path()).unwrap(), bad);
@@ -2274,19 +3491,128 @@ mod tests {
     }
 
     #[test]
+    fn module_prop_is_rewritten_only_when_text_changes() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tmp_cfg_dir("prop");
+        let path = dir.join("module.prop");
+        std::fs::write(&path, "id=ihateads\ndescription=old\n").unwrap();
+        // "Stopped" text has no live counters, so parallel tests cannot change it.
+        update_module_prop_status_at(&path, false, false, false, 0, 0).unwrap();
+        let ino = std::fs::metadata(&path).unwrap().ino();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("description=") && !text.contains("description=old"));
+        update_module_prop_status_at(&path, false, false, false, 0, 0).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().ino(),
+            ino,
+            "same text: not rewritten"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        update_module_prop_status_at(&path, true, true, false, 1234, 2048).unwrap();
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_save_is_flushed_and_rotates_backup() {
+        let dir = tmp_cfg_dir("bgsave");
+        let path = dir.join("config.json");
+        let first = Config {
+            custom_block: vec!["one.example".to_string()],
+            ..Config::default()
+        };
+        queue_background_save(path.clone(), first);
+        assert!(flush_config_saves(std::time::Duration::from_secs(10)));
+        assert!(!saves_pending());
+        let mut cfg = Config::load_from(&path).unwrap();
+        assert_eq!(cfg.custom_block, vec!["one.example".to_string()]);
+        // Several quick saves coalesce; the newest snapshot wins.
+        for i in 0..5 {
+            cfg.custom_block = vec![format!("n{}.example", i)];
+            queue_background_save(path.clone(), cfg.clone());
+        }
+        assert!(flush_config_saves(std::time::Duration::from_secs(10)));
+        assert_eq!(
+            Config::load_from(&path).unwrap().custom_block,
+            vec!["n4.example".to_string()]
+        );
+        // The backup is a valid earlier config.
+        assert!(Config::load_from(&backup_path(&path)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_never_takes_a_file_changed_behind_our_back() {
+        let dir = tmp_cfg_dir("bakguard");
+        let path = dir.join("config.json");
+        let mut cfg = Config {
+            custom_allow: vec!["first.example".to_string()],
+            ..Config::default()
+        };
+        cfg.save_to(&path).unwrap();
+        cfg.custom_allow = vec!["second.example".to_string()];
+        cfg.save_to(&path).unwrap();
+        assert_eq!(
+            Config::load_from(&backup_path(&path)).unwrap().custom_allow,
+            vec!["first.example".to_string()]
+        );
+        // Broken in place by something else: the next save must not back it up.
+        std::fs::write(&path, b"{ broken").unwrap();
+        cfg.custom_allow = vec!["third.example".to_string()];
+        cfg.save_to(&path).unwrap();
+        assert_eq!(
+            Config::load_from(&backup_path(&path)).unwrap().custom_allow,
+            vec!["first.example".to_string()]
+        );
+        // A good file written by this run is backed up without re-reading it, and the
+        // backup is not affected by later saves.
+        cfg.custom_allow = vec!["fourth.example".to_string()];
+        cfg.save_to(&path).unwrap();
+        assert_eq!(
+            Config::load_from(&backup_path(&path)).unwrap().custom_allow,
+            vec!["third.example".to_string()]
+        );
+        assert_eq!(
+            Config::load_from(&path).unwrap().custom_allow,
+            vec!["fourth.example".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_inside_runtime_does_not_block_and_wait_saves_flushes() {
+        let dir = tmp_cfg_dir("asyncsave");
+        let path = dir.join("config.json");
+        let cfg = Config {
+            custom_block: vec!["async.example".to_string()],
+            ..Config::default()
+        };
+        queue_background_save(path.clone(), cfg);
+        wait_saves().await;
+        assert!(!saves_pending());
+        assert_eq!(
+            Config::load_from(&path).unwrap().custom_block,
+            vec!["async.example".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_removed_presets_stay_removed() {
         // Review filter #14.
         let mut cfg = Config::default();
         assert!(cfg.merge_default_lists());
         let n = cfg.filter_lists.len();
-        cfg.filter_lists.retain(|l| l.name != "AdGuard DNS Filter" && l.name != "EasyList");
+        cfg.filter_lists
+            .retain(|l| l.name != "AdGuard DNS Filter" && l.name != "EasyList");
         assert!(!cfg.merge_default_lists());
         assert!(!cfg.merge_default_userscripts());
         assert_eq!(cfg.filter_lists.len(), n - 2);
         // A config from before the tombstones still gets missing presets once.
         let mut old = Config::default();
         old.known_preset_lists.clear();
-        old.filter_lists.retain(|l| l.name != "AdGuard DNS Filter" && l.name != "EasyList");
+        old.filter_lists
+            .retain(|l| l.name != "AdGuard DNS Filter" && l.name != "EasyList");
         assert!(old.merge_default_lists());
         assert_eq!(old.filter_lists.len(), n);
     }
@@ -2331,10 +3657,10 @@ mod tests {
         assert!(!adg[0].enabled);
 
         // New defaults (e.g. HaGeZi Multi Ultimate, the web filter lists) were added
-        assert!(cfg
-            .filter_lists
-            .iter()
-            .any(|l| l.url.contains("hagezi/dns-blocklists@latest/adblock/ultimate.txt") && l.enabled));
+        assert!(cfg.filter_lists.iter().any(|l| l
+            .url
+            .contains("hagezi/dns-blocklists@latest/adblock/ultimate.txt")
+            && l.enabled));
         for (url, on) in [
             ("uAssets/master/filters/filters.txt", true),
             ("uAssets/master/filters/quick-fixes.txt", false),
@@ -2345,19 +3671,49 @@ mod tests {
             ("brave-cookie-specific.txt", true),
             ("master/brave-unbreak.txt", true),
         ] {
-            let l = cfg.filter_lists.iter().find(|l| l.url.contains(url)).unwrap();
+            let l = cfg
+                .filter_lists
+                .iter()
+                .find(|l| l.url.contains(url))
+                .unwrap();
             assert_eq!((l.enabled, l.category.as_str()), (on, "web"), "{url}");
         }
-        assert!(!cfg.filter_lists.iter().any(|l| l.url.contains("filters/11_optimized.txt")));
+        assert!(!cfg
+            .filter_lists
+            .iter()
+            .any(|l| l.url.contains("filters/11_optimized.txt")));
     }
 
     #[test]
     fn v131_default_lists_match_the_old_defaults() {
-        let on: Vec<String> = default_filter_lists().into_iter().filter(|l| l.enabled).map(|l| l.name).collect();
-        for n in ["AdGuard DNS Filter", "HaGeZi Multi Ultimate", "HaGeZi Pop-Up Ads", "uBO Filters", "uBO Privacy", "Brave Unbreak"] {
+        let on: Vec<String> = default_filter_lists()
+            .into_iter()
+            .filter(|l| l.enabled)
+            .map(|l| l.name)
+            .collect();
+        for n in [
+            "AdGuard DNS Filter",
+            "HaGeZi Multi Ultimate",
+            "HaGeZi Pop-Up Ads",
+            "uBO Filters",
+            "uBO Privacy",
+            "Brave Unbreak",
+        ] {
             assert!(on.iter().any(|x| x == n), "{n} should be on");
         }
-        for n in ["HaGeZi Multi Normal", "HaGeZi Multi Pro", "OISD Small", "OISD Big", "StevenBlack Unified Hosts", "HaGeZi Pro++", "HaGeZi Light", "EasyList", "EasyPrivacy", "uBO Quick Fixes", "Brave Specific"] {
+        for n in [
+            "HaGeZi Multi Normal",
+            "HaGeZi Multi Pro",
+            "OISD Small",
+            "OISD Big",
+            "StevenBlack Unified Hosts",
+            "HaGeZi Pro++",
+            "HaGeZi Light",
+            "EasyList",
+            "EasyPrivacy",
+            "uBO Quick Fixes",
+            "Brave Specific",
+        ] {
             assert!(!on.iter().any(|x| x == n), "{n} should be off");
         }
     }
@@ -2406,9 +3762,17 @@ mod tests {
         };
         assert!(cfg.migrate_web_filters());
         assert!(!cfg.migrate_web_filters());
-        let get = |c: &Config, u: &str| c.filter_lists.iter().find(|l| l.url.contains(u)).map(|l| (l.enabled, l.category.clone()));
+        let get = |c: &Config, u: &str| {
+            c.filter_lists
+                .iter()
+                .find(|l| l.url.contains(u))
+                .map(|l| (l.enabled, l.category.clone()))
+        };
         assert_eq!(get(&cfg, "/2_optimized"), None);
-        assert_eq!(get(&cfg, "ublockorigin.github.io/uAssets/filters/quick-fixes"), None);
+        assert_eq!(
+            get(&cfg, "ublockorigin.github.io/uAssets/filters/quick-fixes"),
+            None
+        );
         assert_eq!(get(&cfg, "/14_optimized"), Some((false, "web".into())));
         assert_eq!(get(&cfg, "/4_optimized"), Some((true, "web".into())));
         assert_eq!(get(&cfg, "easylist.txt"), Some((false, "web".into())));
@@ -2417,11 +3781,26 @@ mod tests {
         assert_eq!(get(&cfg, "oisd"), Some((true, "dns".into())));
         assert_eq!(get(&cfg, "mine.txt"), Some((true, "custom".into())));
         // Former built-in script switched off (kept), the user's own script untouched.
-        assert!(!cfg.userscripts.iter().find(|u| u.id == "adguard-extra").unwrap().enabled);
-        assert!(cfg.userscripts.iter().find(|u| u.id == "yt-downloader").unwrap().enabled);
+        assert!(
+            !cfg.userscripts
+                .iter()
+                .find(|u| u.id == "adguard-extra")
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            cfg.userscripts
+                .iter()
+                .find(|u| u.id == "yt-downloader")
+                .unwrap()
+                .enabled
+        );
         // The web filter presets are offered next.
         assert!(cfg.merge_default_lists());
-        assert!(cfg.filter_lists.iter().any(|l| l.url.contains("uAssets/master/filters/quick-fixes.txt") && !l.enabled));
+        assert!(cfg
+            .filter_lists
+            .iter()
+            .any(|l| l.url.contains("uAssets/master/filters/quick-fixes.txt") && !l.enabled));
         // A fresh config needs no move.
         assert!(!Config::default().migrate_web_filters());
     }
@@ -2455,7 +3834,12 @@ mod tests {
         let mut cfg = Config::default();
         cfg.migrate_web_filters();
         cfg.merge_default_lists();
-        let mut on: Vec<&str> = cfg.filter_lists.iter().filter(|l| l.enabled).map(|l| l.name.as_str()).collect();
+        let mut on: Vec<&str> = cfg
+            .filter_lists
+            .iter()
+            .filter(|l| l.enabled)
+            .map(|l| l.name.as_str())
+            .collect();
         on.sort_unstable();
         assert_eq!(on, want);
     }
@@ -2471,20 +3855,32 @@ mod tests {
                 last_updated: 1,
                 rule_count: 1,
             }],
-            known_preset_lists: vec!["https://ublockorigin.github.io/uAssets/filters/filters.txt".to_string()],
+            known_preset_lists: vec![
+                "https://ublockorigin.github.io/uAssets/filters/filters.txt".to_string()
+            ],
             web_filters_migrated: false,
             ..Config::default()
         };
         assert!(cfg.migrate_web_filters());
         cfg.merge_default_lists();
-        for part in ["filters.txt", "filters-2020.txt", "filters-2026.txt", "filters-general.txt"] {
-            let u = format!("https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/{part}");
+        for part in [
+            "filters.txt",
+            "filters-2020.txt",
+            "filters-2026.txt",
+            "filters-general.txt",
+        ] {
+            let u = format!(
+                "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/{part}"
+            );
             let l: Vec<&FilterList> = cfg.filter_lists.iter().filter(|l| l.url == u).collect();
             assert_eq!(l.len(), 1, "{part}");
             assert!(!l[0].enabled, "{part} must stay off");
         }
         // Lists the user had not switched off still get their default.
-        assert!(cfg.filter_lists.iter().any(|l| l.url.ends_with("master/filters/privacy.txt") && l.enabled));
+        assert!(cfg
+            .filter_lists
+            .iter()
+            .any(|l| l.url.ends_with("master/filters/privacy.txt") && l.enabled));
     }
 
     #[test]
@@ -2505,12 +3901,18 @@ mod tests {
         old.as_object_mut().unwrap().remove("web_filters_migrated");
         cfg.merge_json(&old).unwrap();
         assert!(cfg.web_filters_migrated);
-        assert!(!cfg.filter_lists.iter().any(|l| l.url.contains("2_optimized")));
+        assert!(!cfg
+            .filter_lists
+            .iter()
+            .any(|l| l.url.contains("2_optimized")));
         // A normal WebUI save with the key present is not touched.
         let mut cfg2 = Config::default();
         let v = serde_json::to_value(&cfg2).unwrap();
         cfg2.merge_json(&v).unwrap();
-        assert_eq!(cfg2.filter_lists.len(), Config::default().filter_lists.len());
+        assert_eq!(
+            cfg2.filter_lists.len(),
+            Config::default().filter_lists.len()
+        );
     }
 
     #[test]
@@ -2571,6 +3973,12 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
             "description=[🟢 Running] DNS+HTTPS • 442k rules • 37MB RAM | Ultra-lightweight Rust AdBlocker with WebUI\n"
         ));
 
+        write_module_description_at(&tmp, STARTING_DESCRIPTION).unwrap();
+        let starting = std::fs::read_to_string(&tmp).unwrap();
+        assert!(starting.contains("versionCode=110\n"));
+        assert!(starting.contains("description=[🔄 Starting]"));
+        assert!(!starting.contains("Stopped"));
+
         update_module_prop_status_at(&tmp, true, false, true, 442_220, 36_864).unwrap();
         let paused = std::fs::read_to_string(&tmp).unwrap();
         assert!(paused.contains(
@@ -2613,18 +4021,24 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
         assert_eq!(d.list_update_time, "");
         assert!(!d.list_update_wifi_only);
         // A pre-1.0.125 config without the keys loads with the defaults ...
-        let old: Config = serde_json::from_str(r#"{"enabled": true, "custom_block": ["a.example"]}"#).unwrap();
+        let old: Config =
+            serde_json::from_str(r#"{"enabled": true, "custom_block": ["a.example"]}"#).unwrap();
         assert_eq!(old.list_update_interval_hours, 24);
         assert_eq!(old.list_update_time, "");
         assert!(!old.list_update_wifi_only);
         // ... and load_or_recover writes them back, normalising bad hand edits.
         let dir = tmp_cfg_dir("lsched");
         let path = dir.join("config.json");
-        std::fs::write(&path, r#"{"enabled": true, "list_update_interval_hours": 5, "list_update_time": "4:7"}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"enabled": true, "list_update_interval_hours": 5, "list_update_time": "4:7"}"#,
+        )
+        .unwrap();
         let loaded = Config::load_or_recover(&path);
         assert_eq!(loaded.list_update_interval_hours, 24);
         assert_eq!(loaded.list_update_time, "");
-        let disk: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(disk["list_update_interval_hours"], 24);
         assert_eq!(disk["list_update_wifi_only"], false);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2633,7 +4047,8 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
     #[test]
     fn list_download_concurrency_default_and_clamp() {
         assert_eq!(Config::default().list_download_concurrency, 3);
-        let old: Config = serde_json::from_str(r#"{"enabled": true, "custom_block": ["a.example"]}"#).unwrap();
+        let old: Config =
+            serde_json::from_str(r#"{"enabled": true, "custom_block": ["a.example"]}"#).unwrap();
         assert_eq!(old.list_download_concurrency, 3);
         assert_eq!(clamp_list_download_concurrency(0), 1);
         assert_eq!(clamp_list_download_concurrency(1), 1);
@@ -2642,18 +4057,29 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
         assert_eq!(clamp_list_download_concurrency(11), 10);
         assert_eq!(clamp_list_download_concurrency(u64::MAX), 10);
         let mut cfg = Config::default();
-        cfg.merge_json(&serde_json::json!({ "list_download_concurrency": 6 })).unwrap();
+        cfg.merge_json(&serde_json::json!({ "list_download_concurrency": 6 }))
+            .unwrap();
         assert_eq!(cfg.list_download_concurrency, 6);
-        cfg.merge_json(&serde_json::json!({ "list_download_concurrency": 50 })).unwrap();
+        cfg.merge_json(&serde_json::json!({ "list_download_concurrency": 50 }))
+            .unwrap();
         assert_eq!(cfg.list_download_concurrency, 10);
-        cfg.merge_json(&serde_json::json!({ "list_download_concurrency": 0 })).unwrap();
+        cfg.merge_json(&serde_json::json!({ "list_download_concurrency": 0 }))
+            .unwrap();
         assert_eq!(cfg.list_download_concurrency, 1);
-        cfg.merge_json(&serde_json::json!({ "list_download_concurrency": -4 })).unwrap();
+        cfg.merge_json(&serde_json::json!({ "list_download_concurrency": -4 }))
+            .unwrap();
         assert_eq!(cfg.list_download_concurrency, 1);
-        cfg.merge_json(&serde_json::json!({ "list_download_concurrency": 99_999_999_999u64 })).unwrap();
+        cfg.merge_json(&serde_json::json!({ "list_download_concurrency": 99_999_999_999u64 }))
+            .unwrap();
         assert_eq!(cfg.list_download_concurrency, 10);
-        for bad in [serde_json::json!("4"), serde_json::json!(2.5), serde_json::json!(null)] {
-            assert!(cfg.merge_json(&serde_json::json!({ "list_download_concurrency": bad })).is_err());
+        for bad in [
+            serde_json::json!("4"),
+            serde_json::json!(2.5),
+            serde_json::json!(null),
+        ] {
+            assert!(cfg
+                .merge_json(&serde_json::json!({ "list_download_concurrency": bad }))
+                .is_err());
         }
         assert_eq!(cfg.list_download_concurrency, 10);
         // A bad value on disk is brought back into range.
@@ -2670,7 +4096,9 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
         assert_eq!(parse_list_update_time("04:00"), Some(Some(240)));
         assert_eq!(parse_list_update_time("4:30"), Some(Some(270)));
         assert_eq!(parse_list_update_time("23:59"), Some(Some(1439)));
-        for bad in ["24:00", "12:60", "12", "1:2", "aa:bb", "-1:00", "12:00:00", "+1:00", "123:00"] {
+        for bad in [
+            "24:00", "12:60", "12", "1:2", "aa:bb", "-1:00", "12:00:00", "+1:00", "123:00",
+        ] {
             assert_eq!(parse_list_update_time(bad), None, "{bad}");
         }
         assert_eq!(normalize_list_update_time("4:30"), "04:30");
@@ -2689,7 +4117,10 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
         assert_eq!(cfg.list_update_interval_hours, 6);
         assert_eq!(cfg.list_update_time, "04:05");
         assert!(cfg.list_update_wifi_only);
-        cfg.merge_json(&serde_json::json!({ "list_update_interval_hours": 0, "list_update_time": "" })).unwrap();
+        cfg.merge_json(
+            &serde_json::json!({ "list_update_interval_hours": 0, "list_update_time": "" }),
+        )
+        .unwrap();
         assert_eq!(cfg.list_update_interval_hours, 0);
         assert_eq!(cfg.list_update_time, "");
         // Invalid values are refused and leave the config untouched.
@@ -2795,6 +4226,33 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
         assert!(!cfg.userscripts.iter().any(|u| u.id == "reddit-web-clean"));
         assert!(Config::default().anti_adblock_enabled);
         assert!(Config::default().collapse_empty_ads);
+        assert!(Config::default().cookie_auto_reject);
+        let mut c = Config::default();
+        c.merge_json(
+            &serde_json::json!({"focus_mode": {"uids": [10100, 99, 10100, 10200],
+            "sched_days": 255, "sched_start": 5000, "sched_end": 60, "until": u64::MAX}}),
+        )
+        .unwrap();
+        assert_eq!(c.focus_mode.uids, vec![10100, 10200]);
+        assert_eq!(
+            (
+                c.focus_mode.sched_days,
+                c.focus_mode.sched_start,
+                c.focus_mode.sched_end
+            ),
+            (127, 1439, 60)
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(c.focus_mode.until <= now + 86_400 + 5);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(
+            old.cookie_auto_reject,
+            "configs from before 1.0.147 get the default"
+        );
+        assert_eq!(old.focus_mode, FocusMode::default());
 
         let patch = serde_json::json!({
             "firewall_rules": [{ "uid": 10189, "block_wifi": true, "block_mobile": false }],
@@ -2811,11 +4269,14 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
         assert_eq!(cfg.proxy.vpn_include_uids, vec![10189]);
 
         assert_eq!(cfg.dns_block_mode, "null_ip");
-        cfg.merge_json(&serde_json::json!({ "dns_block_mode": "NXDOMAIN" })).unwrap();
+        cfg.merge_json(&serde_json::json!({ "dns_block_mode": "NXDOMAIN" }))
+            .unwrap();
         assert_eq!(cfg.dns_block_mode, "nxdomain");
-        cfg.merge_json(&serde_json::json!({ "dns_block_mode": "invalid" })).unwrap();
+        cfg.merge_json(&serde_json::json!({ "dns_block_mode": "invalid" }))
+            .unwrap();
         assert_eq!(cfg.dns_block_mode, "null_ip");
-        cfg.merge_json(&serde_json::json!({ "dns_block_mode": "nodata" })).unwrap();
+        cfg.merge_json(&serde_json::json!({ "dns_block_mode": "nodata" }))
+            .unwrap();
         assert_eq!(cfg.dns_block_mode, "nodata");
         cfg.reset_to_defaults(true);
         assert_eq!(cfg.dns_block_mode, "null_ip");
@@ -2844,7 +4305,8 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
     #[test]
     fn test_system_ca_trust_defaults_on_for_existing_configs() {
         // A config written before #17 has no key: existing users keep CA injection + MITM.
-        let cfg: Config = serde_json::from_str(r#"{"enabled": true, "https_mitm_enabled": true}"#).unwrap();
+        let cfg: Config =
+            serde_json::from_str(r#"{"enabled": true, "https_mitm_enabled": true}"#).unwrap();
         assert!(cfg.system_ca_trust);
         assert!(cfg.https_mitm_effective());
         assert!(Config::default().system_ca_trust);
@@ -2858,14 +4320,22 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
             https_mitm_enabled: true,
             ..Config::default()
         };
-        cfg.merge_json(&serde_json::json!({ "system_ca_trust": false })).unwrap();
+        cfg.merge_json(&serde_json::json!({ "system_ca_trust": false }))
+            .unwrap();
         assert!(!cfg.system_ca_trust);
         assert!(!cfg.ca_trust_effective());
-        assert!(!cfg.https_mitm_effective(), "MITM must be off without a trusted CA");
-        assert!(cfg.https_mitm_enabled, "the user's MITM choice is kept for later");
+        assert!(
+            !cfg.https_mitm_effective(),
+            "MITM must be off without a trusted CA"
+        );
+        assert!(
+            cfg.https_mitm_enabled,
+            "the user's MITM choice is kept for later"
+        );
         // DNS / firewall settings are untouched.
         assert!(cfg.enabled);
-        cfg.merge_json(&serde_json::json!({ "system_ca_trust": true })).unwrap();
+        cfg.merge_json(&serde_json::json!({ "system_ca_trust": true }))
+            .unwrap();
         assert!(cfg.https_mitm_effective());
         cfg.https_mitm_enabled = false;
         assert!(!cfg.https_mitm_effective());
@@ -2893,14 +4363,19 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
     #[test]
     fn test_trust_user_certs_defaults_off_and_round_trips() {
         // Configs written before v1.0.127 have no key: user certificates stay untrusted.
-        let old: Config = serde_json::from_str(r#"{"enabled": true, "system_ca_trust": true}"#).unwrap();
+        let old: Config =
+            serde_json::from_str(r#"{"enabled": true, "system_ca_trust": true}"#).unwrap();
         assert!(!old.trust_user_certs);
         assert!(!Config::default().trust_user_certs);
         let mut cfg = Config::default();
-        cfg.merge_json(&serde_json::json!({ "trust_user_certs": true })).unwrap();
+        cfg.merge_json(&serde_json::json!({ "trust_user_certs": true }))
+            .unwrap();
         assert!(cfg.trust_user_certs);
         let raw = serde_json::to_string_pretty(&cfg).unwrap();
-        assert!(raw.contains("\"trust_user_certs\": true"), "top-level key for cacert.sh");
+        assert!(
+            raw.contains("\"trust_user_certs\": true"),
+            "top-level key for cacert.sh"
+        );
         let back: Config = serde_json::from_str(&raw).unwrap();
         assert!(back.trust_user_certs);
         // A reset keeps the choice either way.
@@ -2916,7 +4391,10 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
             ..Config::default()
         };
         cfg.reset_to_defaults(true);
-        assert!(!cfg.system_ca_trust, "reset must not silently re-install the CA");
+        assert!(
+            !cfg.system_ca_trust,
+            "reset must not silently re-install the CA"
+        );
         assert!(cfg.https_mitm_enabled);
         assert!(!cfg.https_mitm_effective());
     }
@@ -2924,23 +4402,68 @@ description=[⚡ Ready] Ultra-lightweight Rust DNS + HTTPS AdBlocker with WebUI
     #[test]
     fn test_sni_block_defaults_off_and_round_trips() {
         // Configs written before the setting existed: off, default port.
-        let old: Config = serde_json::from_str(r#"{"enabled": true, "block_doh_bypass": true}"#).unwrap();
+        let old: Config =
+            serde_json::from_str(r#"{"enabled": true, "block_doh_bypass": true}"#).unwrap();
         assert!(!old.sni_block);
         assert_eq!(old.sni_block_port, 15356);
         assert!(!Config::default().sni_block);
         let mut cfg = Config::default();
-        cfg.merge_json(&serde_json::json!({ "sni_block": true })).unwrap();
+        cfg.merge_json(&serde_json::json!({ "sni_block": true }))
+            .unwrap();
         assert!(cfg.sni_block);
         let raw = serde_json::to_string_pretty(&cfg).unwrap();
-        assert!(raw.contains("\"sni_block\": true"), "top-level key for iptables.sh");
+        assert!(
+            raw.contains("\"sni_block\": true"),
+            "top-level key for iptables.sh"
+        );
         assert!(raw.contains("\"sni_block_port\": 15356"));
         let back: Config = serde_json::from_str(&raw).unwrap();
         assert!(back.sni_block);
         // Port 0 would leave the listener on a random port: refused back to the default.
-        cfg.merge_json(&serde_json::json!({ "sni_block_port": 0 })).unwrap();
+        cfg.merge_json(&serde_json::json!({ "sni_block_port": 0 }))
+            .unwrap();
         assert_eq!(cfg.sni_block_port, 15356);
         // A settings reset turns it off like the other opt-in protection switches.
         cfg.reset_to_defaults(true);
         assert!(!cfg.sni_block);
+    }
+
+    #[test]
+    fn test_reset_keeps_user_data() {
+        let mut cfg = Config::default();
+        let defaults = cfg.filter_lists.len();
+        cfg.custom_block.push("ads.example.com".to_string());
+        cfg.custom_allow.push("ok.example.com".to_string());
+        cfg.excluded_uids.push(10123);
+        cfg.https_skip_domains.push("bank.example".to_string());
+        cfg.filter_lists.push(FilterList {
+            name: "Mine".to_string(),
+            url: "https://example.com/mine.txt".to_string(),
+            enabled: false,
+            category: "custom".to_string(),
+            last_updated: 0,
+            rule_count: 0,
+        });
+        cfg.cache_size = 1024;
+        cfg.reset_to_defaults(true);
+        assert_eq!(cfg.cache_size, 4096);
+        assert_eq!(cfg.custom_block, vec!["ads.example.com".to_string()]);
+        assert_eq!(cfg.custom_allow, vec!["ok.example.com".to_string()]);
+        assert_eq!(cfg.excluded_uids, vec![10123]);
+        assert_eq!(cfg.https_skip_domains, vec!["bank.example".to_string()]);
+        assert_eq!(cfg.filter_lists.len(), defaults + 1);
+        assert!(!cfg.filter_lists.last().unwrap().enabled);
+    }
+}
+
+#[cfg(test)]
+mod config_rev_tests {
+    #[test]
+    fn config_rev_moves_on_every_bump_and_starts_at_start_time() {
+        let a = super::config_rev();
+        assert!(a > 1_600_000_000_000, "starts at the start time in ms");
+        super::bump_config_rev();
+        let b = super::config_rev();
+        assert!(b > a);
     }
 }

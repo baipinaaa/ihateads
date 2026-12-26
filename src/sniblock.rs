@@ -35,7 +35,6 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 /// How long to wait for the app's first bytes. TLS and HTTP clients speak first and send at
@@ -49,6 +48,8 @@ const HTTP_HEAD_MAX: usize = 8 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Per-direction copy buffer. Small on purpose: many app connections stay open and idle.
 const SPLICE_BUF: usize = 16 * 1024;
+/// First peek size; enough for a typical ClientHello or HTTP request head.
+const FIRST_PEEK: usize = 2048;
 /// After one direction closed, the other may stay quiet this long before both are closed.
 const HALF_CLOSE_GRACE: Duration = Duration::from_secs(120);
 /// Connections handled at once; above it new ones are reset instead of stalling `accept`.
@@ -104,21 +105,40 @@ pub(crate) fn needs_more(head: &[u8]) -> bool {
     }
     // The first bytes of a request line ("GE", "POS"): wait for the method to complete.
     const METHODS: &[&[u8]] = &[
-        b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"CONNECT ",
+        b"GET ",
+        b"POST ",
+        b"HEAD ",
+        b"PUT ",
+        b"DELETE ",
+        b"OPTIONS ",
+        b"PATCH ",
+        b"CONNECT ",
         b"TRACE ",
     ];
-    !head.is_empty() && METHODS.iter().any(|m| head.len() < m.len() && m.starts_with(head))
+    !head.is_empty()
+        && METHODS
+            .iter()
+            .any(|m| head.len() < m.len() && m.starts_with(head))
 }
 
 /// The SNI / Host decision, with the same rules as a DNS lookup of `host` by app `uid`.
-pub(crate) fn verdict(cfg: &Config, filter: &FilterEngine, host: &str, uid: Option<u32>) -> Verdict {
+pub(crate) fn verdict(
+    cfg: &Config,
+    filter: &FilterEngine,
+    host: &str,
+    uid: Option<u32>,
+) -> Verdict {
     if !cfg.enabled || !cfg.sni_block {
         return Verdict::Pass;
     }
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty()
         || host.parse::<IpAddr>().is_ok()
-        || host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok()
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok()
     {
         return Verdict::Pass;
     }
@@ -139,7 +159,7 @@ pub(crate) fn verdict(cfg: &Config, filter: &FilterEngine, host: &str, uid: Opti
         if cfg
             .firewall_rules
             .iter()
-            .any(|r| r.uid % 100_000 == app && (r.block_wifi || r.block_mobile))
+            .any(|r| r.uid % 100_000 == app && r.blocks_any())
         {
             return Verdict::Pass;
         }
@@ -192,7 +212,10 @@ pub async fn run_sni_block(config: SharedConfig, filter: Arc<FilterEngine>, stat
             Err(e) => {
                 // Port taken: no listener means no redirect (fail open). Retry quietly.
                 if !logged {
-                    eprintln!("[sniblock] cannot listen on {}: {} (retrying every 60 s)", v4_addr, e);
+                    eprintln!(
+                        "[sniblock] cannot listen on {}: {} (retrying every 60 s)",
+                        v4_addr, e
+                    );
                     logged = true;
                 }
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -239,7 +262,10 @@ async fn accept_loop(
         let Ok(permit) = sem.clone().try_acquire_owned() else {
             over_cap += 1;
             if over_cap == 1 || over_cap.is_multiple_of(1000) {
-                eprintln!("[sniblock] {} connections open; resetting new ones (x{})", MAX_CONNS, over_cap);
+                eprintln!(
+                    "[sniblock] {} connections open; resetting new ones (x{})",
+                    MAX_CONNS, over_cap
+                );
             }
             reset_now(stream);
             continue;
@@ -253,13 +279,16 @@ async fn accept_loop(
 }
 
 /// Closes `stream` with a TCP RST (`SO_LINGER` on, 0 s) instead of a FIN.
-fn reset_now(stream: TcpStream) {
+pub(crate) fn reset_now(stream: TcpStream) {
     set_zero_linger(stream.as_raw_fd());
     drop(stream);
 }
 
 fn set_zero_linger(fd: RawFd) {
-    let lg = libc::linger { l_onoff: 1, l_linger: 0 };
+    let lg = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
     // SAFETY: `fd` is a live socket owned by the caller; `lg` outlives the call and the length
     // matches its type. Failure only means a FIN instead of a RST.
     unsafe {
@@ -305,12 +334,20 @@ enum FirstBytes {
 /// Peeks (without consuming) the app's first bytes, waiting briefly for the rest of a
 /// ClientHello or HTTP request head that arrives in several segments.
 async fn peek_first(client: &TcpStream) -> FirstBytes {
-    let mut buf = vec![0u8; crate::https::PEEK_MAX];
+    // Most first segments fit a small buffer; grow to the full size only for a large or
+    // multi-segment ClientHello.
+    let mut buf = vec![0u8; FIRST_PEEK];
     let mut n = match tokio::time::timeout(FIRST_DATA_WAIT, client.peek(&mut buf)).await {
         Err(_) => return FirstBytes::Silent,
         Ok(Err(_)) | Ok(Ok(0)) => return FirstBytes::Closed,
         Ok(Ok(n)) => n,
     };
+    if n == buf.len() || needs_more(&buf[..n]) {
+        buf.resize(crate::https::PEEK_MAX, 0);
+        if let Ok(Ok(m)) = tokio::time::timeout(FIRST_DATA_WAIT, client.peek(&mut buf)).await {
+            n = n.max(m);
+        }
+    }
     let deadline = tokio::time::Instant::now() + HELLO_WAIT;
     while needs_more(&buf[..n]) && tokio::time::Instant::now() < deadline {
         // `peek` returns at once while any data is queued, so pace the re-checks.
@@ -377,21 +414,12 @@ async fn connect_as_app(dst: SocketAddr, uid: Option<u32>) -> std::io::Result<Tc
     };
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, sock.connect(dst))
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream connect timeout"))??;
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream connect timeout")
+        })??;
     let _ = stream.set_nodelay(true);
     set_upstream_keepalive(stream.as_raw_fd());
     Ok(stream)
-}
-
-/// UID of the app socket on the other end of an accepted connection. Android apps often use
-/// dual-stack (`AF_INET6`) sockets for IPv4 connections, listed in `/proc/net/tcp6` with a
-/// v4-mapped address, so an IPv4 peer is looked up in both tables.
-fn app_uid(peer: SocketAddr) -> Option<u32> {
-    let peer = match peer.ip() {
-        IpAddr::V4(v4) => SocketAddr::new(IpAddr::V6(v4.to_ipv6_mapped()), peer.port()),
-        IpAddr::V6(_) => peer,
-    };
-    crate::https::lookup_local_tcp_uid(peer)
 }
 
 async fn handle_conn(
@@ -412,13 +440,15 @@ async fn handle_conn(
         reset_now(client);
         return;
     }
-    let head = match peek_first(&client).await {
+    // Only the name is kept: the peeked bytes are freed before the connection is spliced.
+    let host = match peek_first(&client).await {
         FirstBytes::Closed => return,
-        FirstBytes::Silent => Vec::new(),
-        FirstBytes::Data(b) => b,
+        FirstBytes::Silent => None,
+        FirstBytes::Data(head) => requested_name(&head),
     };
-    let uid = app_uid(peer);
-    if let Some(host) = requested_name(&head) {
+    // Exact 4-tuple: the app socket is `peer` -> `dst` (dual-stack sockets included).
+    let uid = crate::sockdiag::tcp_uid_async(peer, dst).await;
+    if let Some(host) = host {
         let v = {
             let cfg = config.read().await;
             verdict(&cfg, &filter, &host, uid)
@@ -446,25 +476,48 @@ fn ms_since(start: tokio::time::Instant) -> u64 {
     start.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
 
-async fn pump<R, W>(
-    r: &mut R,
-    w: &mut W,
+/// Copies `r` to `w` until `r` ends. The buffer exists only while data is flowing: an idle
+/// connection holds none.
+async fn pump(
+    r: &TcpStream,
+    w: &TcpStream,
     last: &AtomicU64,
     start: tokio::time::Instant,
-) -> std::io::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; SPLICE_BUF];
+) -> std::io::Result<()> {
+    use std::io::ErrorKind::WouldBlock;
+    let mut buf: Vec<u8> = Vec::new();
     loop {
-        let n = r.read(&mut buf).await?;
+        if buf.is_empty() {
+            r.readable().await?;
+            buf = vec![0u8; SPLICE_BUF];
+        }
+        let n = match r.try_read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == WouldBlock => {
+                // Drained: give the buffer back until the next data arrives.
+                buf = Vec::new();
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             // Pass the FIN on (half-close) and let the other direction finish.
-            let _ = w.shutdown().await;
+            // SAFETY: plain syscall on a socket this connection owns.
+            unsafe {
+                libc::shutdown(w.as_raw_fd(), libc::SHUT_WR);
+            }
             return Ok(());
         }
-        w.write_all(&buf[..n]).await?;
+        let mut off = 0;
+        while off < n {
+            w.writable().await?;
+            match w.try_write(&buf[off..n]) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(m) => off += m,
+                Err(e) if e.kind() == WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
         last.store(ms_since(start), Ordering::Relaxed);
     }
 }
@@ -473,16 +526,14 @@ where
 /// connection is open in both directions; an error on either side resets both (so the app
 /// sees a server reset as a reset); after one side closed, the other gets
 /// `HALF_CLOSE_GRACE` of inactivity.
-async fn splice(mut client: TcpStream, mut upstream: TcpStream) {
+async fn splice(client: TcpStream, upstream: TcpStream) {
     let (cfd, ufd) = (client.as_raw_fd(), upstream.as_raw_fd());
-    // Borrowed halves: unlike owned halves they send no FIN when dropped, so a reset below
-    // reaches the peer as a reset and not as an orderly close.
-    let (mut cr, mut cw) = client.split();
-    let (mut ur, mut uw) = upstream.split();
+    // Shared references send no FIN when dropped, so a reset below reaches the peer as a
+    // reset and not as an orderly close.
     let start = tokio::time::Instant::now();
     let last = AtomicU64::new(0);
-    let up = pump(&mut cr, &mut uw, &last, start);
-    let down = pump(&mut ur, &mut cw, &last, start);
+    let up = pump(&client, &upstream, &last, start);
+    let down = pump(&upstream, &client, &last, start);
     tokio::pin!(up);
     tokio::pin!(down);
     let first = tokio::select! {
@@ -528,6 +579,7 @@ async fn splice(mut client: TcpStream, mut upstream: TcpStream) {
 mod tests {
     use super::*;
     use crate::config::{AppRule, FirewallRule};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Minimal ClientHello carrying `host` as SNI (same layout as the https.rs test helper).
     fn client_hello(host: &str) -> Vec<u8> {
@@ -579,7 +631,10 @@ mod tests {
 
     #[test]
     fn requested_name_reads_sni_and_http_host() {
-        assert_eq!(requested_name(&client_hello("Ads.Example.NET")).as_deref(), Some("ads.example.net"));
+        assert_eq!(
+            requested_name(&client_hello("Ads.Example.NET")).as_deref(),
+            Some("ads.example.net")
+        );
         let http = b"GET /x HTTP/1.1\r\nHost: Ads.Example.net:8080\r\nAccept: */*\r\n\r\n";
         assert_eq!(requested_name(http).as_deref(), Some("ads.example.net"));
         assert_eq!(requested_name(b"SSH-2.0-OpenSSH_9.6\r\n"), None);
@@ -612,16 +667,37 @@ mod tests {
     fn verdict_blocks_list_names_and_respects_allowlist() {
         let cfg = base_cfg();
         let f = engine(&cfg);
-        assert_eq!(verdict(&cfg, &f, "ads.example.net", Some(10200)), Verdict::Block("sni_block"));
-        assert_eq!(verdict(&cfg, &f, "x.ads.example.net.", Some(10200)), Verdict::Block("sni_block"));
-        assert_eq!(verdict(&cfg, &f, "ADS.EXAMPLE.NET", None), Verdict::Block("sni_block"));
-        assert_eq!(verdict(&cfg, &f, "tracker.example.org", Some(10200)), Verdict::Block("sni_block"));
+        assert_eq!(
+            verdict(&cfg, &f, "ads.example.net", Some(10200)),
+            Verdict::Block("sni_block")
+        );
+        assert_eq!(
+            verdict(&cfg, &f, "x.ads.example.net.", Some(10200)),
+            Verdict::Block("sni_block")
+        );
+        assert_eq!(
+            verdict(&cfg, &f, "ADS.EXAMPLE.NET", None),
+            Verdict::Block("sni_block")
+        );
+        assert_eq!(
+            verdict(&cfg, &f, "tracker.example.org", Some(10200)),
+            Verdict::Block("sni_block")
+        );
         // The user's allowlist wins, as in DNS.
-        assert_eq!(verdict(&cfg, &f, "ok.tracker.example.org", Some(10200)), Verdict::Pass);
-        assert_eq!(verdict(&cfg, &f, "www.example.com", Some(10200)), Verdict::Pass);
+        assert_eq!(
+            verdict(&cfg, &f, "ok.tracker.example.org", Some(10200)),
+            Verdict::Pass
+        );
+        assert_eq!(
+            verdict(&cfg, &f, "www.example.com", Some(10200)),
+            Verdict::Pass
+        );
         // IP literals and empty names are never "blocked names".
         assert_eq!(verdict(&cfg, &f, "203.0.113.9", Some(10200)), Verdict::Pass);
-        assert_eq!(verdict(&cfg, &f, "[2001:db8::1]", Some(10200)), Verdict::Pass);
+        assert_eq!(
+            verdict(&cfg, &f, "[2001:db8::1]", Some(10200)),
+            Verdict::Pass
+        );
         assert_eq!(verdict(&cfg, &f, "", Some(10200)), Verdict::Pass);
     }
 
@@ -630,10 +706,16 @@ mod tests {
         let mut cfg = base_cfg();
         let f = engine(&cfg);
         cfg.sni_block = false;
-        assert_eq!(verdict(&cfg, &f, "ads.example.net", Some(10200)), Verdict::Pass);
+        assert_eq!(
+            verdict(&cfg, &f, "ads.example.net", Some(10200)),
+            Verdict::Pass
+        );
         cfg.sni_block = true;
         cfg.enabled = false;
-        assert_eq!(verdict(&cfg, &f, "ads.example.net", Some(10200)), Verdict::Pass);
+        assert_eq!(
+            verdict(&cfg, &f, "ads.example.net", Some(10200)),
+            Verdict::Pass
+        );
     }
 
     #[test]
@@ -642,29 +724,61 @@ mod tests {
         let f = engine(&cfg);
         // Root / system UIDs, also of another Android user (1001000 = system in user 10).
         for uid in [0u32, 1000, 1051, 9999, 1_001_000] {
-            assert_eq!(verdict(&cfg, &f, "ads.example.net", Some(uid)), Verdict::Pass, "uid {}", uid);
+            assert_eq!(
+                verdict(&cfg, &f, "ads.example.net", Some(uid)),
+                Verdict::Pass,
+                "uid {}",
+                uid
+            );
         }
         cfg.excluded_uids = vec![10300];
         cfg.gaming_uids = vec![10301];
         cfg.dns_direct_uids = vec![10302];
-        cfg.firewall_rules = vec![FirewallRule { uid: 10303, block_wifi: true, block_mobile: false }];
+        cfg.firewall_rules = vec![FirewallRule {
+            uid: 10303,
+            block_wifi: true,
+            block_mobile: false,
+            ..Default::default()
+        }];
         for uid in [10300u32, 10301, 10302, 10303, 1_010_300, 1_010_303] {
-            assert_eq!(verdict(&cfg, &f, "ads.example.net", Some(uid)), Verdict::Pass, "uid {}", uid);
+            assert_eq!(
+                verdict(&cfg, &f, "ads.example.net", Some(uid)),
+                Verdict::Pass,
+                "uid {}",
+                uid
+            );
         }
         // A firewall rule that blocks nothing does not exempt the app.
-        cfg.firewall_rules = vec![FirewallRule { uid: 10304, block_wifi: false, block_mobile: false }];
-        assert_eq!(verdict(&cfg, &f, "ads.example.net", Some(10304)), Verdict::Block("sni_block"));
+        cfg.firewall_rules = vec![FirewallRule {
+            uid: 10304,
+            block_wifi: false,
+            block_mobile: false,
+            ..Default::default()
+        }];
+        assert_eq!(
+            verdict(&cfg, &f, "ads.example.net", Some(10304)),
+            Verdict::Block("sni_block")
+        );
         // An app the HTTPS filter handles is not checked here while that filter is effective;
         // the same app in another user (not MITM'd there) is.
         cfg.https_uids = vec![10305];
         cfg.https_mitm_enabled = true;
         cfg.system_ca_trust = true;
         if cfg.https_mitm_effective() {
-            assert_eq!(verdict(&cfg, &f, "ads.example.net", Some(10305)), Verdict::Pass);
+            assert_eq!(
+                verdict(&cfg, &f, "ads.example.net", Some(10305)),
+                Verdict::Pass
+            );
         }
-        assert_eq!(verdict(&cfg, &f, "ads.example.net", Some(1_010_305)), Verdict::Block("sni_block"));
+        assert_eq!(
+            verdict(&cfg, &f, "ads.example.net", Some(1_010_305)),
+            Verdict::Block("sni_block")
+        );
         cfg.https_mitm_enabled = false;
-        assert_eq!(verdict(&cfg, &f, "ads.example.net", Some(10305)), Verdict::Block("sni_block"));
+        assert_eq!(
+            verdict(&cfg, &f, "ads.example.net", Some(10305)),
+            Verdict::Block("sni_block")
+        );
     }
 
     #[test]
@@ -672,19 +786,56 @@ mod tests {
         let mut cfg = base_cfg();
         let f = engine(&cfg);
         cfg.app_rules = vec![
-            AppRule { uid: 10400, domain: "ads.example.net".into(), action: "allow".into() },
-            AppRule { uid: 10401, domain: "cdn.example.com".into(), action: "block".into() },
+            AppRule {
+                uid: 10400,
+                domain: "ads.example.net".into(),
+                action: "allow".into(),
+            },
+            AppRule {
+                uid: 10401,
+                domain: "cdn.example.com".into(),
+                action: "block".into(),
+            },
             // More specific allow beats a broader block for the same app.
-            AppRule { uid: 10402, domain: "example.com".into(), action: "block".into() },
-            AppRule { uid: 10402, domain: "img.example.com".into(), action: "allow".into() },
+            AppRule {
+                uid: 10402,
+                domain: "example.com".into(),
+                action: "block".into(),
+            },
+            AppRule {
+                uid: 10402,
+                domain: "img.example.com".into(),
+                action: "allow".into(),
+            },
         ];
-        assert_eq!(verdict(&cfg, &f, "ads.example.net", Some(10400)), Verdict::Pass);
-        assert_eq!(verdict(&cfg, &f, "ads.example.net", Some(1_010_400)), Verdict::Pass);
-        assert_eq!(verdict(&cfg, &f, "ads.example.net", Some(10401)), Verdict::Block("sni_block"));
-        assert_eq!(verdict(&cfg, &f, "a.cdn.example.com", Some(10401)), Verdict::Block("app_rule"));
-        assert_eq!(verdict(&cfg, &f, "a.cdn.example.com", Some(10400)), Verdict::Pass);
-        assert_eq!(verdict(&cfg, &f, "www.example.com", Some(10402)), Verdict::Block("app_rule"));
-        assert_eq!(verdict(&cfg, &f, "img.example.com", Some(10402)), Verdict::Pass);
+        assert_eq!(
+            verdict(&cfg, &f, "ads.example.net", Some(10400)),
+            Verdict::Pass
+        );
+        assert_eq!(
+            verdict(&cfg, &f, "ads.example.net", Some(1_010_400)),
+            Verdict::Pass
+        );
+        assert_eq!(
+            verdict(&cfg, &f, "ads.example.net", Some(10401)),
+            Verdict::Block("sni_block")
+        );
+        assert_eq!(
+            verdict(&cfg, &f, "a.cdn.example.com", Some(10401)),
+            Verdict::Block("app_rule")
+        );
+        assert_eq!(
+            verdict(&cfg, &f, "a.cdn.example.com", Some(10400)),
+            Verdict::Pass
+        );
+        assert_eq!(
+            verdict(&cfg, &f, "www.example.com", Some(10402)),
+            Verdict::Block("app_rule")
+        );
+        assert_eq!(
+            verdict(&cfg, &f, "img.example.com", Some(10402)),
+            Verdict::Pass
+        );
         // Unknown app: no per-app rule applies, the lists still do.
         assert_eq!(verdict(&cfg, &f, "a.cdn.example.com", None), Verdict::Pass);
     }
@@ -697,7 +848,10 @@ mod tests {
         assert!(crate::dns::is_known_doh_host(doh));
         assert_eq!(verdict(&cfg, &f, doh, Some(10200)), Verdict::Pass);
         cfg.block_doh_bypass = true;
-        assert_eq!(verdict(&cfg, &f, doh, Some(10200)), Verdict::Block("doh_bypass"));
+        assert_eq!(
+            verdict(&cfg, &f, doh, Some(10200)),
+            Verdict::Block("doh_bypass")
+        );
         // An allowlisted resolver is really allowed.
         cfg.custom_allow.push(doh.to_string());
         let f2 = engine(&cfg);
@@ -744,13 +898,20 @@ mod tests {
         let (side, _) = lst.accept().await.unwrap();
         let hello = client_hello("ads.example.net");
         app.write_all(&hello).await.unwrap();
-        let FirstBytes::Data(head) = peek_first(&side).await else { panic!("no data") };
+        let FirstBytes::Data(head) = peek_first(&side).await else {
+            panic!("no data")
+        };
         assert_eq!(head, hello, "peek sees the whole ClientHello");
         let name = requested_name(&head).unwrap();
-        assert_eq!(verdict(&cfg, &f, &name, Some(10200)), Verdict::Block("sni_block"));
+        assert_eq!(
+            verdict(&cfg, &f, &name, Some(10200)),
+            Verdict::Block("sni_block")
+        );
         reset_now(side);
         let mut buf = [0u8; 16];
-        let r = tokio::time::timeout(Duration::from_secs(5), app.read(&mut buf)).await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(5), app.read(&mut buf))
+            .await
+            .unwrap();
         assert!(
             matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset),
             "app must see a TCP reset, got {:?}",
@@ -762,7 +923,9 @@ mod tests {
         let (side, _) = lst.accept().await.unwrap();
         let hello = client_hello("www.example.com");
         app.write_all(&hello).await.unwrap();
-        let FirstBytes::Data(head) = peek_first(&side).await else { panic!("no data") };
+        let FirstBytes::Data(head) = peek_first(&side).await else {
+            panic!("no data")
+        };
         let name = requested_name(&head).unwrap();
         assert_eq!(verdict(&cfg, &f, &name, Some(10200)), Verdict::Pass);
         let upstream = connect_as_app(server_addr, None).await.unwrap();
@@ -804,6 +967,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn large_first_segment_is_read_past_the_small_peek() {
+        let lst = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lst.local_addr().unwrap();
+        let mut app = TcpStream::connect(addr).await.unwrap();
+        let (side, _) = lst.accept().await.unwrap();
+        let mut req = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+        req.extend(std::iter::repeat_n(b'a', 3 * FIRST_PEEK));
+        req.extend_from_slice(b"\r\nHost: big.example.com\r\n\r\n");
+        app.write_all(&req).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let FirstBytes::Data(head) = peek_first(&side).await else {
+            panic!("no data");
+        };
+        assert_eq!(head.len(), req.len());
+        assert_eq!(requested_name(&head).as_deref(), Some("big.example.com"));
+    }
+
+    #[tokio::test]
     async fn upstream_reset_is_passed_on_to_the_app() {
         // Server that accepts and resets right away.
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -824,13 +1005,18 @@ mod tests {
         let task = tokio::spawn(splice(side, upstream));
         app.write_all(b"ping").await.unwrap();
         let mut buf = [0u8; 4];
-        let r = tokio::time::timeout(Duration::from_secs(5), app.read(&mut buf)).await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(5), app.read(&mut buf))
+            .await
+            .unwrap();
         assert!(
             matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset),
             "app must see the reset, got {:?}",
             r
         );
-        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

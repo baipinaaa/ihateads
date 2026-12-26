@@ -17,7 +17,12 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 const SO_ORIGINAL_DST: libc::c_int = 80;
 const IP6T_SO_ORIGINAL_DST: libc::c_int = 80;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_COSMETIC_HTML_BYTES: usize = 4 * 1024 * 1024; // 4 MiB cap for HTML script/CSS injection
+const MAX_COSMETIC_HTML_BYTES: usize = 4 * 1024 * 1024; // 4 MiB: first read of a chunked page, decode floor
+/// Largest page (decoded, or by Content-Length) that gets in-page filtering.
+const MAX_INJECT_HTML_BYTES: usize = 40 * 1024 * 1024;
+/// A compressed page's decode allowance is reserved from the page budget as `raw * this`,
+/// between `MAX_COSMETIC_HTML_BYTES` and `MAX_INJECT_HTML_BYTES`.
+const DECODE_RESERVE_RATIO: usize = 32;
 /// How long a client connection may sit idle waiting for its (next) request (F3).
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long to wait for upstream response headers; long-polls legitimately take minutes (F3).
@@ -37,10 +42,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTO_PASSTHROUGH_TTL: Duration = Duration::from_secs(30 * 60);
 const AUTO_PASSTHROUGH_CAP: usize = 256;
 
-fn auto_passthrough_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, Instant>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> =
-        std::sync::OnceLock::new();
+fn auto_passthrough_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Instant>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Instant>>,
+    > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -188,7 +194,44 @@ pub async fn run_https_proxy(
     Ok(())
 }
 
-const MAX_CONCURRENT_CONNS: usize = 512;
+/// Connections accepted past the filtering limit (`tuning::FILTER_CONNS`) are tunnelled to their original
+/// destination without filtering (the page keeps working) up to this many; past both
+/// limits a new connection is reset so the browser retries instead of hanging.
+const MAX_OVERFLOW_CONNS: usize = 1024;
+
+/// What a freshly accepted connection gets, decided without ever waiting.
+enum Admission {
+    Filter(tokio::sync::OwnedSemaphorePermit),
+    Passthrough(tokio::sync::OwnedSemaphorePermit),
+    Reset,
+}
+
+fn admit(sem: &Arc<tokio::sync::Semaphore>, overflow: &Arc<tokio::sync::Semaphore>) -> Admission {
+    if let Ok(p) = sem.clone().try_acquire_owned() {
+        return Admission::Filter(p);
+    }
+    match overflow.clone().try_acquire_owned() {
+        Ok(p) => Admission::Passthrough(p),
+        Err(_) => Admission::Reset,
+    }
+}
+
+/// Over the filtering limit: splice the connection to where the app meant to go, untouched.
+/// No uid lookup or inspection (that is the work being shed); sinkhole and loopback
+/// destinations, and connections without an original destination, are reset.
+async fn overflow_passthrough(client: TcpStream, config: SharedConfig) {
+    let Some(dst) = get_original_dst(&client) else {
+        crate::sniblock::reset_now(client);
+        return;
+    };
+    if crate::scam::is_sinkhole(dst.ip()) || dst.ip().is_loopback() || dst.ip().is_unspecified() {
+        crate::sniblock::reset_now(client);
+        return;
+    }
+    let _ = client.set_nodelay(true);
+    set_tcp_keepalive(&client);
+    let _ = passthrough_tcp(client, &config, Some(dst), None, dst.port(), None).await;
+}
 
 async fn accept_loop(
     listener: TcpListener,
@@ -198,8 +241,9 @@ async fn accept_loop(
     ca: Arc<CaAuthority>,
     client_tls: Arc<ClientConfig>,
 ) {
-    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNS));
+    let overflow = Arc::new(tokio::sync::Semaphore::new(MAX_OVERFLOW_CONNS));
     let mut accept_errors: u32 = 0;
+    let mut over_cap: u64 = 0;
     loop {
         let (stream, _peer) = match listener.accept().await {
             Ok(pair) => {
@@ -216,8 +260,30 @@ async fn accept_loop(
                 continue;
             }
         };
-        let Ok(permit) = sem.clone().acquire_owned().await else {
-            break;
+        // Never wait for a slot here: a blocked accept loop hangs every filtered browser.
+        let permit = match admit(crate::tuning::FILTER_CONNS.sem(), &overflow) {
+            Admission::Filter(p) => p,
+            other => {
+                over_cap += 1;
+                if over_cap == 1 || over_cap.is_multiple_of(1000) {
+                    eprintln!(
+                        "[https] {} connections open; new ones pass through unfiltered (x{})",
+                        crate::tuning::FILTER_CONNS.size(),
+                        over_cap
+                    );
+                }
+                match other {
+                    Admission::Passthrough(p) => {
+                        let cfg = config.clone();
+                        tokio::spawn(async move {
+                            let _permit = p;
+                            overflow_passthrough(stream, cfg).await;
+                        });
+                    }
+                    _ => crate::sniblock::reset_now(stream),
+                }
+                continue;
+            }
         };
         let _ = stream.set_nodelay(true);
         let cfg = config.clone();
@@ -437,9 +503,62 @@ async fn handle_client(
     let _ = client.set_nodelay(true);
     set_tcp_keepalive(&client);
     let orig_dst = get_original_dst(&client);
+    // Looked up once, off the runtime and with no lock held, then passed down.
+    let client_uid = connection_uid(&client, orig_dst).await;
+    // Scam warning page: a browser sent here by the DNS sinkhole answer. Never dialed upstream.
+    if let Some(d) = orig_dst.filter(|d| crate::scam::is_sinkhole(d.ip())) {
+        return handle_scam_sinkhole(
+            client,
+            d.port(),
+            client_uid,
+            config,
+            filter,
+            stats,
+            ca,
+            client_tls,
+        )
+        .await;
+    }
+    handle_client_to(
+        client, orig_dst, None, client_uid, config, filter, stats, ca, client_tls,
+    )
+    .await
+}
+
+/// UID of the app socket on the other end of an accepted (redirected) connection: the
+/// socket whose local address is our peer and whose remote address is the original
+/// destination (our own address for a direct connection).
+pub(crate) async fn connection_uid(
+    client: &TcpStream,
+    orig_dst: Option<SocketAddr>,
+) -> Option<u32> {
+    let peer = client.peer_addr().ok()?;
+    let remote = orig_dst.or_else(|| client.local_addr().ok())?;
+    crate::sockdiag::tcp_uid_async(peer, remote).await
+}
+
+/// `handle_client` once the original destination is known (`None` = dial the host by name,
+/// on `name_port` when given, else the scheme's default port).
+#[allow(clippy::too_many_arguments)]
+async fn handle_client_to(
+    client: TcpStream,
+    orig_dst: Option<SocketAddr>,
+    name_port: Option<u16>,
+    client_uid: Option<u32>,
+    config: SharedConfig,
+    filter: Arc<FilterEngine>,
+    stats: Arc<Stats>,
+    ca: Arc<CaAuthority>,
+    client_tls: Arc<ClientConfig>,
+) -> std::io::Result<()> {
     let (enabled, mitm_enabled, http_port, api_port) = {
         let cfg = config.read().await;
-        (cfg.enabled, cfg.https_mitm_effective(), cfg.http_port, cfg.api_port)
+        (
+            cfg.enabled,
+            cfg.https_mitm_effective(),
+            cfg.http_port,
+            cfg.api_port,
+        )
     };
 
     // Guard against redirect loops back into our own ports.
@@ -457,15 +576,9 @@ async fn handle_client(
 
     if is_tls_client_hello(head) {
         let sni = parse_tls_sni(head);
-        let (mut client_uid, proxy_target, skip_mitm) = {
+        let (proxy_target, skip_mitm) = {
             let cfg = config.read().await;
             let has_proxy_rules = !cfg.sni_proxy_rules.is_empty();
-            let need_uid = has_proxy_rules || !cfg.https_uids.is_empty();
-            let client_uid = if need_uid {
-                client.peer_addr().ok().and_then(lookup_local_tcp_uid)
-            } else {
-                None
-            };
             let proxy_target = if has_proxy_rules {
                 match_sni_proxy(sni.as_deref(), client_uid, &cfg.sni_proxy_rules)
             } else {
@@ -497,12 +610,8 @@ async fn handle_client(
             } else {
                 false
             };
-            (client_uid, proxy_target, skip)
+            (proxy_target, skip)
         };
-
-        if (proxy_target.is_some() || skip_mitm) && client_uid.is_none() {
-            client_uid = client.peer_addr().ok().and_then(lookup_local_tcp_uid);
-        }
 
         if let Some(proxy_addr) = proxy_target {
             if let Some(uid) = client_uid.filter(|&u| u >= 10000) {
@@ -514,7 +623,10 @@ async fn handle_client(
                 tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(proxy_addr))
                     .await
                     .map_err(|_| {
-                        std::io::Error::new(std::io::ErrorKind::TimedOut, "sni proxy connect timeout")
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "sni proxy connect timeout",
+                        )
                     })??;
             let _ = upstream.set_nodelay(true);
             set_tcp_keepalive(&upstream);
@@ -529,11 +641,21 @@ async fn handle_client(
             if let Some(ref host) = sni {
                 stats.record_country(orig_dst.map(|d| d.ip()), host);
             }
-            return passthrough_tcp(client, &config, orig_dst, sni.as_deref(), 443, client_uid).await;
+            return passthrough_tcp(
+                client,
+                &config,
+                orig_dst,
+                sni.as_deref(),
+                name_port.unwrap_or(443),
+                client_uid,
+            )
+            .await;
         }
         handle_https_mitm(
             client,
             orig_dst,
+            name_port.unwrap_or(443),
+            client_uid,
             sni,
             config,
             filter,
@@ -543,14 +665,376 @@ async fn handle_client(
         )
         .await
     } else if is_http_request(head) && enabled {
-        handle_plain_http(client, orig_dst, config, filter, stats).await
+        handle_plain_http(
+            client,
+            orig_dst,
+            name_port.unwrap_or(80),
+            client_uid,
+            config,
+            filter,
+            stats,
+        )
+        .await
     } else {
-        let raw_uid = client.peer_addr().ok().and_then(lookup_local_tcp_uid);
-        if let Some(uid) = raw_uid.filter(|&u| u >= 10000) {
+        if let Some(uid) = client_uid.filter(|&u| u >= 10000) {
             stats.record_app_hit(uid, false);
         }
-        passthrough_tcp(client, &config, orig_dst, None, 80, raw_uid).await
+        passthrough_tcp(
+            client,
+            &config,
+            orig_dst,
+            None,
+            name_port.unwrap_or(80),
+            client_uid,
+        )
+        .await
     }
+}
+
+/// What a connection to the scam sinkhole address gets (see `src/scam.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SinkholeRoute {
+    /// The host is no longer blocked (allowed meanwhile, lists changed): normal handling,
+    /// dialing the host by name (the browser may still hold the sinkhole address in its cache).
+    Normal,
+    /// Blocked scam host and the page is on: serve the warning page / blocked responses here.
+    Page,
+    /// Anything else: close, like a blocked connection.
+    Close,
+}
+
+fn sinkhole_route(
+    filter: &FilterEngine,
+    host: &str,
+    enabled: bool,
+    page_on: bool,
+    mitm_on: bool,
+    uid_filtered: bool,
+) -> SinkholeRoute {
+    if host.is_empty() {
+        return SinkholeRoute::Close;
+    }
+    if !enabled || !filter.check_domain(host).blocked {
+        return SinkholeRoute::Normal;
+    }
+    if page_on && mitm_on && uid_filtered && filter.is_scam_domain(host) {
+        SinkholeRoute::Page
+    } else {
+        SinkholeRoute::Close
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_scam_sinkhole(
+    client: TcpStream,
+    orig_port: u16,
+    client_uid: Option<u32>,
+    config: SharedConfig,
+    filter: Arc<FilterEngine>,
+    stats: Arc<Stats>,
+    ca: Arc<CaAuthority>,
+    client_tls: Arc<ClientConfig>,
+) -> std::io::Result<()> {
+    let Some(peek_buf) = peek_initial_bytes(&client).await else {
+        return Ok(());
+    };
+    let is_tls = is_tls_client_hello(&peek_buf);
+    let host = if is_tls {
+        parse_tls_sni(&peek_buf)
+    } else if is_http_request(&peek_buf) {
+        extract_host_from_raw_http(&peek_buf).map(|h| parse_host_header(&h).0.to_string())
+    } else {
+        None
+    };
+    let host = host
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
+    let route = {
+        let cfg = config.read().await;
+        let uid_filtered = client_uid.is_some_and(|u| cfg.https_uids.contains(&u));
+        sinkhole_route(
+            &filter,
+            &host,
+            cfg.enabled,
+            cfg.scam_warning_page,
+            cfg.https_mitm_effective(),
+            uid_filtered,
+        )
+    };
+    match route {
+        SinkholeRoute::Normal => {
+            // Dial the host by name, on the port the browser asked for.
+            handle_client_to(
+                client,
+                None,
+                Some(orig_port),
+                client_uid,
+                config,
+                filter,
+                stats,
+                ca,
+                client_tls,
+            )
+            .await
+        }
+        SinkholeRoute::Close => Ok(()),
+        SinkholeRoute::Page => {
+            if is_tls {
+                let Ok(server_cfg) = ca.server_config_for_host(&host) else {
+                    return Ok(());
+                };
+                let acceptor = TlsAcceptor::from(server_cfg);
+                let Ok(Ok(tls)) =
+                    tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(client)).await
+                else {
+                    return Ok(());
+                };
+                serve_scam_page(
+                    ConnBuf::new(tls),
+                    "https",
+                    &host,
+                    orig_port,
+                    client_uid,
+                    &config,
+                    &filter,
+                    &stats,
+                )
+                .await
+            } else {
+                serve_scam_page(
+                    ConnBuf::new(client),
+                    "http",
+                    &host,
+                    orig_port,
+                    client_uid,
+                    &config,
+                    &filter,
+                    &stats,
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// One request on the sinkhole connection, answered by the daemon itself (never forwarded):
+/// the warning page for a top-level page load, the bypass endpoint, a blocked response for
+/// everything else. The connection closes after the answer.
+#[allow(clippy::too_many_arguments)]
+async fn serve_scam_page<S: AsyncRead + AsyncWrite + Unpin>(
+    mut conn: ConnBuf<S>,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    client_uid: Option<u32>,
+    config: &SharedConfig,
+    filter: &Arc<FilterEngine>,
+    stats: &Arc<Stats>,
+) -> std::io::Result<()> {
+    conn.set_timeout(Some(Duration::from_secs(15)));
+    let Some(raw) = conn.read_headers().await? else {
+        return Ok(());
+    };
+    let Some(req) = ParsedHeaders::parse(&raw) else {
+        return Ok(());
+    };
+    let mut parts = req.first_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    // The Host header must name the host the connection was routed for.
+    let req_host = req
+        .get("host")
+        .map(|h| {
+            parse_host_header(h)
+                .0
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    if req_host != host {
+        conn.inner.write_all(b"HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+        let _ = conn.inner.flush().await;
+        return Ok(());
+    }
+    let lang = crate::scam::pick_lang(req.get("accept-language"));
+    let nonce = generate_csp_nonce();
+    let path_only = target.split('#').next().unwrap_or("/");
+
+    if method.eq_ignore_ascii_case("POST") && path_only == crate::scam::BYPASS_PATH {
+        let len = req.content_length().unwrap_or(0);
+        let body = if req.is_chunked() || len > 1024 {
+            Vec::new()
+        } else if len > 0 {
+            conn.read_exact_vec(len).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        // A site on a non-default port has that port in its Origin.
+        let origin_ok = crate::scam::bypass_request_ok(
+            scheme,
+            &crate::scam::origin_authority(scheme, host, Some(port)),
+            req.get("origin"),
+            req.get("sec-fetch-site"),
+            req.get("content-type"),
+        );
+        let parsed = crate::scam::parse_bypass_body(&body);
+        // The token is used up even when the origin check fails.
+        let path = parsed
+            .as_ref()
+            .and_then(|(tok, action)| {
+                if *action == crate::scam::BypassAction::CloseTab {
+                    crate::scam::take_close_token(tok, host)
+                } else {
+                    crate::scam::take_token(tok, host)
+                }
+            })
+            .filter(|_| origin_ok);
+        if let (Some(path), Some((_, crate::scam::BypassAction::CloseTab))) =
+            (path.as_ref(), parsed.as_ref())
+        {
+            // "Close tab": only for the browser that asked, only while it is in front.
+            let target = match client_uid {
+                Some(uid) => crate::tabclose::close_package_for(Some(uid))
+                    .await
+                    .map(|p| (uid, p)),
+                None => None,
+            };
+            let ready = match &target {
+                Some((uid, pkg)) => crate::tabclose::check_focus(*uid, pkg).await.is_ok(),
+                None => false,
+            };
+            if ready {
+                // Answer first (the page stays as it is), then close the tab.
+                conn.inner
+                    .write_all(&crate::scam::no_content_response())
+                    .await?;
+                let _ = conn.inner.flush().await;
+                drop(conn);
+                if let Some((uid, pkg)) = target {
+                    match crate::tabclose::send_close_keys(uid, &pkg).await {
+                        Ok(()) => eprintln!("[scam] closed the warning page tab for {}", host),
+                        Err(e) => eprintln!("[scam] close tab for {} not done: {:?}", host, e),
+                    }
+                }
+            } else {
+                // Not possible right now: show the page again (fresh buttons).
+                eprintln!(
+                    "[scam] close tab for {} refused (browser not in front)",
+                    host
+                );
+                conn.inner
+                    .write_all(&crate::scam::redirect_response(path))
+                    .await?;
+                let _ = conn.inner.flush().await;
+            }
+            return Ok(());
+        }
+        let resp = match (path, parsed.map(|(_, a)| a)) {
+            (Some(path), Some(crate::scam::BypassAction::Temporary)) => {
+                crate::scam::allow_temporarily(host);
+                eprintln!("[scam] {} allowed for 1 hour from the warning page", host);
+                crate::scam::redirect_response(&path)
+            }
+            (Some(path), Some(crate::scam::BypassAction::AllowList)) => {
+                {
+                    let mut cfg = config.write().await;
+                    if !cfg
+                        .custom_allow
+                        .iter()
+                        .any(|r| r.trim().eq_ignore_ascii_case(host))
+                    {
+                        cfg.custom_allow.push(host.to_string());
+                        let _ = cfg.save();
+                    }
+                }
+                let flt = filter.clone();
+                let shared = config.clone();
+                let _ = tokio::task::spawn_blocking(move || flt.load_from_shared(&shared)).await;
+                eprintln!(
+                    "[scam] {} added to the allow list from the warning page",
+                    host
+                );
+                crate::scam::redirect_response(&path)
+            }
+            _ => crate::scam::html_response(
+                "403 Forbidden",
+                &crate::scam::render_expired(lang, host, &nonce),
+                &nonce,
+            ),
+        };
+        conn.inner.write_all(&resp).await?;
+        let _ = conn.inner.flush().await;
+        return Ok(());
+    }
+
+    // The browser can send this request on a connection it opened before "Continue anyway" /
+    // "Add to allow list" took effect (a spare connection opened on the tap). The host is not
+    // blocked any more, so send the browser to the same URL again: its new connection gets the
+    // normal handling instead of the warning page again.
+    if !filter.check_domain(host).blocked {
+        conn.inner
+            .write_all(&crate::scam::retry_response(&target))
+            .await?;
+        let _ = conn.inner.flush().await;
+        return Ok(());
+    }
+    let full_url = format!(
+        "{}://{}{}",
+        scheme,
+        crate::scam::origin_authority(scheme, host, Some(port)),
+        crate::scam::safe_path(path_only)
+    );
+    if crate::scam::is_speculative(
+        req.get("sec-purpose"),
+        req.get("purpose")
+            .or(req.get("x-purpose"))
+            .or(req.get("x-moz")),
+    ) {
+        // Prefetch / prerender: no page, no tokens, not counted. The real navigation that
+        // may follow gets the page.
+        conn.inner
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+            .await?;
+        let _ = conn.inner.flush().await;
+        return Ok(());
+    }
+    if crate::scam::is_document_request(&method, req.get("sec-fetch-dest"), req.get("accept")) {
+        let token = crate::scam::issue_token(host, &target);
+        let close_token = match crate::tabclose::close_package_for(client_uid).await {
+            Some(_) => crate::scam::issue_close_token(host, &target),
+            None => None,
+        };
+        let page =
+            crate::scam::render_page(lang, host, token.as_deref(), close_token.as_deref(), &nonce);
+        crate::scam::note_page_shown();
+        stats.record_https_for(
+            host,
+            Some(&redact_url_for_log(&full_url)),
+            true,
+            Some("scam_page"),
+            0,
+            client_uid,
+        );
+        if let Some(uid) = client_uid.filter(|&u| u >= 10_000) {
+            stats.record_app_hit(uid, true);
+        }
+        conn.inner
+            .write_all(&crate::scam::html_response("200 OK", &page, &nonce))
+            .await?;
+    } else {
+        stats.record_https_for(
+            host,
+            Some(&redact_url_for_log(&full_url)),
+            true,
+            Some("scam_list"),
+            0,
+            client_uid,
+        );
+        let r = build_blocked_response(&target, req.get("accept"), false);
+        conn.inner.write_all(&r).await?;
+    }
+    let _ = conn.inner.flush().await;
+    Ok(())
 }
 
 async fn passthrough_tcp(
@@ -598,7 +1082,13 @@ async fn connect_upstream_tcp(
     // remote SOCKS/HTTP proxy (finding 4): the router / NAS / printer is on the phone's network.
     let local_dst = orig_dst.is_some_and(|d| is_lan_ip(d.ip()))
         || fallback_host
-            .and_then(|h| h.trim().trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok())
+            .and_then(|h| {
+                h.trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .ok()
+            })
             .is_some_and(is_lan_ip);
     let (proxy_cfg, direct_mark) = {
         let cfg = config.read().await;
@@ -606,7 +1096,8 @@ async fn connect_upstream_tcp(
         // Apps kept out of WireGuard (VPN off, filtering on): what IHateAds fetches for them
         // is dialed with a socket owned by the app, so it leaves the way the app's own traffic
         // does (outside the tunnel) instead of the way the daemon's traffic does.
-        let direct_mark = if wg_excluded_app(&cfg.proxy, client_uid) && crate::proxy::is_wg_active() {
+        let direct_mark = if wg_excluded_app(&cfg.proxy, client_uid) && crate::proxy::is_wg_active()
+        {
             client_uid
         } else {
             None
@@ -665,9 +1156,14 @@ async fn connect_upstream_tcp(
             ));
         }
         let addr = format!("{}:{}", host_only, host_port.unwrap_or(default_port));
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, tcp_connect_host_marked(&addr, direct_mark))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream connect timeout"))??
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            tcp_connect_host_marked(&addr, direct_mark),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream connect timeout")
+        })??
     } else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
@@ -761,7 +1257,9 @@ fn v6_marked_broken() -> bool {
 
 fn mark_v6_broken(broken: bool) {
     let v = if broken {
-        he_now_ms().saturating_add(V6_BROKEN_FOR.as_millis() as u64).max(1)
+        he_now_ms()
+            .saturating_add(V6_BROKEN_FOR.as_millis() as u64)
+            .max(1)
     } else {
         0
     };
@@ -924,6 +1422,8 @@ async fn connect_with_happy_eyeballs(
 async fn handle_https_mitm(
     client: TcpStream,
     orig_dst: Option<SocketAddr>,
+    default_port: u16,
+    client_uid: Option<u32>,
     sni: Option<String>,
     config: SharedConfig,
     filter: Arc<FilterEngine>,
@@ -931,7 +1431,6 @@ async fn handle_https_mitm(
     ca: Arc<CaAuthority>,
     client_tls: Arc<ClientConfig>,
 ) -> std::io::Result<()> {
-    let client_uid = client.peer_addr().ok().and_then(lookup_local_tcp_uid);
     let target_host = match sni {
         Some(ref s) if !s.is_empty() => s.clone(),
         _ => match orig_dst {
@@ -945,7 +1444,15 @@ async fn handle_https_mitm(
         Ok(c) => c,
         Err(_) => {
             // Cannot sign cert for this host; fall back to raw TCP passthrough.
-            return passthrough_tcp(client, &config, orig_dst, Some(&target_host), 443, client_uid).await;
+            return passthrough_tcp(
+                client,
+                &config,
+                orig_dst,
+                Some(&target_host),
+                default_port,
+                client_uid,
+            )
+            .await;
         }
     };
 
@@ -976,23 +1483,40 @@ async fn handle_https_mitm(
     let client_fut = async {
         tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(client))
             .await
-            .map_err(|_| (false, std::io::Error::new(std::io::ErrorKind::TimedOut, "client tls timeout")))?
+            .map_err(|_| {
+                (
+                    false,
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "client tls timeout"),
+                )
+            })?
             .map_err(|e| (false, e))
     };
     let upstream_fut = async {
-        let upstream_tcp = connect_upstream_tcp(&config, orig_dst, Some(&target_host), 443, client_uid)
-            .await
-            .map_err(|e| (true, e))?;
+        let upstream_tcp = connect_upstream_tcp(
+            &config,
+            orig_dst,
+            Some(&target_host),
+            default_port,
+            client_uid,
+        )
+        .await
+        .map_err(|e| (true, e))?;
         tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
             connector.connect(upstream_server_name, upstream_tcp),
         )
         .await
-        .map_err(|_| (true, std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream tls timeout")))?
+        .map_err(|_| {
+            (
+                true,
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream tls timeout"),
+            )
+        })?
         .map_err(|e| (true, e))
     };
 
-    let (client_tls_stream, upstream_tls_stream) = match tokio::try_join!(client_fut, upstream_fut) {
+    let (client_tls_stream, upstream_tls_stream) = match tokio::try_join!(client_fut, upstream_fut)
+    {
         Ok(pair) => pair,
         Err((is_upstream, e)) => {
             // A TLS failure we cannot fix by retrying the same way (upstream certificate the
@@ -1040,21 +1564,29 @@ async fn handle_https_mitm(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_plain_http(
     client: TcpStream,
     orig_dst: Option<SocketAddr>,
+    default_port: u16,
+    client_uid: Option<u32>,
     config: SharedConfig,
     filter: Arc<FilterEngine>,
     stats: Arc<Stats>,
 ) -> std::io::Result<()> {
-    let client_uid = client.peer_addr().ok().and_then(lookup_local_tcp_uid);
     let mut cbuf = ConnBuf::new(client);
     if cbuf.fill_more().await? == 0 {
         return Ok(());
     }
     let fallback_host = extract_host_from_raw_http(&cbuf.buf);
-    let upstream =
-        connect_upstream_tcp(&config, orig_dst, fallback_host.as_deref(), 80, client_uid).await?;
+    let upstream = connect_upstream_tcp(
+        &config,
+        orig_dst,
+        fallback_host.as_deref(),
+        default_port,
+        client_uid,
+    )
+    .await?;
     let mut ubuf = ConnBuf::new(upstream);
 
     proxy_http1(
@@ -1068,19 +1600,6 @@ async fn handle_plain_http(
         &stats,
     )
     .await
-}
-
-async fn read_with_timeout<R: AsyncRead + Unpin>(
-    r: &mut R,
-    buf: &mut [u8],
-    timeout: Option<Duration>,
-) -> std::io::Result<usize> {
-    match timeout {
-        Some(t) => tokio::time::timeout(t, r.read(buf))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout"))?,
-        None => r.read(buf).await,
-    }
 }
 
 /// Enables TCP keepalive (idle 60 s, probe every 15 s, 4 probes) so a peer that vanished
@@ -1206,23 +1725,6 @@ where
     }
 }
 
-/// Copies a close-delimited body until EOF, with an idle timeout between reads.
-async fn copy_until_eof_idle<R, W>(r: &mut R, w: &mut W, idle: Option<Duration>) -> std::io::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; 65536];
-    loop {
-        let n = read_with_timeout(r, &mut buf, idle).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        w.write_all(&buf[..n]).await?;
-        w.flush().await?;
-    }
-}
-
 /// Lightweight buffered async stream wrapper so header parsing never loses trailing body bytes.
 struct ConnBuf<S> {
     inner: S,
@@ -1231,11 +1733,40 @@ struct ConnBuf<S> {
     timeout: Option<Duration>,
 }
 
+/// Initial `ConnBuf` capacity; it grows only when a request or response needs more.
+const CONN_BUF_INITIAL: usize = 8 * 1024;
+/// Largest single read into a `ConnBuf`.
+const CONN_READ_CHUNK: usize = 32 * 1024;
+/// Spare room below which a read first makes room for `CONN_READ_CHUNK`.
+const CONN_READ_MIN_SPARE: usize = 4 * 1024;
+/// Largest body `read_exact_vec` sizes up front (every caller bounds its length).
+const EXACT_PREALLOC_MAX: usize = 64 * 1024 * 1024;
+
+/// Reads at most `limit` bytes straight into the spare capacity of `out` (no stack copy).
+/// Cancel-safe: bytes are appended only when the read completes.
+async fn read_buf_limited<R: AsyncRead + Unpin>(
+    r: &mut R,
+    out: &mut Vec<u8>,
+    limit: usize,
+    timeout: Option<Duration>,
+) -> std::io::Result<usize> {
+    let spare = out.capacity() - out.len();
+    let limit = limit.min(spare).max(1);
+    let mut lim = r.take(limit as u64);
+    let fut = lim.read_buf(out);
+    match timeout {
+        Some(t) => tokio::time::timeout(t, fut)
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout"))?,
+        None => fut.await,
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> ConnBuf<S> {
     fn new(inner: S) -> Self {
         Self {
             inner,
-            buf: Vec::with_capacity(32768),
+            buf: Vec::with_capacity(CONN_BUF_INITIAL),
             timeout: Some(CLIENT_IDLE_TIMEOUT),
         }
     }
@@ -1246,12 +1777,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ConnBuf<S> {
 
     /// Reads more bytes into `buf`. Cancel-safe: bytes are appended only after `read` returns.
     async fn fill_more(&mut self) -> std::io::Result<usize> {
-        let mut tmp = [0u8; 32768];
-        let n = read_with_timeout(&mut self.inner, &mut tmp, self.timeout).await?;
-        if n > 0 {
-            self.buf.extend_from_slice(&tmp[..n]);
+        if self.buf.capacity() - self.buf.len() < CONN_READ_MIN_SPARE {
+            self.buf.reserve(CONN_READ_CHUNK);
         }
-        Ok(n)
+        read_buf_limited(
+            &mut self.inner,
+            &mut self.buf,
+            CONN_READ_CHUNK,
+            self.timeout,
+        )
+        .await
     }
 
     /// Reads until `\r\n\r\n`, returning the header block (without `\r\n\r\n`).
@@ -1305,28 +1840,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ConnBuf<S> {
         }
     }
 
-    /// Reads exactly `len` bytes into a Vec.
+    /// Reads exactly `len` bytes into a Vec sized for them (callers bound `len`).
     async fn read_exact_vec(&mut self, len: usize) -> std::io::Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(len.min(65536));
-        while out.len() < len {
-            let need = len - out.len();
-            if !self.buf.is_empty() {
-                let take = need.min(self.buf.len());
-                out.extend_from_slice(&self.buf[..take]);
-                self.buf.drain(..take);
-            } else if self.fill_more().await? == 0 {
+        let mut out = Vec::with_capacity(len.min(EXACT_PREALLOC_MAX));
+        self.read_exact_append(&mut out, len).await?;
+        Ok(out)
+    }
+
+    /// Appends exactly `len` bytes to `out`: buffered bytes first, then reads straight into
+    /// `out`'s spare capacity, so a body is copied once.
+    async fn read_exact_append(&mut self, out: &mut Vec<u8>, len: usize) -> std::io::Result<()> {
+        let take = len.min(self.buf.len());
+        if take > 0 {
+            out.extend_from_slice(&self.buf[..take]);
+            self.buf.drain(..take);
+        }
+        let mut need = len - take;
+        while need > 0 {
+            if out.capacity() == out.len() {
+                out.reserve(need.min(CONN_READ_CHUNK));
+            }
+            let n = read_buf_limited(&mut self.inner, out, need, self.timeout).await?;
+            if n == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "unexpected EOF reading body",
                 ));
             }
+            need -= n;
         }
-        Ok(out)
+        Ok(())
     }
 
-    /// Streams exactly `len` bytes to `dst` using a zero-memmove 64 KB stack buffer
-    /// once any pre-buffered bytes in `self.buf` are flushed.
+    /// Streams exactly `len` bytes to `dst` and flushes it.
     async fn copy_exact_to<W: AsyncWrite + Unpin>(
+        &mut self,
+        len: usize,
+        dst: &mut W,
+    ) -> std::io::Result<()> {
+        self.copy_exact_unflushed(len, dst).await?;
+        dst.flush().await
+    }
+
+    /// Streams exactly `len` bytes to `dst`, reading through the connection's own buffer
+    /// once any pre-buffered bytes in `self.buf` are written. `dst` is flushed only before a
+    /// read that has to wait, so data never sits unsent while the upstream is quiet (streams,
+    /// SSE, long-poll), but a burst that is already in is written without a flush per read.
+    /// The caller flushes at the end.
+    async fn copy_exact_unflushed<W: AsyncWrite + Unpin>(
         &mut self,
         mut len: usize,
         dst: &mut W,
@@ -1340,26 +1901,92 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ConnBuf<S> {
         if len == 0 {
             return Ok(());
         }
-        let mut tmp = vec![0u8; 65536];
+        // `self.buf` is empty here: it doubles as the copy buffer (no per-call allocation).
+        if self.buf.capacity() < CONN_READ_CHUNK {
+            self.buf.reserve(CONN_READ_CHUNK);
+        }
         while len > 0 {
-            let to_read = len.min(tmp.len());
-            let n = read_with_timeout(&mut self.inner, &mut tmp[..to_read], self.timeout).await?;
+            let n = match self.read_ready(len).await {
+                Some(r) => r?,
+                None => {
+                    dst.flush().await?;
+                    read_buf_limited(&mut self.inner, &mut self.buf, len, self.timeout).await?
+                }
+            };
             if n == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "unexpected EOF copying fixed body",
                 ));
             }
-            dst.write_all(&tmp[..n]).await?;
-            dst.flush().await?;
+            let res = dst.write_all(&self.buf).await;
+            self.buf.clear();
+            res?;
             len -= n;
         }
         Ok(())
     }
 
-    /// Streams a chunked transfer-encoded body verbatim to `dst`.
+    /// Streams everything up to the upstream's EOF (or an idle timeout) to `dst`, through
+    /// the connection's own buffer; `dst` is flushed before a read that has to wait. The
+    /// caller flushes at the end.
+    async fn copy_until_eof_to<W: AsyncWrite + Unpin>(
+        &mut self,
+        dst: &mut W,
+    ) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            dst.write_all(&self.buf).await?;
+            self.buf.clear();
+        }
+        if self.buf.capacity() < CONN_READ_CHUNK {
+            self.buf.reserve(CONN_READ_CHUNK);
+        }
+        loop {
+            let n = match self.read_ready(CONN_READ_CHUNK).await {
+                Some(r) => r?,
+                None => {
+                    dst.flush().await?;
+                    read_buf_limited(
+                        &mut self.inner,
+                        &mut self.buf,
+                        CONN_READ_CHUNK,
+                        self.timeout,
+                    )
+                    .await?
+                }
+            };
+            if n == 0 {
+                return Ok(());
+            }
+            let res = dst.write_all(&self.buf).await;
+            self.buf.clear();
+            res?;
+        }
+    }
+
+    /// Reads into `buf` only what is already available: `None` when a read would wait (then
+    /// nothing was read). Cancel-safe like `read_buf`.
+    async fn read_ready(&mut self, limit: usize) -> Option<std::io::Result<usize>> {
+        use std::future::Future as _;
+        use std::task::Poll;
+        let spare = self.buf.capacity() - self.buf.len();
+        let mut lim = (&mut self.inner).take(limit.min(spare).max(1) as u64);
+        let mut fut = std::pin::pin!(lim.read_buf(&mut self.buf));
+        std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+            Poll::Ready(r) => Poll::Ready(Some(r)),
+            Poll::Pending => Poll::Ready(None),
+        })
+        .await
+    }
+
+    /// Streams a chunked transfer-encoded body verbatim to `dst` and flushes it. Like
+    /// `copy_exact_unflushed`, `dst` is flushed before waiting for the next chunk, not after
+    /// every chunk.
     async fn copy_chunked_to<W: AsyncWrite + Unpin>(&mut self, dst: &mut W) -> std::io::Result<()> {
         loop {
+            if find_crlf(&self.buf).is_none() {
+                dst.flush().await?;
+            }
             let size_line = self.read_line().await?;
             dst.write_all(&size_line).await?;
             let chunk_size = parse_chunk_size_line(&size_line)?;
@@ -1373,14 +2000,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ConnBuf<S> {
                         break;
                     }
                 }
-                return Ok(());
+                return dst.flush().await;
             }
 
             // Copy chunk payload, then the trailing `\r\n` (checked, finding 9).
-            self.copy_exact_to(chunk_size, dst).await?;
+            self.copy_exact_unflushed(chunk_size, dst).await?;
+            if self.buf.len() < 2 {
+                dst.flush().await?;
+            }
             self.expect_crlf().await?;
             dst.write_all(b"\r\n").await?;
-            dst.flush().await?;
         }
     }
 
@@ -1399,7 +2028,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ConnBuf<S> {
     /// Result of bounded chunked body buffering for HTML injection.
     /// `Overflow` preserves `buffered` bytes and leaves `next_chunk_size` + trailing `\r\n`
     /// unread on `self` so the caller can seamlessly fall back to chunked streaming passthrough.
-    async fn read_chunked_bounded(&mut self, max_bytes: usize) -> std::io::Result<ChunkedReadResult> {
+    async fn read_chunked_bounded(
+        &mut self,
+        max_bytes: usize,
+    ) -> std::io::Result<ChunkedReadResult> {
         let mut out = Vec::new();
         loop {
             let size_line = self.read_line().await?;
@@ -1421,9 +2053,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ConnBuf<S> {
                     next_chunk_size: chunk_size,
                 });
             }
-            let payload = self.read_exact_vec(chunk_size).await?;
+            // Grow by doubling, but never past `max_bytes` (the reserved budget).
+            let need = out.len() + chunk_size;
+            if need > out.capacity() {
+                let target = need.max(out.capacity().saturating_mul(2)).min(max_bytes);
+                out.reserve_exact(target - out.len());
+            }
+            self.read_exact_append(&mut out, chunk_size).await?;
             self.expect_crlf().await?;
-            out.extend_from_slice(&payload);
         }
     }
 }
@@ -1455,7 +2092,11 @@ fn redact_url_for_log(url: &str) -> String {
 fn parse_chunk_size_line(line: &[u8]) -> std::io::Result<usize> {
     let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size");
     let text = std::str::from_utf8(line).map_err(|_| bad())?;
-    let hex = text.split(';').next().unwrap_or("").trim_matches(|c| c == ' ' || c == '\t' || c == '\r' || c == '\n');
+    let hex = text
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| c == ' ' || c == '\t' || c == '\r' || c == '\n');
     if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(bad());
     }
@@ -1505,18 +2146,38 @@ where
 struct ParsedHeaders {
     first_line: String,
     headers: Vec<(String, String)>,
+    /// The block was not UTF-8 (obs-text such as Latin-1 file names): each byte was read as
+    /// one char U+0000..U+00FF and `serialize` writes it back as that byte.
+    latin1: bool,
 }
 
 impl ParsedHeaders {
     fn parse(raw: &[u8]) -> Option<Self> {
-        let text = String::from_utf8_lossy(raw);
+        let (text, latin1) = match std::str::from_utf8(raw) {
+            Ok(t) => (std::borrow::Cow::Borrowed(t), false),
+            Err(_) => (
+                std::borrow::Cow::Owned(raw.iter().map(|&b| b as char).collect::<String>()),
+                true,
+            ),
+        };
         let mut lines = text.split("\r\n");
         let first_line = lines.next()?.to_string();
         if first_line.is_empty() {
             return None;
         }
-        let mut headers = Vec::new();
+        let mut headers: Vec<(String, String)> = Vec::new();
         for line in lines {
+            if line.starts_with([' ', '\t']) {
+                // obs-fold: a continuation of the previous value, joined with one space.
+                if let Some((_, v)) = headers.last_mut() {
+                    let more = line.trim();
+                    if !more.is_empty() {
+                        v.push(' ');
+                        v.push_str(more);
+                    }
+                }
+                continue;
+            }
             if let Some((k, v)) = line.split_once(':') {
                 headers.push((k.trim().to_string(), v.trim().to_string()));
             }
@@ -1524,7 +2185,22 @@ impl ParsedHeaders {
         Some(Self {
             first_line,
             headers,
+            latin1,
         })
+    }
+
+    fn push_text(&self, out: &mut Vec<u8>, s: &str) {
+        if !self.latin1 {
+            out.extend_from_slice(s.as_bytes());
+            return;
+        }
+        let mut b = [0u8; 4];
+        for ch in s.chars() {
+            match u8::try_from(ch as u32) {
+                Ok(byte) => out.push(byte),
+                Err(_) => out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes()),
+            }
+        }
     }
 
     fn get(&self, name: &str) -> Option<&str> {
@@ -1589,7 +2265,11 @@ impl ParsedHeaders {
     /// conflicting `Content-Length`, instead of guessing and desyncing the connection.
     fn request_framing_error(&self) -> Option<&'static str> {
         if self.has_transfer_encoding() {
-            if self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length")) {
+            if self
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            {
                 return Some("Transfer-Encoding with Content-Length");
             }
             if !self.is_chunked() {
@@ -1610,12 +2290,12 @@ impl ParsedHeaders {
 
     fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(512);
-        out.extend_from_slice(self.first_line.as_bytes());
+        self.push_text(&mut out, &self.first_line);
         out.extend_from_slice(b"\r\n");
         for (k, v) in &self.headers {
-            out.extend_from_slice(k.as_bytes());
+            self.push_text(&mut out, k);
             out.extend_from_slice(b": ");
-            out.extend_from_slice(v.as_bytes());
+            self.push_text(&mut out, v);
             out.extend_from_slice(b"\r\n");
         }
         out.extend_from_slice(b"\r\n");
@@ -1623,7 +2303,7 @@ impl ParsedHeaders {
     }
 }
 
-/// `POST /__ihateads_us__/xhr`: a remote UserScript's cross-origin request (see `gm_xhr`).
+/// `POST <prefix>xhr`: a remote UserScript's cross-origin request (see `gm_xhr`).
 /// Returns whether the connection must close.
 async fn us_xhr_endpoint<C>(
     client: &mut ConnBuf<C>,
@@ -1658,8 +2338,16 @@ where
     let req_content_len = req.content_length().unwrap_or(0);
     if !origin_ok || req.is_chunked() || req_content_len > crate::gm_xhr::MAX_REQ_BYTES {
         let resp = send_json(
-            if origin_ok { "413 Payload Too Large" } else { "403 Forbidden" },
-            if origin_ok { "payload too large" } else { "forbidden" },
+            if origin_ok {
+                "413 Payload Too Large"
+            } else {
+                "403 Forbidden"
+            },
+            if origin_ok {
+                "payload too large"
+            } else {
+                "forbidden"
+            },
         );
         client.inner.write_all(resp.as_bytes()).await?;
         client.inner.flush().await?;
@@ -1672,14 +2360,19 @@ where
     };
     let parsed = serde_json::from_slice::<crate::gm_xhr::XhrReq>(&body_bytes);
     let ua = req.get("user-agent").map(|s| s.to_string());
+    // The response body is written after its head, not appended to it (no extra copy).
+    let mut resp_body: Vec<u8> = Vec::new();
+    // The body's share of the page memory budget, held until it is written.
+    let mut resp_charge = None;
     let resp: Vec<u8> = match parsed {
         Err(_) => send_json("400 Bad Request", "invalid JSON body").into_bytes(),
         Ok(xr) => {
             let connects = {
                 let cfg = config.read().await;
-                let runs_here = matching_userscripts(&cfg.userscripts, domain)
-                    .iter()
-                    .any(|s| s.id == xr.id);
+                let runs_here = us_key_ok(req, &xr.id, domain)
+                    && matching_userscripts(&cfg.userscripts, domain)
+                        .iter()
+                        .any(|s| s.id == xr.id);
                 if runs_here {
                     crate::userscripts::cached_connects(&xr.id)
                 } else {
@@ -1692,9 +2385,12 @@ where
                     Err(e) => send_json("502 Bad Gateway", &e).into_bytes(),
                     Ok(r) => {
                         let clean = |v: &str| -> String {
-                            v.chars().filter(|c| (' '..='~').contains(c)).take(2048).collect()
+                            v.chars()
+                                .filter(|c| (' '..='~').contains(c))
+                                .take(2048)
+                                .collect()
                         };
-                        let mut head = format!(
+                        let head = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Iha-Status: {}\r\nX-Iha-Status-Text: {}\r\nX-Iha-Final-Url: {}\r\nX-Iha-Headers: {}\r\nConnection: {}\r\n\r\n",
                             r.body.len(),
                             r.status,
@@ -1704,7 +2400,8 @@ where
                             if req_close { "close" } else { "keep-alive" }
                         )
                         .into_bytes();
-                        head.extend_from_slice(&r.body);
+                        resp_body = r.body;
+                        resp_charge = Some(r.charge);
                         head
                     }
                 },
@@ -1713,12 +2410,20 @@ where
     };
     let closes = req_close || !resp.starts_with(b"HTTP/1.1 200");
     client.inner.write_all(&resp).await?;
+    if !resp_body.is_empty() {
+        client.inner.write_all(&resp_body).await?;
+    }
     client.inner.flush().await?;
+    drop(resp_body);
+    drop(resp_charge);
     Ok(closes)
 }
 
-/// `GET|POST /__ihateads_us__/kv`: a remote UserScript's shared values (see `gm_values`).
-/// Returns whether the connection must close.
+/// The request carries the page key issued to script `id` on this host.
+fn us_key_ok(req: &ParsedHeaders, id: &str, domain: &str) -> bool {
+    crate::userscripts::check_page_key(req.get(crate::userscripts::KEY_HEADER), id, domain)
+}
+
 /// A userscript endpoint request comes from the page itself (same origin, fetch/XHR).
 fn us_endpoint_same_origin(req: &ParsedHeaders, domain: &str, method: &str) -> bool {
     let page_origin = format!("https://{}", domain.to_ascii_lowercase());
@@ -1727,7 +2432,11 @@ fn us_endpoint_same_origin(req: &ParsedHeaders, domain: &str, method: &str) -> b
         .unwrap_or(true)
         && req
             .get("origin")
-            .map(|o| o.trim().trim_end_matches('/').eq_ignore_ascii_case(&page_origin))
+            .map(|o| {
+                o.trim()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(&page_origin)
+            })
             .unwrap_or(!method.eq_ignore_ascii_case("POST"))
         && req
             .get("sec-fetch-dest")
@@ -1735,7 +2444,54 @@ fn us_endpoint_same_origin(req: &ParsedHeaders, domain: &str, method: &str) -> b
             .unwrap_or(true)
 }
 
-/// `POST /__ihateads_us__/dl`: `GM_download` saves a file in the Download folder.
+/// Page-key id of the in-page installer (never a valid script id).
+const US_INSTALLER_KEY_ID: &str = "#us-installer";
+/// Placeholder for the installer's page key in `us_installer.js`.
+const US_INSTALLER_KEY_PLACEHOLDER: &str = "@@IHATEADS-US-INSTALLER-KEY@@";
+
+/// `POST <prefix>install` comes from the installer this daemon put in the page:
+/// same origin, JSON (a cross-site caller needs a preflight we never answer) and the
+/// installer's page key.
+fn us_install_request_ok(req: &ParsedHeaders, domain: &str) -> bool {
+    let origin_ok = req
+        .get("origin")
+        .map(|o| {
+            o.trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(&format!("https://{}", domain))
+        })
+        .unwrap_or(false);
+    let json = req
+        .get("content-type")
+        .map(|c| {
+            c.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        })
+        .unwrap_or(false);
+    origin_ok
+        && json
+        && us_endpoint_same_origin(req, domain, "POST")
+        && gesture_flag_set(req.get(GESTURE_HEADER))
+        && us_key_ok(req, US_INSTALLER_KEY_ID, domain)
+}
+
+/// The installer scriptlet with a fresh page key for `host`; `None` when no key can be made.
+fn userscript_installer_scriptlet(host: &str) -> Option<String> {
+    let key = crate::userscripts::issue_page_key(US_INSTALLER_KEY_ID, host)?;
+    Some(
+        USERSCRIPT_INSTALLER_SCRIPTLET
+            .replacen(US_INSTALLER_KEY_PLACEHOLDER, &key, 1)
+            .replace(
+                crate::userscripts::STORED_PREFIX,
+                crate::userscripts::virtual_prefix(),
+            ),
+    )
+}
+
+/// `POST <prefix>dl`: `GM_download` saves a file in the Download folder.
 async fn us_dl_endpoint<C>(
     client: &mut ConnBuf<C>,
     req: &ParsedHeaders,
@@ -1749,23 +2505,46 @@ where
     let n = req.content_length().unwrap_or(0);
     let origin_ok = req
         .get("origin")
-        .map(|o| o.trim().trim_end_matches('/').eq_ignore_ascii_case(&format!("https://{}", domain)))
+        .map(|o| {
+            o.trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(&format!("https://{}", domain))
+        })
         .unwrap_or(false)
         && us_endpoint_same_origin(req, domain, method);
     let (status, body): (&str, serde_json::Value) = if !method.eq_ignore_ascii_case("POST") {
-        ("405 Method Not Allowed", serde_json::json!({"ok": false, "error": "method"}))
+        (
+            "405 Method Not Allowed",
+            serde_json::json!({"ok": false, "error": "method"}),
+        )
     } else if !origin_ok {
-        ("403 Forbidden", serde_json::json!({"ok": false, "error": "forbidden"}))
+        (
+            "403 Forbidden",
+            serde_json::json!({"ok": false, "error": "forbidden"}),
+        )
     } else if req.is_chunked() || n > 64 * 1024 {
-        ("413 Payload Too Large", serde_json::json!({"ok": false, "error": "payload too large"}))
+        (
+            "413 Payload Too Large",
+            serde_json::json!({"ok": false, "error": "payload too large"}),
+        )
     } else {
-        let bytes = if n > 0 { client.read_exact_vec(n).await? } else { Vec::new() };
+        let bytes = if n > 0 {
+            client.read_exact_vec(n).await?
+        } else {
+            Vec::new()
+        };
         match serde_json::from_slice::<crate::us_download::DlReq>(&bytes) {
-            Err(_) => ("400 Bad Request", serde_json::json!({"ok": false, "error": "invalid JSON body"})),
+            Err(_) => (
+                "400 Bad Request",
+                serde_json::json!({"ok": false, "error": "invalid JSON body"}),
+            ),
             Ok(dr) => {
                 let connects = {
                     let cfg = config.read().await;
-                    let runs_here = matching_userscripts(&cfg.userscripts, domain).iter().any(|s| s.id == dr.id);
+                    let runs_here = us_key_ok(req, &dr.id, domain)
+                        && matching_userscripts(&cfg.userscripts, domain)
+                            .iter()
+                            .any(|s| s.id == dr.id);
                     if runs_here && crate::userscripts::cached_can_download(&dr.id) {
                         crate::userscripts::cached_connects(&dr.id)
                     } else {
@@ -1773,14 +2552,23 @@ where
                     }
                 };
                 match connects {
-                    None => ("403 Forbidden", serde_json::json!({"ok": false, "error": "script may not download here"})),
+                    None => (
+                        "403 Forbidden",
+                        serde_json::json!({"ok": false, "error": "script may not download here"}),
+                    ),
                     Some(mut c) => {
                         // The page's own host is always allowed, as for a browser download.
                         c.push("self".into());
                         let ua = req.get("user-agent").map(|s| s.to_string());
                         match crate::us_download::save(&dr, domain, &c, ua.as_deref()).await {
-                            Ok((name, bytes)) => ("200 OK", serde_json::json!({"ok": true, "name": name, "bytes": bytes})),
-                            Err(e) => ("502 Bad Gateway", serde_json::json!({"ok": false, "error": e})),
+                            Ok((name, bytes)) => (
+                                "200 OK",
+                                serde_json::json!({"ok": true, "name": name, "bytes": bytes}),
+                            ),
+                            Err(e) => (
+                                "502 Bad Gateway",
+                                serde_json::json!({"ok": false, "error": e}),
+                            ),
                         }
                     }
                 }
@@ -1799,7 +2587,7 @@ where
     Ok(true)
 }
 
-/// `POST /__ihateads_us__/inspect` (script store pages): what a `.user.js` asks for, shown by
+/// `POST <prefix>inspect` (script store pages): what a `.user.js` asks for, shown by
 /// the in-page installer before the user installs it (sites, `@grant`, `@connect`, libraries).
 async fn us_inspect_endpoint<C>(
     client: &mut ConnBuf<C>,
@@ -1815,29 +2603,47 @@ where
         url: String,
     }
     let n = req.content_length().unwrap_or(0);
-    let (status, body): (&str, serde_json::Value) = if !method.eq_ignore_ascii_case("POST")
-        || !us_endpoint_same_origin(req, domain, method)
-    {
-        ("403 Forbidden", serde_json::json!({"ok": false, "error": "forbidden"}))
-    } else if req.is_chunked() || n > 4096 {
-        ("413 Payload Too Large", serde_json::json!({"ok": false, "error": "payload too large"}))
-    } else {
-        let bytes = if n > 0 { client.read_exact_vec(n).await? } else { Vec::new() };
-        match serde_json::from_slice::<InspectReq>(&bytes)
-            .map_err(|_| "invalid JSON body".to_string())
-            .and_then(|r| validate_userscript_install_url(&r.url).map_err(|e| e.to_string()))
-        {
-            Err(e) => ("400 Bad Request", serde_json::json!({"ok": false, "error": e})),
-            Ok(url) => match crate::filter::fetch_url_limited(&url, 5, 4 * 1024 * 1024).await {
-                Ok(src) if src.contains("==UserScript==") => {
-                    let m = crate::userscripts::parse_meta(&src);
-                    ("200 OK", userscript_meta_json(&m))
-                }
-                Ok(_) => ("422 Unprocessable Entity", serde_json::json!({"ok": false, "error": "not a userscript"})),
-                Err(e) => ("502 Bad Gateway", serde_json::json!({"ok": false, "error": e})),
-            },
-        }
-    };
+    let (status, body): (&str, serde_json::Value) =
+        if !method.eq_ignore_ascii_case("POST") || !us_endpoint_same_origin(req, domain, method) {
+            (
+                "403 Forbidden",
+                serde_json::json!({"ok": false, "error": "forbidden"}),
+            )
+        } else if req.is_chunked() || n > 4096 {
+            (
+                "413 Payload Too Large",
+                serde_json::json!({"ok": false, "error": "payload too large"}),
+            )
+        } else {
+            let bytes = if n > 0 {
+                client.read_exact_vec(n).await?
+            } else {
+                Vec::new()
+            };
+            match serde_json::from_slice::<InspectReq>(&bytes)
+                .map_err(|_| "invalid JSON body".to_string())
+                .and_then(|r| validate_userscript_install_url(&r.url).map_err(|e| e.to_string()))
+            {
+                Err(e) => (
+                    "400 Bad Request",
+                    serde_json::json!({"ok": false, "error": e}),
+                ),
+                Ok(url) => match crate::filter::fetch_url_limited(&url, 5, 4 * 1024 * 1024).await {
+                    Ok(src) if src.contains("==UserScript==") => {
+                        let m = crate::userscripts::parse_meta(&src);
+                        ("200 OK", userscript_meta_json(&m))
+                    }
+                    Ok(_) => (
+                        "422 Unprocessable Entity",
+                        serde_json::json!({"ok": false, "error": "not a userscript"}),
+                    ),
+                    Err(e) => (
+                        "502 Bad Gateway",
+                        serde_json::json!({"ok": false, "error": e}),
+                    ),
+                },
+            }
+        };
     let body = body.to_string();
     let resp = format!(
         "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{}",
@@ -1869,7 +2675,7 @@ pub fn userscript_meta_json(m: &crate::userscripts::Meta) -> serde_json::Value {
     })
 }
 
-/// `POST /__ihateads_us__/err`: a userscript reports an error (kept in memory for the WebUI).
+/// `POST <prefix>err`: a userscript reports an error (kept in memory for the WebUI).
 async fn us_err_endpoint<C>(
     client: &mut ConnBuf<C>,
     req: &ParsedHeaders,
@@ -1887,7 +2693,11 @@ where
     } else if req.is_chunked() || n > crate::us_errors::MAX_BODY {
         "413 Payload Too Large"
     } else {
-        let bytes = if n > 0 { client.read_exact_vec(n).await? } else { Vec::new() };
+        let bytes = if n > 0 {
+            client.read_exact_vec(n).await?
+        } else {
+            Vec::new()
+        };
         match serde_json::from_slice::<crate::us_errors::Report>(&bytes) {
             Ok(r) => match crate::userscripts::safe_id(&r.id) {
                 Some(id) if crate::userscripts::cached_version(&id).is_some() => {
@@ -1910,6 +2720,8 @@ where
     Ok(closes)
 }
 
+/// `GET|POST <prefix>kv`: a remote UserScript's shared values (see `gm_values`).
+/// Returns whether the connection must close.
 async fn us_kv_endpoint<C>(
     client: &mut ConnBuf<C>,
     req: &ParsedHeaders,
@@ -1926,10 +2738,17 @@ where
     let same_site = us_endpoint_same_origin(req, domain, method);
     let runs_here = |cfg: &crate::config::Config, id: &str| {
         crate::userscripts::safe_id(id).is_some()
-            && matching_userscripts(&cfg.userscripts, domain).iter().any(|s| s.id == id)
+            && matching_userscripts(&cfg.userscripts, domain)
+                .iter()
+                .any(|s| s.id == id)
     };
+    // Only the script's own wrapper holds the page key (see `userscripts::issue_page_key`).
+    let key_ok = |id: &str| us_key_ok(req, id, domain);
     let (status, body): (&str, String) = if !same_site {
-        ("403 Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}".into())
+        (
+            "403 Forbidden",
+            "{\"ok\":false,\"error\":\"forbidden\"}".into(),
+        )
     } else if is_get {
         let id = target
             .split_once('?')
@@ -1939,28 +2758,53 @@ where
             .find_map(|kv| kv.strip_prefix("id="))
             .map(|v| v.replace("%2D", "-").replace("%5F", "_"))
             .unwrap_or_default();
-        let ok = { let cfg = config.read().await; runs_here(&cfg, &id) };
+        let ok = key_ok(&id) && {
+            let cfg = config.read().await;
+            runs_here(&cfg, &id)
+        };
         if ok {
             ("200 OK", crate::gm_values::get_json(&id))
         } else {
-            ("403 Forbidden", "{\"ok\":false,\"error\":\"script does not run on this site\"}".into())
+            (
+                "403 Forbidden",
+                "{\"ok\":false,\"error\":\"script does not run on this site\"}".into(),
+            )
         }
     } else if method.eq_ignore_ascii_case("POST") {
         let n = req.content_length().unwrap_or(0);
         if req.is_chunked() || n > crate::gm_values::MAX_UPDATE_BYTES {
-            ("413 Payload Too Large", "{\"ok\":false,\"error\":\"payload too large\"}".into())
+            (
+                "413 Payload Too Large",
+                "{\"ok\":false,\"error\":\"payload too large\"}".into(),
+            )
         } else {
-            let bytes = if n > 0 { client.read_exact_vec(n).await? } else { Vec::new() };
+            let bytes = if n > 0 {
+                client.read_exact_vec(n).await?
+            } else {
+                Vec::new()
+            };
             match serde_json::from_slice::<crate::gm_values::Update>(&bytes) {
-                Err(_) => ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid JSON body\"}".into()),
+                Err(_) => (
+                    "400 Bad Request",
+                    "{\"ok\":false,\"error\":\"invalid JSON body\"}".into(),
+                ),
                 Ok(up) => {
-                    let ok = { let cfg = config.read().await; runs_here(&cfg, &up.id) };
+                    let ok = key_ok(&up.id) && {
+                        let cfg = config.read().await;
+                        runs_here(&cfg, &up.id)
+                    };
                     if !ok {
-                        ("403 Forbidden", "{\"ok\":false,\"error\":\"script does not run on this site\"}".into())
+                        (
+                            "403 Forbidden",
+                            "{\"ok\":false,\"error\":\"script does not run on this site\"}".into(),
+                        )
                     } else {
                         match crate::gm_values::apply(&up) {
                             Ok(()) => ("200 OK", "{\"ok\":true}".into()),
-                            Err(e) => ("507 Insufficient Storage", serde_json::json!({"ok": false, "error": e}).to_string()),
+                            Err(e) => (
+                                "507 Insufficient Storage",
+                                serde_json::json!({"ok": false, "error": e}).to_string(),
+                            ),
                         }
                     }
                 }
@@ -2059,6 +2903,21 @@ where
         let host_hdr = req.get("host").map(|s| s.to_string());
         let (domain, _) = parse_host_header(host_hdr.as_deref().or(default_host).unwrap_or(""));
 
+        // Over TLS the request must name the host the connection was opened (and the
+        // certificate minted) for; otherwise rules and same-origin endpoints would judge
+        // one name while the bytes go to another (HTTP/1.1 is forced, so browsers never
+        // coalesce hosts on one connection).
+        if scheme == "https"
+            && !request_host_matches_sni(&target, host_hdr.as_deref(), default_host)
+        {
+            client
+                .inner
+                .write_all(b"HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await?;
+            let _ = client.inner.flush().await;
+            return Ok(());
+        }
+
         let full_url = if target.starts_with("http://") || target.starts_with("https://") {
             target.clone()
         } else {
@@ -2084,10 +2943,13 @@ where
             }
             None => wants_html,
         };
-        let match_html_scripts = is_get && !is_range && !is_media && wants_html && is_document_request;
+        let match_html_scripts =
+            is_get && !is_range && !is_media && wants_html && is_document_request;
         let is_frame_request = req
             .get("sec-fetch-dest")
-            .map(|d| d.trim().eq_ignore_ascii_case("iframe") || d.trim().eq_ignore_ascii_case("frame"))
+            .map(|d| {
+                d.trim().eq_ignore_ascii_case("iframe") || d.trim().eq_ignore_ascii_case("frame")
+            })
             .unwrap_or(false);
 
         let is_yt = !domain.is_empty() && is_youtube_domain(&domain);
@@ -2099,6 +2961,7 @@ where
             strip_tracking_params,
             element_picker_enabled,
             collapse_empty_ads,
+            cookie_auto_reject,
             fb_desktop_ua,
             us_desktop,
             mut matched_scripts,
@@ -2134,11 +2997,13 @@ where
                 cfg.strip_tracking_params,
                 cfg.element_picker_enabled,
                 cfg.collapse_empty_ads,
+                cfg.cookie_auto_reject,
                 fb_ua,
                 us_desktop,
                 matched,
             )
         };
+        let picker_cache_bypass = picker_cache_bypass_now(enabled && element_picker_enabled);
         let referer_host = req.get("referer").map(extract_referer_host).unwrap_or("");
         let eff_anti_adblock = anti_adblock_enabled
             && !is_adblock_test_domain(&domain)
@@ -2152,10 +3017,13 @@ where
         // GM_setValue), answered only on sites where that script runs.
         if enabled
             && !domain.is_empty()
-            && (target == crate::gm_values::KV_PATH
-                || target.starts_with(&format!("{}?", crate::gm_values::KV_PATH)))
+            && crate::userscripts::is_endpoint(&target, crate::gm_values::KV_NAME, true)
         {
-            if Box::pin(us_kv_endpoint(client, &req, &domain, &method, &target, config)).await? {
+            if Box::pin(us_kv_endpoint(
+                client, &req, &domain, &method, &target, config,
+            ))
+            .await?
+            {
                 return Ok(());
             }
             continue;
@@ -2165,7 +3033,7 @@ where
         if enabled
             && !domain.is_empty()
             && is_userscript_store_domain(&domain)
-            && target == "/__ihateads_us__/inspect"
+            && crate::userscripts::is_endpoint(&target, "inspect", false)
         {
             if Box::pin(us_inspect_endpoint(client, &req, &domain, &method)).await? {
                 return Ok(());
@@ -2174,7 +3042,10 @@ where
         }
 
         // Same-origin endpoint where `GM_download` saves a file in the Download folder.
-        if enabled && !domain.is_empty() && target == crate::us_download::DL_PATH {
+        if enabled
+            && !domain.is_empty()
+            && crate::userscripts::is_endpoint(&target, crate::us_download::DL_NAME, false)
+        {
             if Box::pin(us_dl_endpoint(client, &req, &domain, &method, config)).await? {
                 return Ok(());
             }
@@ -2182,32 +3053,121 @@ where
         }
 
         // Same-origin endpoint where a remote UserScript reports its errors (WebUI error log).
-        if enabled && !domain.is_empty() && target == crate::us_errors::ERR_PATH {
+        if enabled
+            && !domain.is_empty()
+            && crate::userscripts::is_endpoint(&target, crate::us_errors::ERR_NAME, false)
+        {
             if Box::pin(us_err_endpoint(client, &req, &domain, &method)).await? {
                 return Ok(());
             }
             continue;
         }
 
-        // Same-origin virtual endpoint serving cached remote UserScripts.
-        if (is_get || is_head) && target.starts_with(crate::userscripts::VIRTUAL_PREFIX) {
-            let rest = &target[crate::userscripts::VIRTUAL_PREFIX.len()..];
+        // Same-origin virtual endpoint serving cached remote UserScripts. Only a script that
+        // runs on this site is answered; anything else goes to the site like any request, so a
+        // page cannot probe for installed scripts or mint keys for scripts it never runs.
+        let us_virtual_id = if (is_get || is_head)
+            && enabled
+            && !domain.is_empty()
+            && target.starts_with(crate::userscripts::virtual_prefix())
+        {
+            let rest = &target[crate::userscripts::virtual_prefix().len()..];
             let name = rest.split(['?', '#']).next().unwrap_or("");
             let id = name.strip_suffix(".js").unwrap_or(name);
-            let body = crate::userscripts::safe_id(id).and_then(|i| crate::userscripts::cached_body(&i));
+            match crate::userscripts::safe_id(id) {
+                Some(i) => {
+                    let cfg = config.read().await;
+                    matching_userscripts(&cfg.userscripts, &domain)
+                        .iter()
+                        .any(|s| s.id == i)
+                        .then_some(i)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some(id) = us_virtual_id {
+            let safe = Some(id);
+            let body = safe.as_deref().and_then(crate::userscripts::cached_body);
+            // A script load gets a fresh page key in place of the placeholder; the body is
+            // then never cached, or a page could read the key back from the HTTP cache.
+            let key = match (&safe, &body) {
+                (Some(i), Some(b))
+                    if !domain.is_empty()
+                        && crate::userscripts::split_at_key(b).is_some()
+                        && crate::userscripts::loads_as_script(req.get("sec-fetch-dest")) =>
+                {
+                    crate::userscripts::issue_page_key(i, &domain)
+                }
+                _ => None,
+            };
             let resp_head = match &body {
                 Some(b) => format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-                    b.len()
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                    b.len(),
+                    if crate::userscripts::split_at_key(b).is_some() { "no-store" } else { "public, max-age=86400" }
                 ),
                 None => "HTTP/1.1 404 Not Found\r\nContent-Type: application/javascript\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".to_string(),
             };
             client.inner.write_all(resp_head.as_bytes()).await?;
             if let (Some(b), false) = (&body, is_head) {
-                client.inner.write_all(b.as_bytes()).await?;
+                match (key.as_deref(), crate::userscripts::split_at_key(b)) {
+                    (Some(k), Some((head, tail))) => {
+                        client.inner.write_all(head.as_bytes()).await?;
+                        client.inner.write_all(k.as_bytes()).await?;
+                        client.inner.write_all(tail.as_bytes()).await?;
+                    }
+                    _ => client.inner.write_all(b.as_bytes()).await?,
+                }
             }
             client.inner.flush().await?;
             return Ok(());
+        }
+
+        // Debug page log: the in-page reporter's counts (only while the page log is on).
+        if enabled
+            && method.eq_ignore_ascii_case("POST")
+            && target == "/__ihateads_dbg__/report"
+            && crate::debuglog::pages_on()
+        {
+            let len = req.content_length().unwrap_or(0);
+            if req.is_chunked() || len > 16 * 1024 {
+                let resp = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                client.inner.write_all(resp.as_bytes()).await?;
+                client.inner.flush().await?;
+                return Ok(());
+            }
+            let body_bytes = if len > 0 {
+                client.read_exact_vec(len).await?
+            } else {
+                Vec::new()
+            };
+            let get_hdr = |name: &str| req.get(name).map(|v| v.to_string());
+            let ok = validate_picker_request(&get_hdr, &domain).is_ok();
+            if ok {
+                if let Some((url, hidden, top, errors)) = crate::debuglog::parse_report(&body_bytes)
+                {
+                    crate::debuglog::page_report(&url, hidden, top, errors);
+                }
+            }
+            let status = if ok {
+                "204 No Content"
+            } else {
+                "403 Forbidden"
+            };
+            let conn = if req.wants_close() {
+                "close"
+            } else {
+                "keep-alive"
+            };
+            let resp = format!("HTTP/1.1 {}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: {}\r\n\r\n", status, conn);
+            client.inner.write_all(resp.as_bytes()).await?;
+            client.inner.flush().await?;
+            if req.wants_close() {
+                return Ok(());
+            }
+            continue;
         }
 
         // Same-origin virtual endpoint for In-Page Element Picker (zero CORS/CSP issues).
@@ -2252,7 +3212,7 @@ where
             };
 
             let get_hdr = |name: &str| req.get(name).map(|v| v.to_string());
-            let checked = validate_picker_request(&get_hdr, &domain)
+            let checked = validate_picker_add(&get_hdr, &domain)
                 .map_err(|e| ("HTTP/1.1 403 Forbidden", e))
                 .and_then(|()| {
                     parse_and_validate_picker_body(&body_bytes, &domain)
@@ -2281,12 +3241,8 @@ where
                             ("HTTP/1.1 429 Too Many Requests", json)
                         }
                         other => {
-                            if let Some(Ok(cfg_clone)) = other {
-                                let flt_clone = filter.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    flt_clone.load_from_disk(&cfg_clone);
-                                })
-                                .await;
+                            if let Some(Ok(_)) = other {
+                                schedule_picker_rebuild(filter.clone(), config.clone());
                             }
                             let json = serde_json::json!({ "ok": true, "rule": rule }).to_string();
                             ("HTTP/1.1 200 OK", json)
@@ -2347,7 +3303,7 @@ where
         if enabled
             && !domain.is_empty()
             && method.eq_ignore_ascii_case("POST")
-            && target == crate::gm_xhr::XHR_PATH
+            && crate::userscripts::is_endpoint(&target, crate::gm_xhr::XHR_NAME, false)
         {
             if Box::pin(us_xhr_endpoint(client, &req, &domain, config)).await? {
                 return Ok(());
@@ -2360,11 +3316,22 @@ where
             && !domain.is_empty()
             && is_userscript_store_domain(&domain)
             && method.eq_ignore_ascii_case("POST")
-            && target == "/__ihateads_us__/install"
+            && crate::userscripts::is_endpoint(&target, "install", false)
         {
             let req_close = req.wants_close();
             let req_chunked = req.is_chunked();
             let req_content_len = req.content_length().unwrap_or(0);
+            if !us_install_request_ok(&req, &domain) {
+                let err_json = r#"{"ok":false,"error":"forbidden"}"#;
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                    err_json.len(),
+                    err_json
+                );
+                client.inner.write_all(resp.as_bytes()).await?;
+                client.inner.flush().await?;
+                return Ok(());
+            }
             if req_content_len > 4096 {
                 let err_json = r#"{"ok":false,"error":"payload too large"}"#;
                 let resp = format!(
@@ -2404,7 +3371,8 @@ where
                 url: String,
             }
 
-            let (status_line, resp_body) = match serde_json::from_slice::<UsInstallReq>(&body_bytes) {
+            let (status_line, resp_body) = match serde_json::from_slice::<UsInstallReq>(&body_bytes)
+            {
                 Ok(parsed) => match validate_userscript_install_url(&parsed.url) {
                     Ok(valid_url) => {
                         let source = userscript_source_from_url(&valid_url);
@@ -2427,8 +3395,10 @@ where
                         let mut new_id: Option<String> = None;
                         {
                             let mut cfg = config.write().await;
-                            if let Some(existing) =
-                                cfg.userscripts.iter_mut().find(|u| u.source_url == valid_url)
+                            if let Some(existing) = cfg
+                                .userscripts
+                                .iter_mut()
+                                .find(|u| u.source_url == valid_url)
                             {
                                 let changed = !existing.enabled;
                                 existing.enabled = true;
@@ -2438,11 +3408,8 @@ where
                                 }
                                 already_installed_name = Some(existing_name);
                             } else {
-                                let id = userscript_safe_id(
-                                    &display_name,
-                                    &valid_url,
-                                    &cfg.userscripts,
-                                );
+                                let id =
+                                    userscript_safe_id(&display_name, &valid_url, &cfg.userscripts);
                                 cfg.userscripts.push(crate::config::UserScript {
                                     id: id.clone(),
                                     name: display_name.clone(),
@@ -2489,9 +3456,8 @@ where
                     }
                 },
                 Err(_) => {
-                    let json =
-                        serde_json::json!({ "ok": false, "error": "invalid JSON body" })
-                            .to_string();
+                    let json = serde_json::json!({ "ok": false, "error": "invalid JSON body" })
+                        .to_string();
                     ("HTTP/1.1 400 Bad Request", json)
                 }
             };
@@ -2548,7 +3514,10 @@ where
             // user's allow list or the essential-service list already let this host through.
             let mut web_redirect: Option<crate::webfilter::Redirect> = None;
             if !decision.blocked
-                && !matches!(decision.reason, Some("custom_allow") | Some("essential_allow"))
+                && !matches!(
+                    decision.reason,
+                    Some("custom_allow") | Some("essential_allow") | Some("temp_allow")
+                )
             {
                 let source_url = req
                     .get("referer")
@@ -2563,7 +3532,9 @@ where
                     .unwrap_or_else(|| full_url.clone());
                 let rtype = crate::webfilter::request_type(req.get("sec-fetch-dest"), &target);
                 if let crate::webfilter::NetDecision::Block(r) =
-                    filter.web().check_request(&full_url, &source_url, rtype, &method)
+                    filter
+                        .web()
+                        .check_request(&full_url, &source_url, rtype, &method)
                 {
                     decision = crate::filter::BlockDecision {
                         blocked: true,
@@ -2574,7 +3545,28 @@ where
             }
             if decision.blocked {
                 let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                stats.record_https_for(&domain, Some(&redact_url_for_log(&full_url)), true, decision.reason, latency_ms, client_uid);
+                stats.record_https_for(
+                    &domain,
+                    Some(&redact_url_for_log(&full_url)),
+                    true,
+                    decision.reason,
+                    latency_ms,
+                    client_uid,
+                );
+                if crate::debuglog::har_on() {
+                    crate::debuglog::record_request(crate::debuglog::HarEntry {
+                        started_ms: 0,
+                        method: method.clone(),
+                        url: full_url.clone(),
+                        status: 0,
+                        status_text: "Blocked".to_string(),
+                        req_headers: crate::debuglog::clean_headers(&req.headers),
+                        resp_headers: Vec::new(),
+                        wait_ms: latency_ms,
+                        blocked: Some(decision.reason.unwrap_or("filter").to_string()),
+                        uid: client_uid,
+                    });
+                }
                 if let Some(uid) = client_uid {
                     if uid > 0 {
                         stats.record_app_hit(uid, true);
@@ -2596,8 +3588,7 @@ where
                 let resp = if let Some(r) = &web_redirect {
                     can_keepalive = false;
                     build_redirect_response(r)
-                } else if collapse_empty_ads
-                    && is_frame_document_request(req.get("sec-fetch-dest"))
+                } else if collapse_empty_ads && is_frame_document_request(req.get("sec-fetch-dest"))
                 {
                     can_keepalive = false;
                     build_blocked_frame_response()
@@ -2644,6 +3635,7 @@ where
         }
 
         let has_userscripts = !matched_scripts.is_empty();
+        let us_allow_html = matched_scripts.iter().any(|s| s.allow_html);
         let is_cf_target = is_cloudflare_challenge_target(&target);
         let inject_candidate = enabled
             && is_get
@@ -2657,6 +3649,18 @@ where
             && collapse_empty_ads
             && !is_yt
             && !is_reddit
+            && !domain.is_empty()
+            && !filter.is_collapse_exempt_site(&domain);
+        // Cookie banner auto-reject: same exemptions as the collapse scriptlet (user allowlist,
+        // essential sites); YouTube/Google consent pages are included on purpose.
+        // Clean links (address bar, page links, copy-link / share buttons): with the URL
+        // Tracking Stripper, never on sign-in / OAuth pages.
+        let eff_clean_links = inject_candidate
+            && strip_tracking_params
+            && !domain.is_empty()
+            && should_strip_tracking_for_request(&domain, &target, true);
+        let eff_cookie = inject_candidate
+            && cookie_auto_reject
             && !domain.is_empty()
             && !filter.is_collapse_exempt_site(&domain);
         let is_us_store = enabled && !domain.is_empty() && is_userscript_store_domain(&domain);
@@ -2677,6 +3681,8 @@ where
             || privacy_shield_enabled
             || element_picker_enabled
             || eff_collapse
+            || eff_cookie
+            || eff_clean_links
             || is_us_store;
         // Cosmetic CSS is built only for responses that may get injected, and only once the
         // response is known to be injectable, unless it alone decides whether to inject
@@ -2692,20 +3698,16 @@ where
 
         // Request br/gzip-compressed HTML (20-35% smaller via Brotli, 5x-10x smaller than identity)
         // so we can decompress in Rust, inject CSS/scripts, and serve cleanly.
+        // Only encodings the client itself accepts are asked for, so a body that is forwarded
+        // unchanged (injection skipped, page too large, budget busy) is always one it can read.
         if should_inject_html {
-            let mut replaced = false;
-            for (k, v) in &mut req.headers {
-                if k.eq_ignore_ascii_case("accept-encoding") {
-                    *v = "br, gzip".to_string();
-                    replaced = true;
-                }
-            }
-            if !replaced {
-                req.headers
-                    .push(("Accept-Encoding".to_string(), "br, gzip".to_string()));
-            }
-            // Bypass Chrome stale 304 cache when Element Picker is active so 🎯 appears immediately.
-            if element_picker_enabled {
+            let wanted = inject_accept_encoding(req.get("accept-encoding"));
+            req.headers
+                .retain(|(k, _)| !k.eq_ignore_ascii_case("accept-encoding"));
+            req.headers.push(("Accept-Encoding".to_string(), wanted));
+            // Right after the Element Picker is turned on, skip the browser's cached copy so 🎯
+            // appears at once; later loads revalidate normally.
+            if picker_cache_bypass {
                 req.headers.retain(|(k, _)| {
                     !k.eq_ignore_ascii_case("if-none-match")
                         && !k.eq_ignore_ascii_case("if-modified-since")
@@ -2724,12 +3726,16 @@ where
             .map(|v| v.trim().eq_ignore_ascii_case("100-continue"))
             .unwrap_or(false);
         if expects_continue {
-            req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("expect"));
+            req.headers
+                .retain(|(k, _)| !k.eq_ignore_ascii_case("expect"));
             if (req_chunked || req_content_len > 0)
                 && !http_ver.eq_ignore_ascii_case("HTTP/1.0")
                 && client.buf.is_empty()
             {
-                client.inner.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                client
+                    .inner
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .await?;
                 client.inner.flush().await?;
             }
         }
@@ -2740,7 +3746,9 @@ where
         if req_chunked {
             client.copy_chunked_to(&mut upstream.inner).await?;
         } else if req_content_len > 0 {
-            client.copy_exact_to(req_content_len, &mut upstream.inner).await?;
+            client
+                .copy_exact_to(req_content_len, &mut upstream.inner)
+                .await?;
         }
         upstream.inner.flush().await?;
 
@@ -2776,7 +3784,33 @@ where
         }
         let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         if !domain.is_empty() {
-            stats.record_https_for(&domain, Some(&redact_url_for_log(&full_url)), false, None, latency_ms, client_uid);
+            stats.record_https_for(
+                &domain,
+                Some(&redact_url_for_log(&full_url)),
+                false,
+                None,
+                latency_ms,
+                client_uid,
+            );
+        }
+        if crate::debuglog::har_on() {
+            crate::debuglog::record_request(crate::debuglog::HarEntry {
+                started_ms: 0,
+                method: method.clone(),
+                url: full_url.clone(),
+                status,
+                status_text: resp_hdrs
+                    .first_line
+                    .splitn(3, ' ')
+                    .nth(2)
+                    .unwrap_or("")
+                    .to_string(),
+                req_headers: crate::debuglog::clean_headers(&req.headers),
+                resp_headers: crate::debuglog::clean_headers(&resp_hdrs.headers),
+                wait_ms: latency_ms,
+                blocked: None,
+                uid: client_uid,
+            });
         }
         if let Some(uid) = client_uid {
             if uid > 0 {
@@ -2795,7 +3829,12 @@ where
                 upstream.inner.write_all(&client.buf).await?;
                 client.buf.clear();
             }
-            tunnel_bidirectional(&mut client.inner, &mut upstream.inner, UPGRADED_IDLE_TIMEOUT).await;
+            tunnel_bidirectional(
+                &mut client.inner,
+                &mut upstream.inner,
+                UPGRADED_IDLE_TIMEOUT,
+            )
+            .await;
             return Ok(());
         }
 
@@ -2809,10 +3848,11 @@ where
             match resp_hdrs.content_length_strict() {
                 Ok(v) => v,
                 // HEAD / 1xx / 204 / 304 carry no body, so their CL does not frame anything.
-                Err(()) if method.eq_ignore_ascii_case("HEAD")
-                    || status == 204
-                    || status == 304
-                    || (100..200).contains(&status) =>
+                Err(())
+                    if method.eq_ignore_ascii_case("HEAD")
+                        || status == 204
+                        || status == 304
+                        || (100..200).contains(&status) =>
                 {
                     None
                 }
@@ -2853,7 +3893,11 @@ where
         // Never rewrite a navigation that becomes a download (saved/exported HTML files), finding 12.
         let is_attachment = resp_hdrs
             .get("content-disposition")
-            .map(|v| v.trim_start().to_ascii_lowercase().starts_with("attachment"))
+            .map(|v| {
+                v.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("attachment")
+            })
             .unwrap_or(false);
         let can_inject = should_inject_html
             && !no_body
@@ -2865,12 +3909,37 @@ where
             && (is_uncompressed || is_gzip || is_br)
             && (resp_chunked
                 || resp_content_len
-                    .map(|l| l <= MAX_COSMETIC_HTML_BYTES)
+                    .map(|l| l <= MAX_INJECT_HTML_BYTES)
                     .unwrap_or(false));
 
+        // Shared memory budget for all buffered pages (the daemon runs at oom_score_adj -1000,
+        // so it must not push memory pressure onto the apps): when the budget is used up by
+        // other tabs, this page streams through untouched instead of being buffered.
+        let mut chunked_limit = MAX_COSMETIC_HTML_BYTES;
+        let html_budget = if can_inject {
+            let want = resp_content_len
+                .filter(|_| !resp_chunked)
+                .unwrap_or(MAX_COSMETIC_HTML_BYTES);
+            let kib = |b: usize| b.div_ceil(1024).max(1) as u32;
+            match html_buffer_budget().try_acquire_many(kib(want)) {
+                Ok(p) => Some(p),
+                Err(_) if resp_chunked => {
+                    chunked_limit = CHUNKED_FALLBACK_BYTES;
+                    html_buffer_budget()
+                        .try_acquire_many(kib(CHUNKED_FALLBACK_BYTES))
+                        .ok()
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let can_inject = can_inject && html_budget.is_some();
+
         if can_inject {
+            let _html_budget = html_budget;
             let buffered_result = if resp_chunked {
-                upstream.read_chunked_bounded(MAX_COSMETIC_HTML_BYTES).await?
+                upstream.read_chunked_bounded(chunked_limit).await?
             } else if let Some(len) = resp_content_len {
                 ChunkedReadResult::Complete(upstream.read_exact_vec(len).await?)
             } else {
@@ -2883,6 +3952,17 @@ where
 
             match buffered_result {
                 ChunkedReadResult::Complete(raw_body) => {
+                    // Room to decode a compressed page, from the shared budget; when the budget
+                    // is busy the old 4 MiB limit applies (unreserved, as before).
+                    let (decode_limit, _decode_budget) = if is_br || is_gzip {
+                        let want = decode_allowance(raw_body.len());
+                        match html_buffer_budget().try_acquire_many(want.div_ceil(1024) as u32) {
+                            Ok(p) => (want, Some(p)),
+                            Err(_) => (MAX_COSMETIC_HTML_BYTES, None),
+                        }
+                    } else {
+                        (MAX_INJECT_HTML_BYTES, None)
+                    };
                     if css_wanted && !css_computed {
                         cosmetic_css = filter.cosmetic_css_cached(&domain);
                     }
@@ -2894,11 +3974,19 @@ where
                     let scripts_ok = csp_plan.scripts_allowed;
                     let styles_ok = csp_plan.styles_allowed;
                     let eff_picker = enabled && element_picker_enabled && scripts_ok;
-                    let pipe_css = if styles_ok { cosmetic_css.clone() } else { None };
+                    let pipe_css = if styles_ok {
+                        cosmetic_css.clone()
+                    } else {
+                        None
+                    };
                     let has_scripts = scripts_ok
                         && ((enabled
-                            && (eff_anti_adblock || privacy_shield_enabled || element_picker_enabled))
+                            && (eff_anti_adblock
+                                || privacy_shield_enabled
+                                || element_picker_enabled))
                             || eff_collapse
+                            || eff_cookie
+                            || eff_clean_links
                             || is_us_store
                             || has_userscripts
                             || us_desktop_page
@@ -2910,10 +3998,13 @@ where
                         is_br,
                         is_gzip,
                         is_uncompressed,
+                        decode_limit,
                         domain: domain.clone(),
                         filter: filter.clone(),
                         strip_scripts: enabled,
                         collapse: eff_collapse && scripts_ok,
+                        cookie_reject: eff_cookie && scripts_ok,
+                        clean_links: eff_clean_links && scripts_ok,
                         desktop: us_desktop_page && scripts_ok,
                         css: pipe_css,
                         anti_adblock: enabled && eff_anti_adblock && scripts_ok,
@@ -2943,7 +4034,7 @@ where
                                 has_styles,
                             );
                             if has_userscripts && scripts_ok {
-                                apply_userscript_csp(&mut resp_hdrs.headers);
+                                apply_userscript_csp_with(&mut resp_hdrs.headers, us_allow_html);
                             }
                             resp_hdrs.headers.retain(|(k, _)| {
                                 !k.eq_ignore_ascii_case("content-length")
@@ -2957,10 +4048,10 @@ where
                                     && !k.eq_ignore_ascii_case("repr-digest")
                                     && !k.eq_ignore_ascii_case("content-digest")
                                     && !(enabled
-                                        && element_picker_enabled
+                                        && picker_cache_bypass
                                         && k.eq_ignore_ascii_case("cache-control"))
                             });
-                            if enabled && element_picker_enabled {
+                            if enabled && picker_cache_bypass {
                                 resp_hdrs
                                     .headers
                                     .push(("Cache-Control".to_string(), "no-store".to_string()));
@@ -3040,8 +4131,7 @@ where
                 client.inner.write_all(&upstream.buf).await?;
                 upstream.buf.clear();
             }
-            let idle = upstream.timeout;
-            let _ = copy_until_eof_idle(&mut upstream.inner, &mut client.inner, idle).await;
+            let _ = upstream.copy_until_eof_to(&mut client.inner).await;
             client.inner.flush().await?;
             return Ok(());
         }
@@ -3164,7 +4254,9 @@ pub fn match_sni_proxy(
     client_uid: Option<u32>,
     rules: &[SniProxyRule],
 ) -> Option<SocketAddr> {
-    let norm_host = host.map(|h| h.trim().trim_end_matches('.')).filter(|h| !h.is_empty());
+    let norm_host = host
+        .map(|h| h.trim().trim_end_matches('.'))
+        .filter(|h| !h.is_empty());
     for rule in rules {
         if !rule.enabled {
             continue;
@@ -3173,7 +4265,11 @@ pub fn match_sni_proxy(
         if raw_ip.is_empty() {
             continue;
         }
-        let port = if rule.target_port == 0 { 443 } else { rule.target_port };
+        let port = if rule.target_port == 0 {
+            443
+        } else {
+            rule.target_port
+        };
         let proxy_addr = if let Ok(ip) = raw_ip.parse::<IpAddr>() {
             SocketAddr::new(ip, port)
         } else if let Ok(sa) = raw_ip.parse::<SocketAddr>() {
@@ -3182,8 +4278,8 @@ pub fn match_sni_proxy(
             continue;
         };
 
-        let uid_ok = rule.uids.is_empty()
-            || client_uid.map(|u| rule.uids.contains(&u)).unwrap_or(false);
+        let uid_ok =
+            rule.uids.is_empty() || client_uid.map(|u| rule.uids.contains(&u)).unwrap_or(false);
         if !uid_ok {
             continue;
         }
@@ -3316,7 +4412,7 @@ pub fn is_reddit_domain(host: &str) -> bool {
 }
 
 /// Returns true for supported UserScript store/hosting domains where the 1-click installer
-/// scriptlet and `POST /__ihateads_us__/install` endpoint are active.
+/// scriptlet and `POST <prefix>install` endpoint are active.
 pub fn is_userscript_store_domain(host: &str) -> bool {
     let norm = host.trim().trim_end_matches('.');
     let norm = norm.split(':').next().unwrap_or(norm);
@@ -3357,7 +4453,9 @@ pub fn validate_userscript_install_url(raw_url: &str) -> Result<String, &'static
         return Err("url must start with https://");
     }
     let after_scheme = &url["https://".len()..];
-    let authority_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
     let host = authority
         .split('@')
@@ -3371,6 +4469,9 @@ pub fn validate_userscript_install_url(raw_url: &str) -> Result<String, &'static
     if host.is_empty() || !host.contains('.') {
         return Err("invalid url host");
     }
+    if !installer_host_is_public_name(&host) {
+        return Err("invalid url host");
+    }
     let rest = &after_scheme[authority_end..];
     let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
     let path_lc = rest[..path_end].to_ascii_lowercase();
@@ -3382,6 +4483,31 @@ pub fn validate_userscript_install_url(raw_url: &str) -> Result<String, &'static
         return Err("url must end with .user.js or use an allowed userscript CDN");
     }
     Ok(url.to_string())
+}
+
+/// A public DNS name: no IP literal and no local-only name, so the daemon never fetches
+/// a LAN address for a page.
+fn installer_host_is_public_name(host: &str) -> bool {
+    const LOCAL: &[&str] = &[
+        "localhost",
+        "local",
+        "localdomain",
+        "lan",
+        "home",
+        "home.arpa",
+        "internal",
+        "intranet",
+        "corp",
+        "private",
+        "arpa",
+    ];
+    !host.starts_with('[')
+        && host.parse::<std::net::Ipv4Addr>().is_err()
+        && !host
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+        && !LOCAL.iter().any(|d| host_matches_domain(host, d))
 }
 
 fn userscript_source_from_url(url: &str) -> String {
@@ -3480,9 +4606,7 @@ pub fn is_direct_passthrough_sni(sni: &str, custom_skip: &[String]) -> bool {
     DIRECT_PASSTHROUGH_DOMAINS
         .iter()
         .any(|d| host_matches_domain(norm, d))
-        || custom_skip
-            .iter()
-            .any(|d| host_matches_domain(norm, d))
+        || custom_skip.iter().any(|d| host_matches_domain(norm, d))
 }
 
 /// Returns true if `buf` begins with a TLS ClientHello record (`0x16 0x03 <minor> <len> 0x01`).
@@ -3769,9 +4893,9 @@ const DESKTOP_CHROME_UA: &str =
 /// Returns true when `facebook-web-clean` is enabled AND the request targets
 /// Facebook Messages (`/messages`, `/t/`) or `messenger.com`.
 pub fn should_rewrite_fb_desktop_ua(domain: &str, target: &str, scripts: &[UserScript]) -> bool {
-    let fb_clean_enabled = scripts.iter().any(|s| {
-        (s.id == "social-web-clean" || s.id == "facebook-web-clean") && s.enabled
-    });
+    let fb_clean_enabled = scripts
+        .iter()
+        .any(|s| (s.id == "social-web-clean" || s.id == "facebook-web-clean") && s.enabled);
     if !fb_clean_enabled {
         return false;
     }
@@ -3858,12 +4982,19 @@ const TRACKING_PARAMS: &[&str] = &[
     "mc_cid",
     "mc_eid",
     "igshid",
+    "igsh",
     "si",
     "_hsenc",
     "_hsmi",
     "ref_src",
     "ref_url",
     "spm",
+    "ttclid",
+    "twclid",
+    "li_fat_id",
+    "mkt_tok",
+    "srsltid",
+    "gad_source",
 ];
 
 /// Returns true when tracking parameter stripping should run for this request:
@@ -3967,7 +5098,9 @@ pub fn userscript_may_run(s: &UserScript, url: &str) -> bool {
 /// A remote script declared `@noframes`.
 pub fn userscript_noframes(s: &UserScript) -> bool {
     crate::userscripts::is_remote(s)
-        && crate::userscripts::cached_rule(&s.id).map(|r| r.noframes).unwrap_or(false)
+        && crate::userscripts::cached_rule(&s.id)
+            .map(|r| r.noframes)
+            .unwrap_or(false)
 }
 
 /// True when an enabled script in desktop mode names this host: its sites load as the
@@ -4008,7 +5141,9 @@ pub fn matching_userscripts<'a>(scripts: &'a [UserScript], domain: &str) -> Vec<
                 } else {
                     !s.code.trim().is_empty()
                 })
-                && s.domains.iter().any(|pat| userscript_domain_matches(&norm, pat))
+                && s.domains
+                    .iter()
+                    .any(|pat| userscript_domain_matches(&norm, pat))
                 && !s
                     .disabled_sites
                     .iter()
@@ -4030,54 +5165,6 @@ fn userscript_domain_matches(domain: &str, pattern: &str) -> bool {
         return true;
     }
     domain.ends_with(&format!(".{}", pat))
-}
-
-/// Best-effort lookup of client app UID for an accepted local redirected TCP socket
-/// by matching the peer's source port in `/proc/net/tcp` (or `/proc/net/tcp6`).
-pub fn lookup_local_tcp_uid(peer: SocketAddr) -> Option<u32> {
-    let port_hex = format!("{:04X}", peer.port());
-    match peer.ip() {
-        IpAddr::V4(_) => parse_proc_net_uid("/proc/net/tcp", &port_hex),
-        IpAddr::V6(v6) => {
-            if v6.to_ipv4_mapped().is_some() {
-                parse_proc_net_uid("/proc/net/tcp", &port_hex)
-                    .or_else(|| parse_proc_net_uid("/proc/net/tcp6", &port_hex))
-            } else {
-                parse_proc_net_uid("/proc/net/tcp6", &port_hex)
-            }
-        }
-    }
-}
-
-fn parse_proc_net_uid(path: &str, port_hex: &str) -> Option<u32> {
-    let content = std::fs::read_to_string(path).ok()?;
-    parse_proc_net_uid_from_str(&content, port_hex)
-}
-
-fn parse_proc_net_uid_from_str(content: &str, port_hex: &str) -> Option<u32> {
-    for line in content.lines().skip(1) {
-        let mut cols = line.split_whitespace();
-        let _sl = cols.next()?;
-        let local = cols.next()?;
-        let _rem = cols.next()?;
-        let st = cols.next()?;
-        let _q = cols.next()?;
-        let _tr = cols.next()?;
-        let _retr = cols.next()?;
-        let uid_str = cols.next()?;
-        // Require TCP_ESTABLISHED ("01") so TIME_WAIT ("06") or LISTEN ("0A") sockets never misattribute.
-        if st != "01" {
-            continue;
-        }
-        if let Some((_, p)) = local.rsplit_once(':') {
-            if p.eq_ignore_ascii_case(port_hex) {
-                if let Ok(uid) = uid_str.parse::<u32>() {
-                    return Some(uid);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn escape_userscript_code(code: &str) -> String {
@@ -4128,7 +5215,10 @@ fn csp_header_kind(name: &str) -> Option<bool> {
 }
 
 fn csp_directive_name(d: &str) -> String {
-    d.split_whitespace().next().unwrap_or("").to_ascii_lowercase()
+    d.split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
 }
 
 /// The directive (full text, name included) that decides whether an inline element of `kind`
@@ -4161,7 +5251,9 @@ fn csp_source_is_nonce_or_hash(tok: &str) -> bool {
 /// nonce, hash or `'strict-dynamic'` (any of which makes browsers ignore `'unsafe-inline'`).
 fn csp_directive_allows_all_inline(d: &str) -> bool {
     let sources: Vec<&str> = d.split_whitespace().skip(1).collect();
-    sources.iter().any(|t| t.eq_ignore_ascii_case("'unsafe-inline'"))
+    sources
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("'unsafe-inline'"))
         && !sources.iter().any(|t| csp_source_is_nonce_or_hash(t))
 }
 
@@ -4201,7 +5293,9 @@ pub fn extract_csp_nonce(headers: &[(String, String)]) -> Option<String> {
         if csp_header_kind(k) != Some(true) {
             continue;
         }
-        if let Some(n) = csp_effective_directive(v, CspKind::Script).and_then(find_nonce_in_directive) {
+        if let Some(n) =
+            csp_effective_directive(v, CspKind::Script).and_then(find_nonce_in_directive)
+        {
             return Some(n);
         }
     }
@@ -4279,16 +5373,17 @@ pub fn plan_csp_injection(headers: &[(String, String)]) -> CspInjectionPlan {
         .filter(|(k, _)| csp_header_kind(k) == Some(true))
         .map(|(_, v)| v.as_str())
         .collect();
-    let scripts_allowed = !enforcing.iter().any(|p| {
-        csp_effective_directive(p, CspKind::Script).is_some_and(csp_directive_is_none)
-    });
-    let styles_allowed = !enforcing.iter().any(|p| {
-        csp_effective_directive(p, CspKind::Style).is_some_and(csp_directive_is_none)
-    });
+    let scripts_allowed = !enforcing
+        .iter()
+        .any(|p| csp_effective_directive(p, CspKind::Script).is_some_and(csp_directive_is_none));
+    let styles_allowed = !enforcing
+        .iter()
+        .any(|p| csp_effective_directive(p, CspKind::Style).is_some_and(csp_directive_is_none));
     let nonce = match extract_csp_nonce(headers) {
-        Some(n) if enforcing
-            .iter()
-            .all(|p| csp_policy_allows_nonce(p, CspKind::Script, &n)) =>
+        Some(n)
+            if enforcing
+                .iter()
+                .all(|p| csp_policy_allows_nonce(p, CspKind::Script, &n)) =>
         {
             n
         }
@@ -4304,7 +5399,12 @@ pub fn plan_csp_injection(headers: &[(String, String)]) -> CspInjectionPlan {
 /// Adds `'nonce-<nonce>'` to the directive governing inline scripts and/or styles in one
 /// policy, only where that directive restricts inline elements and does not already accept the
 /// nonce. A `'none'` directive is left alone. Returns `None` when nothing changed.
-fn csp_add_nonce_to_policy(policy: &str, nonce: &str, scripts: bool, styles: bool) -> Option<String> {
+fn csp_add_nonce_to_policy(
+    policy: &str,
+    nonce: &str,
+    scripts: bool,
+    styles: bool,
+) -> Option<String> {
     let mut directives: Vec<String> = policy
         .split(';')
         .map(|d| d.trim().to_string())
@@ -4320,7 +5420,9 @@ fn csp_add_nonce_to_policy(policy: &str, nonce: &str, scripts: bool, styles: boo
     }
     for kind in kinds {
         let idx = kind.directive_order().iter().find_map(|name| {
-            directives.iter().position(|d| csp_directive_name(d) == *name)
+            directives
+                .iter()
+                .position(|d| csp_directive_name(d) == *name)
         });
         let Some(i) = idx else { continue };
         let d = &directives[i];
@@ -4337,50 +5439,90 @@ fn csp_add_nonce_to_policy(policy: &str, nonce: &str, scripts: bool, styles: boo
 }
 
 /// What remote userscripts need from a page's CSP, added (never removed) only on pages that
-/// get a userscript: `'self'` for `connect-src` (their same-origin `/__ihateads_us__/` value,
+/// get a userscript: `'self'` for `connect-src` (their same-origin `<prefix>` value,
 /// cross-site request and error endpoints), and the `ihateads-us` Trusted Types policy name
 /// (used by `GM_addElement`). `'none'` directives are left alone.
+#[cfg(test)]
 fn csp_add_userscript_needs(policy: &str) -> Option<String> {
+    csp_add_userscript_needs_with(policy, false)
+}
+
+/// `allow_default`: a script on this page has "Allow HTML on strict sites" on, so the page may
+/// also create a `default` Trusted Types policy (the script's own wrapper creates a pass-through
+/// one when the site has none).
+fn csp_add_userscript_needs_with(policy: &str, allow_default: bool) -> Option<String> {
     let mut directives: Vec<String> = policy
         .split(';')
         .map(|d| d.trim().to_string())
         .filter(|d| !d.is_empty())
         .collect();
-    let has_tok = |d: &str, t: &str| d.split_whitespace().skip(1).any(|x| x.eq_ignore_ascii_case(t));
-    let open_all = |d: &str| d.split_whitespace().skip(1).any(|x| x == "*" || x.eq_ignore_ascii_case("https:"));
+    let has_tok = |d: &str, t: &str| {
+        d.split_whitespace()
+            .skip(1)
+            .any(|x| x.eq_ignore_ascii_case(t))
+    };
+    let open_all = |d: &str| {
+        d.split_whitespace()
+            .skip(1)
+            .any(|x| x == "*" || x.eq_ignore_ascii_case("https:"))
+    };
     let mut changed = false;
-    if let Some(i) = directives.iter().position(|d| csp_directive_name(d) == "connect-src") {
+    if let Some(i) = directives
+        .iter()
+        .position(|d| csp_directive_name(d) == "connect-src")
+    {
         let d = directives[i].clone();
         if !csp_directive_is_none(&d) && !has_tok(&d, "'self'") && !open_all(&d) {
             directives[i] = format!("{} 'self'", d);
             changed = true;
         }
-    } else if let Some(d) = directives.iter().find(|d| csp_directive_name(d) == "default-src").cloned() {
+    } else if let Some(d) = directives
+        .iter()
+        .find(|d| csp_directive_name(d) == "default-src")
+        .cloned()
+    {
         if !csp_directive_is_none(&d) && !has_tok(&d, "'self'") && !open_all(&d) {
             let rest: Vec<&str> = d.split_whitespace().skip(1).collect();
             directives.push(format!("connect-src {} 'self'", rest.join(" ")).replace("  ", " "));
             changed = true;
         }
     }
-    if let Some(i) = directives.iter().position(|d| csp_directive_name(d) == "trusted-types") {
+    if let Some(i) = directives
+        .iter()
+        .position(|d| csp_directive_name(d) == "trusted-types")
+    {
         let d = directives[i].clone();
         let toks: Vec<&str> = d.split_whitespace().skip(1).collect();
         let none = toks.iter().any(|t| t.eq_ignore_ascii_case("'none'"));
-        if !none && !toks.contains(&"*") && !toks.contains(&"ihateads-us") {
-            directives[i] = format!("{} ihateads-us", d);
-            changed = true;
+        if !none && !toks.contains(&"*") {
+            let mut nd = d.clone();
+            if !toks.contains(&"ihateads-us") {
+                nd.push_str(" ihateads-us");
+            }
+            if allow_default && !toks.contains(&"default") {
+                nd.push_str(" default");
+            }
+            if nd != d {
+                directives[i] = nd;
+                changed = true;
+            }
         }
     }
     changed.then(|| directives.join("; "))
 }
 
 /// Adds `csp_add_userscript_needs` to every CSP header of a page that gets a userscript.
+#[cfg(test)]
 pub fn apply_userscript_csp(headers: &mut [(String, String)]) {
+    apply_userscript_csp_with(headers, false)
+}
+
+pub fn apply_userscript_csp_with(headers: &mut [(String, String)], allow_default: bool) {
     for (k, v) in headers.iter_mut() {
         if csp_header_kind(k).is_none() {
             continue;
         }
-        if let Some(nv) = csp_add_userscript_needs(v) {
+        if let Some(nv) = csp_add_userscript_needs_with(v, allow_default) {
             *v = nv;
         }
     }
@@ -4472,7 +5614,11 @@ fn parse_tag_attrs(tag: &[u8]) -> Vec<(String, usize, usize, u8)> {
             if i < tag.len() && (tag[i] == b'"' || tag[i] == b'\'') {
                 let q = tag[i];
                 let vs = i + 1;
-                let ve = tag[vs..].iter().position(|&b| b == q).map(|p| vs + p).unwrap_or(tag.len());
+                let ve = tag[vs..]
+                    .iter()
+                    .position(|&b| b == q)
+                    .map(|p| vs + p)
+                    .unwrap_or(tag.len());
                 out.push((name, vs, ve, q));
                 i = ve + 1;
             } else {
@@ -4531,7 +5677,9 @@ pub fn patch_meta_csp(html: Vec<u8>, nonce: &str, scripts: bool, styles: bool) -
             break;
         };
         let start = offset + rel;
-        let Some(end) = find_start_tag_end(&html, start) else { break };
+        let Some(end) = find_start_tag_end(&html, start) else {
+            break;
+        };
         let tag = &html[start..end];
         let attrs = parse_tag_attrs(tag);
         let is_csp = attrs.iter().any(|(n, vs, ve, _)| {
@@ -4584,7 +5732,50 @@ fn format_script_tag_with_nonce(tag: &str, csp_nonce: Option<&str>) -> String {
     }
 }
 
-const ELEMENT_PICKER_SCRIPTLET: &str = r#"<script data-ihateads="element-picker">(function(){try{if(window!==window.top||window.__ihaPickerInit)return;window.__ihaPickerInit=true;var host=document.createElement('div');host.setAttribute('data-ihateads','picker-host');host.style.cssText='all:initial;display:block;position:fixed;top:0;left:0;width:0;height:0;overflow:visible;z-index:2147483647;pointer-events:none;';var sr=host.attachShadow({mode:'closed'});var style=document.createElement('style');var nc=document.currentScript&&(document.currentScript.nonce||document.currentScript.getAttribute('nonce'));if(nc)style.setAttribute('nonce',nc);style.textContent='*{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,Roboto,sans-serif}.fab{pointer-events:auto;position:fixed;right:16px;bottom:84px;width:48px;height:48px;border-radius:9999px;background:#131316;color:#fafafa;border:2px solid #f43f5e;display:flex;align-items:center;justify-content:center;font-size:21px;box-shadow:0 6px 20px rgba(0,0,0,0.55);cursor:pointer;user-select:none}.banner{pointer-events:none;position:fixed;top:12px;left:50%;transform:translateX(-50%);background:#131316;color:#fafafa;border:1px solid rgba(255,255,255,0.14);border-radius:9999px;padding:7px 14px;font-size:12px;font-weight:600;display:none;white-space:nowrap}.hl{pointer-events:none;position:fixed;border:2px solid #f43f5e;background:rgba(244,63,94,0.18);border-radius:4px;display:none}.bar{pointer-events:auto;position:fixed;left:10px;right:10px;bottom:14px;background:#131316;color:#fafafa;border:1px solid rgba(255,255,255,0.14);border-radius:16px;padding:10px 12px;display:none;flex-direction:column;gap:8px;box-shadow:0 8px 28px rgba(0,0,0,0.6)}.sel{font-family:monospace;font-size:11px;color:#a1a1aa;background:#09090b;padding:6px 8px;border-radius:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.btns{display:flex;gap:6px;flex-wrap:wrap}.btn{flex:1;min-width:74px;padding:8px 10px;border-radius:9999px;border:1px solid rgba(255,255,255,0.12);background:#1c1c21;color:#fafafa;font-size:12px;font-weight:600;cursor:pointer}.btn-danger{background:#f43f5e;border-color:#f43f5e;color:#fff}.toast{pointer-events:none;position:fixed;bottom:72px;left:50%;transform:translateX(-50%);background:#10b981;color:#09090b;font-size:12px;font-weight:700;padding:6px 14px;border-radius:9999px;display:none}';var fab=document.createElement('button');fab.className='fab';fab.type='button';fab.textContent='🎯';fab.style.cssText='position:fixed;right:16px;bottom:84px;width:48px;height:48px;z-index:2147483647;display:flex;align-items:center;justify-content:center;border-radius:9999px;background:#131316;color:#fafafa;border:2px solid #f43f5e;font-size:21px;box-shadow:0 6px 20px rgba(0,0,0,0.55);pointer-events:auto;cursor:pointer;padding:0;margin:0;';var banner=document.createElement('div');banner.className='banner';banner.textContent='Tap any popup or ad to block';var hl=document.createElement('div');hl.className='hl';var bar=document.createElement('div');bar.className='bar';var selEl=document.createElement('div');selEl.className='sel';var btns=document.createElement('div');btns.className='btns';var bParent=document.createElement('button');bParent.className='btn';bParent.type='button';bParent.textContent='⬆️ Parent';var bBlock=document.createElement('button');bBlock.className='btn btn-danger';bBlock.type='button';bBlock.textContent='❌ Block Forever';var bCancel=document.createElement('button');bCancel.className='btn';bCancel.type='button';bCancel.textContent='Cancel';btns.appendChild(bParent);btns.appendChild(bBlock);btns.appendChild(bCancel);bar.appendChild(selEl);bar.appendChild(btns);var toast=document.createElement('div');toast.className='toast';sr.appendChild(style);sr.appendChild(fab);sr.appendChild(banner);sr.appendChild(hl);sr.appendChild(bar);sr.appendChild(toast);var picking=false,curEl=null,curSel='';function mount(){var root=document.documentElement||document.body;if(root&&!host.isConnected)root.appendChild(host);}if(document.documentElement)mount();document.addEventListener('DOMContentLoaded',mount,{once:true});window.addEventListener('load',mount,{once:true});setInterval(mount,1500);function esc(s){return typeof CSS!=='undefined'&&CSS.escape?CSS.escape(s):s.replace(/[^a-zA-Z0-9_-]/g,'\\$&');}function isHash(s){if(!s)return true;if(/^(css|sc|jsx|emotion)-[a-z0-9]+$/i.test(s))return true;if(/^[a-zA-Z0-9]{5,14}$/.test(s)&&((/[A-Z]/.test(s)&&/[a-z]/.test(s))||/\d/.test(s)))return true;return false;}function partSel(el){if(!el||el===document.body||el===document.documentElement)return'';if(el.id&&!isHash(el.id))return'#'+esc(el.id);var tn=(el.tagName||'div').toLowerCase();var attrs=['data-testid','data-ad-slot','data-ad','aria-label','role'];for(var i=0;i<attrs.length;i++){var v=el.getAttribute&&el.getAttribute(attrs[i]);if(v&&v.length<60)return tn+'['+attrs[i]+'="'+v.replace(/"/g,'')+'"]';}var cls=Array.prototype.slice.call(el.classList||[]).filter(function(c){return c&&c.length<40&&!/^[0-9]/.test(c)&&!isHash(c);}).slice(0,2);if(cls.length)return tn+'.'+cls.map(esc).join('.');var p=el.parentElement;if(p){var same=Array.prototype.filter.call(p.children,function(c){return c.tagName===el.tagName;});if(same.length>1){var idx=same.indexOf(el)+1;return tn+':nth-of-type('+idx+')';}}return tn;}function genSel(el){if(!el||el===document.body||el===document.documentElement)return'';var s=partSel(el);if(!s)return'';if(s.charAt(0)==='#'||s.indexOf('[')!==-1||s.indexOf('.')!==-1)return s;var cur=el.parentElement,parts=[s],depth=0;while(cur&&cur!==document.body&&cur!==document.documentElement&&depth<2){var ps=partSel(cur);if(ps){parts.unshift(ps);if(ps.charAt(0)==='#'||ps.indexOf('[')!==-1||ps.indexOf('.')!==-1)break;}cur=cur.parentElement;depth++;}return parts.join(' > ');}function selectEl(el){if(!el||el===host||el===document.body||el===document.documentElement)return;curEl=el;curSel=genSel(el);if(!curSel)return;var r=el.getBoundingClientRect();hl.style.display='block';hl.style.left=r.left+'px';hl.style.top=r.top+'px';hl.style.width=r.width+'px';hl.style.height=r.height+'px';selEl.textContent=curSel;bar.style.display='flex';}function exitPick(){picking=false;curEl=null;curSel='';banner.style.display='none';hl.style.display='none';bar.style.display='none';fab.style.display='flex';}fab.addEventListener('click',function(e){e.stopPropagation();picking=true;fab.style.display='none';banner.style.display='block';});bCancel.addEventListener('click',function(e){e.stopPropagation();exitPick();});bParent.addEventListener('click',function(e){e.stopPropagation();if(curEl&&curEl.parentElement&&curEl.parentElement!==document.body&&curEl.parentElement!==document.documentElement){selectEl(curEl.parentElement);}});bBlock.addEventListener('click',function(e){e.stopPropagation();if(!curEl||!curSel)return;var targetEl=curEl;var rule=location.hostname+'##'+curSel;targetEl.style.setProperty('display','none','important');exitPick();fetch('/__ihateads_picker__/add',{method:'POST',headers:{'Content-Type':'application/json','X-IHateAds-Picker':'__IHA_PICKER_TOKEN__'},body:JSON.stringify({rule:rule})}).then(function(r){if(r.ok){toast.textContent='Blocked forever!';toast.style.display='block';setTimeout(function(){toast.style.display='none';},2200);}}).catch(function(){});});document.addEventListener('click',function(e){if(!picking)return;if(e.target===host||host.contains(e.target))return;e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();selectEl(e.target);},true);}catch(e){}})();</script>"#;
+const ELEMENT_PICKER_SCRIPTLET: &str = r#"<script data-ihateads="element-picker">(function(){try{try{document.currentScript.textContent='';}catch(e){}if(window!==window.top||window.__ihaPickerInit)return;window.__ihaPickerInit=true;var host=document.createElement('div');host.setAttribute('data-ihateads','picker-host');host.style.cssText='all:initial;display:block;position:fixed;top:0;left:0;width:0;height:0;overflow:visible;z-index:2147483647;pointer-events:none;';var sr=host.attachShadow({mode:'closed'});var style=document.createElement('style');var nc=document.currentScript&&(document.currentScript.nonce||document.currentScript.getAttribute('nonce'));if(nc)style.setAttribute('nonce',nc);style.textContent='*{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,Roboto,sans-serif}.fab{pointer-events:auto;position:fixed;right:16px;bottom:84px;width:48px;height:48px;border-radius:9999px;background:#131316;color:#fafafa;border:2px solid #f43f5e;display:flex;align-items:center;justify-content:center;font-size:21px;box-shadow:0 6px 20px rgba(0,0,0,0.55);cursor:pointer;user-select:none}.banner{pointer-events:none;position:fixed;top:12px;left:50%;transform:translateX(-50%);background:#131316;color:#fafafa;border:1px solid rgba(255,255,255,0.14);border-radius:9999px;padding:7px 14px;font-size:12px;font-weight:600;display:none;white-space:nowrap}.hl{pointer-events:none;position:fixed;border:2px solid #f43f5e;background:rgba(244,63,94,0.18);border-radius:4px;display:none}.bar{pointer-events:auto;position:fixed;left:10px;right:10px;bottom:14px;background:#131316;color:#fafafa;border:1px solid rgba(255,255,255,0.14);border-radius:16px;padding:10px 12px;display:none;flex-direction:column;gap:8px;box-shadow:0 8px 28px rgba(0,0,0,0.6)}.sel{font-family:monospace;font-size:11px;color:#a1a1aa;background:#09090b;padding:6px 8px;border-radius:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.btns{display:flex;gap:6px;flex-wrap:wrap}.btn{flex:1;min-width:74px;padding:8px 10px;border-radius:9999px;border:1px solid rgba(255,255,255,0.12);background:#1c1c21;color:#fafafa;font-size:12px;font-weight:600;cursor:pointer}.btn:disabled{opacity:.4}.btn-danger{background:#f43f5e;border-color:#f43f5e;color:#fff}.toast{pointer-events:none;position:fixed;bottom:72px;left:50%;transform:translateX(-50%);background:#10b981;color:#09090b;font-size:12px;font-weight:700;padding:6px 14px;border-radius:9999px;display:none}';var fab=document.createElement('button');fab.className='fab';fab.type='button';fab.textContent='🎯';fab.style.cssText='position:fixed;right:16px;bottom:84px;width:48px;height:48px;z-index:2147483647;display:flex;align-items:center;justify-content:center;border-radius:9999px;background:#131316;color:#fafafa;border:2px solid #f43f5e;font-size:21px;box-shadow:0 6px 20px rgba(0,0,0,0.55);pointer-events:auto;cursor:pointer;padding:0;margin:0;';var banner=document.createElement('div');banner.className='banner';banner.textContent='Tap any popup or ad to block';var hl=document.createElement('div');hl.className='hl';var bar=document.createElement('div');bar.className='bar';var selEl=document.createElement('div');selEl.className='sel';var btns=document.createElement('div');btns.className='btns';var bParent=document.createElement('button');bParent.className='btn';bParent.type='button';bParent.textContent='⬆️ Parent';var bChild=document.createElement('button');bChild.className='btn';bChild.type='button';bChild.textContent='⬇️ Child';bChild.disabled=true;var bBlock=document.createElement('button');bBlock.className='btn btn-danger';bBlock.type='button';bBlock.textContent='❌ Block Forever';var bCancel=document.createElement('button');bCancel.className='btn';bCancel.type='button';bCancel.textContent='Cancel';btns.appendChild(bParent);btns.appendChild(bChild);btns.appendChild(bBlock);btns.appendChild(bCancel);bar.appendChild(selEl);bar.appendChild(btns);var toast=document.createElement('div');toast.className='toast';sr.appendChild(style);sr.appendChild(fab);sr.appendChild(banner);sr.appendChild(hl);sr.appendChild(bar);sr.appendChild(toast);var picking=false,curEl=null,curSel='',down=[];function mount(){var root=document.documentElement||document.body;if(root&&!host.isConnected)root.appendChild(host);}if(document.documentElement)mount();document.addEventListener('DOMContentLoaded',mount,{once:true});window.addEventListener('load',mount,{once:true});setInterval(mount,1500);function esc(s){return typeof CSS!=='undefined'&&CSS.escape?CSS.escape(s):s.replace(/[^a-zA-Z0-9_-]/g,'\\$&');}function isHash(s){if(!s)return true;if(/^(css|sc|jsx|emotion)-[a-z0-9]+$/i.test(s))return true;if(/^[a-zA-Z0-9]{5,14}$/.test(s)&&((/[A-Z]/.test(s)&&/[a-z]/.test(s))||/\d/.test(s)))return true;return false;}function partSel(el){if(!el||el===document.body||el===document.documentElement)return'';if(el.id&&!isHash(el.id))return'#'+esc(el.id);var tn=(el.tagName||'div').toLowerCase();var attrs=['data-testid','data-ad-slot','data-ad','aria-label','role'];for(var i=0;i<attrs.length;i++){var v=el.getAttribute&&el.getAttribute(attrs[i]);if(v&&v.length<60)return tn+'['+attrs[i]+'="'+v.replace(/"/g,'')+'"]';}var cls=Array.prototype.slice.call(el.classList||[]).filter(function(c){return c&&c.length<40&&!/^[0-9]/.test(c)&&!isHash(c);}).slice(0,2);if(cls.length)return tn+'.'+cls.map(esc).join('.');var p=el.parentElement;if(p){var same=Array.prototype.filter.call(p.children,function(c){return c.tagName===el.tagName;});if(same.length>1){var idx=same.indexOf(el)+1;return tn+':nth-of-type('+idx+')';}}return tn;}function genSel(el){if(!el||el===document.body||el===document.documentElement)return'';var s=partSel(el);if(!s)return'';if(s.charAt(0)==='#'||s.indexOf('[')!==-1||s.indexOf('.')!==-1)return s;var cur=el.parentElement,parts=[s],depth=0;while(cur&&cur!==document.body&&cur!==document.documentElement&&depth<2){var ps=partSel(cur);if(ps){parts.unshift(ps);if(ps.charAt(0)==='#'||ps.indexOf('[')!==-1||ps.indexOf('.')!==-1)break;}cur=cur.parentElement;depth++;}return parts.join(' > ');}function selectEl(el){if(!el||el===host||el===document.body||el===document.documentElement)return;curEl=el;curSel=genSel(el);if(!curSel)return;var r=el.getBoundingClientRect();hl.style.display='block';hl.style.left=r.left+'px';hl.style.top=r.top+'px';hl.style.width=r.width+'px';hl.style.height=r.height+'px';selEl.textContent=curSel;bar.style.display='flex';}function exitPick(){picking=false;curEl=null;curSel='';down=[];bChild.disabled=true;banner.style.display='none';hl.style.display='none';bar.style.display='none';fab.style.display='flex';}fab.addEventListener('click',function(e){e.stopPropagation();if(!e.isTrusted)return;picking=true;fab.style.display='none';banner.style.display='block';});bCancel.addEventListener('click',function(e){e.stopPropagation();exitPick();});bParent.addEventListener('click',function(e){e.stopPropagation();if(curEl&&curEl.parentElement&&curEl.parentElement!==document.body&&curEl.parentElement!==document.documentElement){down.push(curEl);selectEl(curEl.parentElement);bChild.disabled=false;}});bChild.addEventListener('click',function(e){e.stopPropagation();var c=down.pop();if(c&&c.isConnected){selectEl(c);}else if(!c&&curEl&&curEl.firstElementChild){selectEl(curEl.firstElementChild);}bChild.disabled=!down.length&&!(curEl&&curEl.firstElementChild);});bBlock.addEventListener('click',function(e){e.stopPropagation();if(!e.isTrusted)return;if(!curEl||!curSel)return;var targetEl=curEl;var rule=location.hostname+'##'+curSel;targetEl.style.setProperty('display','none','important');exitPick();fetch('/__ihateads_picker__/add',{method:'POST',headers:{'Content-Type':'application/json','X-IHateAds-Picker':'__IHA_PICKER_TOKEN__','X-IHA-Gesture':'1'},body:JSON.stringify({rule:rule})}).then(function(r){if(r.ok){toast.textContent='Blocked forever!';toast.style.display='block';setTimeout(function(){toast.style.display='none';},2200);}}).catch(function(){});});document.addEventListener('click',function(e){if(!picking||!e.isTrusted)return;if(e.target===host||host.contains(e.target))return;e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();down=[];selectEl(e.target);bChild.disabled=!(curEl&&curEl.firstElementChild);},true);}catch(e){}})();</script>"#;
+
+/// `Accept-Encoding` sent upstream for a page that may get injected: `br` and `gzip` (in that
+/// order) when the client accepts them, else `identity`. The proxy can decode both, but a body it
+/// ends up forwarding unchanged must still be in an encoding the client asked for. No header, or
+/// only unknown codings, means `identity`.
+fn inject_accept_encoding(client: Option<&str>) -> String {
+    let mut br = None;
+    let mut gzip = None;
+    let mut star = None;
+    for item in client.unwrap_or("").split(',') {
+        let mut parts = item.split(';');
+        let coding = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        if coding.is_empty() {
+            continue;
+        }
+        let mut q_ok = true;
+        for p in parts {
+            let p = p.trim();
+            if let Some(q) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
+                q_ok = q.trim().parse::<f32>().map(|v| v > 0.0).unwrap_or(false);
+            }
+        }
+        match coding.as_str() {
+            "br" => br = Some(q_ok),
+            "gzip" | "x-gzip" => gzip = Some(q_ok || gzip == Some(true)),
+            "*" => star = Some(q_ok),
+            _ => {}
+        }
+    }
+    let star = star.unwrap_or(false);
+    let mut out: Vec<&str> = Vec::new();
+    if br.unwrap_or(star) {
+        out.push("br");
+    }
+    if gzip.unwrap_or(star) {
+        out.push("gzip");
+    }
+    if out.is_empty() {
+        "identity".to_string()
+    } else {
+        out.join(", ")
+    }
+}
 
 /// Decompresses a gzip-encoded HTML payload with a strict upper bound (`max_bytes`)
 /// so gzip bombs or oversized pages never OOM; returns `None` on error or overflow.
@@ -4616,15 +5807,61 @@ pub fn try_decompress_br_bounded(raw: &[u8], max_bytes: usize) -> Option<Vec<u8>
     Some(out)
 }
 
-/// Per-boot secret the element-picker scriptlet sends in `X-IHateAds-Picker` (finding 6).
+/// How long after the Element Picker is turned on pages skip the browser cache.
+const PICKER_CACHE_BYPASS_SECS: u64 = 300;
+
+/// True for a few minutes after the Element Picker was turned on (or first seen on).
+fn picker_cache_bypass_now(picker_on: bool) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    if !picker_on {
+        SINCE.store(0, Ordering::Relaxed);
+        return false;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .max(1);
+    let since = match SINCE.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => now,
+        Err(t) => t,
+    };
+    now.saturating_sub(since) < PICKER_CACHE_BYPASS_SECS
+}
+
+/// Per-boot secret the debug page reporter sends in `X-IHateAds-Picker`.
 pub fn picker_token() -> &'static str {
     static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TOKEN.get_or_init(generate_csp_nonce)
 }
 
 /// The element-picker scriptlet with this boot's token filled in.
-fn element_picker_scriptlet() -> String {
-    ELEMENT_PICKER_SCRIPTLET.replace("__IHA_PICKER_TOKEN__", picker_token())
+/// The element-picker scriptlet with a fresh page key for `host` (see `issue_page_key`).
+fn element_picker_scriptlet(host: &str) -> Option<String> {
+    let key = crate::userscripts::issue_page_key(PICKER_KEY_ID, host)?;
+    Some(ELEMENT_PICKER_SCRIPTLET.replacen("__IHA_PICKER_TOKEN__", &key, 1))
+}
+
+/// Page-key id of the element picker (never a valid script id).
+const PICKER_KEY_ID: &str = "#element-picker";
+
+/// Picker rules added close together share one filter rebuild, this long after the first.
+const PICKER_REBUILD_DELAY: Duration = Duration::from_secs(2);
+
+/// Rebuilds the filter engines once for a burst of picker adds (the page already hides the
+/// element itself).
+fn schedule_picker_rebuild(filter: Arc<FilterEngine>, config: SharedConfig) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(PICKER_REBUILD_DELAY).await;
+        PENDING.store(false, Ordering::Release);
+        let _ = tokio::task::spawn_blocking(move || filter.load_from_shared(&config)).await;
+    });
 }
 
 /// Most rules the picker may add per minute, and the custom-rule count above which it stops.
@@ -4635,9 +5872,14 @@ const PICKER_MAX_CUSTOM_RULES: usize = 2000;
 fn picker_rate_ok() -> bool {
     static LOG: std::sync::Mutex<std::collections::VecDeque<Instant>> =
         std::sync::Mutex::new(std::collections::VecDeque::new());
-    let Ok(mut log) = LOG.lock() else { return false };
+    let Ok(mut log) = LOG.lock() else {
+        return false;
+    };
     let now = Instant::now();
-    while log.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) {
+    while log
+        .front()
+        .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60))
+    {
         log.pop_front();
     }
     if log.len() >= PICKER_MAX_PER_MINUTE {
@@ -4663,6 +5905,38 @@ fn validate_picker_request(
     if !ct_eq(token.trim().as_bytes(), picker_token().as_bytes()) {
         return Err("missing or wrong picker token");
     }
+    picker_request_shape_ok(get, host)
+}
+
+/// `POST /__ihateads_picker__/add`: the page key the picker on this page got (it never sits
+/// in the page's DOM), plus the same request shape checks.
+fn validate_picker_add(
+    get: &dyn Fn(&str) -> Option<String>,
+    host: &str,
+) -> Result<(), &'static str> {
+    let key = get("x-ihateads-picker");
+    if !crate::userscripts::check_page_key(key.as_deref(), PICKER_KEY_ID, host) {
+        return Err("missing or wrong picker token");
+    }
+    if !gesture_flag_set(get(GESTURE_HEADER).as_deref()) {
+        return Err("not started by a tap");
+    }
+    picker_request_shape_ok(get, host)
+}
+
+/// Header the picker and the installer send when the user really tapped (a trusted click):
+/// their code only ever sends a rule or an install from a click the page could not fake.
+const GESTURE_HEADER: &str = "x-iha-gesture";
+
+fn gesture_flag_set(v: Option<&str>) -> bool {
+    v.map(|v| v.trim() == "1").unwrap_or(false)
+}
+
+/// JSON content type and same-origin `Sec-Fetch-Site` / `Origin` when the browser sends them.
+fn picker_request_shape_ok(
+    get: &dyn Fn(&str) -> Option<String>,
+    host: &str,
+) -> Result<(), &'static str> {
     let ct = get("content-type").unwrap_or_default().to_ascii_lowercase();
     if !ct.trim_start().starts_with("application/json") {
         return Err("content type must be application/json");
@@ -4679,9 +5953,16 @@ fn validate_picker_request(
             .or_else(|| o.strip_prefix("http://"))
             .ok_or("bad origin")?;
         let o_host = after_scheme.split('/').next().unwrap_or("");
-        let o_host = o_host.rsplit_once(':').map(|(h, p)| {
-            if p.bytes().all(|b| b.is_ascii_digit()) { h } else { o_host }
-        }).unwrap_or(o_host);
+        let o_host = o_host
+            .rsplit_once(':')
+            .map(|(h, p)| {
+                if p.bytes().all(|b| b.is_ascii_digit()) {
+                    h
+                } else {
+                    o_host
+                }
+            })
+            .unwrap_or(o_host);
         if o_host.trim_end_matches('.') != host.trim_end_matches('.') {
             return Err("cross-origin request");
         }
@@ -4694,8 +5975,7 @@ fn validate_picker_request(
 /// request's Host header): no other domain, no TLD, no domain list, no exception or scriptlet /
 /// procedural syntax (finding 6).
 pub fn parse_and_validate_picker_body(body: &[u8], host: &str) -> Result<String, &'static str> {
-    let v: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| "invalid JSON body")?;
+    let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| "invalid JSON body")?;
     let raw = v
         .get("rule")
         .and_then(|r| r.as_str())
@@ -4729,9 +6009,16 @@ pub fn parse_and_validate_picker_body(body: &[u8], host: &str) -> Result<String,
         || sel.starts_with('^')
         || sel.starts_with('#')
             && (sel.starts_with("#@") || sel.starts_with("#?") || sel.starts_with("#$"))
-        || [":style(", ":remove(", ":remove-attr(", ":remove-class(", ":matches-path(", ":xpath("]
-            .iter()
-            .any(|op| sel_l.contains(op))
+        || [
+            ":style(",
+            ":remove(",
+            ":remove-attr(",
+            ":remove-class(",
+            ":matches-path(",
+            ":xpath(",
+        ]
+        .iter()
+        .any(|op| sel_l.contains(op))
     {
         return Err("only plain element-hiding selectors are allowed");
     }
@@ -4794,7 +6081,9 @@ fn find_ascii_ci(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     let last = haystack.len() - needle.len();
     let mut i = from;
     while i <= last {
-        i += haystack[i..=last].iter().position(|&b| b == lo || b == up)?;
+        i += haystack[i..=last]
+            .iter()
+            .position(|&b| b == lo || b == up)?;
         if haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(rest) {
             return Some(i);
         }
@@ -4952,7 +6241,10 @@ fn strip_blocked_external_scripts_checked(
             let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
             (host.to_string(), format!("https:{}", src))
         } else if src.starts_with('/') {
-            (page_domain.to_string(), format!("https://{}{}", page_domain, src))
+            (
+                page_domain.to_string(),
+                format!("https://{}{}", page_domain, src),
+            )
         } else {
             return false;
         };
@@ -4994,12 +6286,29 @@ pub fn is_cloudflare_challenge_html(html: &[u8]) -> bool {
 /// Bodies above this size run the HTML rewrite on the blocking pool instead of the async
 /// worker (net-mitm audit F4), so a big page never stalls DNS or other connections.
 const HTML_PIPELINE_INLINE_MAX: usize = 64 * 1024;
-/// At most this many big-page rewrites run at once (each holds a few copies of a <=4 MiB page).
+/// At most this many big-page rewrites run at once (each holds a few copies of a page).
 const HTML_PIPELINE_MAX_CONCURRENT: usize = 4;
+
+/// Total KiB of page bodies buffered for injection at once (Advanced setting, tuning.rs).
+fn html_buffer_budget() -> &'static tokio::sync::Semaphore {
+    crate::tuning::HTML_KIB.sem()
+}
+
+/// A page of unknown length (chunked) first asks for the full cap; when other pages hold the
+/// budget it settles for 1 MiB, enough for nearly every page (a longer one streams the rest
+/// through without in-page filtering).
+const CHUNKED_FALLBACK_BYTES: usize = 1024 * 1024;
 
 fn html_pipeline_slots() -> &'static tokio::sync::Semaphore {
     static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
     SLOTS.get_or_init(|| tokio::sync::Semaphore::new(HTML_PIPELINE_MAX_CONCURRENT))
+}
+
+/// Decode allowance for a compressed body of `raw_len` bytes.
+fn decode_allowance(raw_len: usize) -> usize {
+    raw_len
+        .saturating_mul(DECODE_RESERVE_RATIO)
+        .clamp(MAX_COSMETIC_HTML_BYTES, MAX_INJECT_HTML_BYTES)
 }
 
 /// Everything the HTML rewrite needs, owned so it can move to the blocking pool.
@@ -5008,10 +6317,16 @@ struct HtmlPipelineInput {
     is_br: bool,
     is_gzip: bool,
     is_uncompressed: bool,
+    /// Most bytes a compressed body may decode to.
+    decode_limit: usize,
     domain: String,
     filter: Arc<FilterEngine>,
     strip_scripts: bool,
     collapse: bool,
+    /// Inject the cookie-banner auto-reject scriptlet.
+    cookie_reject: bool,
+    /// Inject the clean-links scriptlet.
+    clean_links: bool,
     /// Site is in desktop mode for a userscript: report a desktop browser to page scripts.
     desktop: bool,
     css: Option<Arc<str>>,
@@ -5047,10 +6362,13 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
         is_br,
         is_gzip,
         is_uncompressed,
+        decode_limit,
         domain,
         filter,
         strip_scripts,
         collapse,
+        cookie_reject,
+        clean_links,
         desktop,
         css,
         anti_adblock,
@@ -5064,9 +6382,9 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
         web_styles,
     } = inp;
     let plain = if is_br {
-        try_decompress_br_bounded(&raw_body, MAX_COSMETIC_HTML_BYTES)
+        try_decompress_br_bounded(&raw_body, decode_limit)
     } else if is_gzip {
-        try_decompress_gzip_bounded(&raw_body, MAX_COSMETIC_HTML_BYTES)
+        try_decompress_gzip_bounded(&raw_body, decode_limit)
     } else {
         None
     };
@@ -5093,24 +6411,62 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
     } else {
         body
     };
+    let body = if cookie_reject {
+        inject_head_scriptlet_checked(&body, COOKIE_REJECT_SCRIPTLET, csp_nonce.as_deref())
+    } else {
+        body
+    };
+    let body = if clean_links {
+        inject_head_scriptlet_checked(&body, CLEAN_LINKS_SCRIPTLET, csp_nonce.as_deref())
+    } else {
+        body
+    };
     let body = if desktop {
         inject_head_scriptlet_checked(&body, DESKTOP_NAV_SCRIPTLET, csp_nonce.as_deref())
     } else {
         body
     };
-    let body = if strip_scripts && meta_csp_scripts && is_userscript_store_domain(&domain) {
-        inject_head_scriptlet_checked(&body, USERSCRIPT_INSTALLER_SCRIPTLET, csp_nonce.as_deref())
-    } else {
-        body
+    let body = match (strip_scripts && meta_csp_scripts && is_userscript_store_domain(&domain))
+        .then(|| userscript_installer_scriptlet(&domain))
+        .flatten()
+    {
+        Some(s) => inject_head_scriptlet_checked(&body, &s, csp_nonce.as_deref()),
+        None => body,
     };
     let script_refs: Vec<&UserScript> = userscripts.iter().collect();
     // Generic cosmetic selectors whose class/id occurs in this page (filter review #2).
     let css = css.and_then(|c| filter.page_cosmetic_css(&domain, Some(&*c), &body));
     // Web filters: their stylesheet joins the page's `<style>`; their scriptlets go first.
-    let web_payload = web
+    let mut web_payload = web
         .as_ref()
-        .map(|w| filter.web().page_payload(&w.url, &body, w.scripts, web_styles))
+        .map(|w| {
+            filter
+                .web()
+                .page_payload(&w.url, &body, w.scripts, web_styles)
+        })
         .unwrap_or_default();
+    let debug_pages = crate::debuglog::pages_on() && web.is_some();
+    if debug_pages {
+        let calls = web_payload
+            .script
+            .as_deref()
+            .map(crate::debuglog::scriptlet_calls)
+            .unwrap_or_default();
+        let url = web.as_ref().map(|w| w.url.as_str()).unwrap_or("");
+        let hide = css
+            .as_deref()
+            .map(crate::debuglog::count_hide_rules)
+            .unwrap_or(0)
+            + web_payload
+                .css
+                .as_deref()
+                .map(crate::debuglog::count_hide_rules)
+                .unwrap_or(0);
+        crate::debuglog::record_page(url, calls, hide);
+        web_payload.script = web_payload
+            .script
+            .map(|s| crate::debuglog::debug_scriptlets(&s));
+    }
     let css = match (css, web_payload.css) {
         (Some(a), Some(b)) => Some(format!("{}\n{}", a, b)),
         (a, b) => a.or(b),
@@ -5122,7 +6478,7 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
         privacy_shield,
         &script_refs,
         csp_nonce.as_deref(),
-        element_picker,
+        element_picker.then_some(domain.as_str()),
         !is_youtube_domain(&domain) && !is_reddit_domain(&domain),
     );
     // Scriptlets go in last at the start of `<head>`, so they run before every other script.
@@ -5134,8 +6490,19 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
         ),
         None => out,
     };
+    // Debug page log: the reporter counts what the stylesheet hid once the page settles.
+    let out = if debug_pages && web.as_ref().map(|w| w.scripts).unwrap_or(false) {
+        inject_head_scriptlet_checked(
+            &out,
+            &crate::debuglog::reporter_script(picker_token()),
+            csp_nonce.as_deref(),
+        )
+    } else {
+        out
+    };
     // YouTube fast start goes in first of all (it must wrap `fetch` before the player loads).
-    let out = if web.as_ref().map(|w| w.scripts).unwrap_or(false) && yt_fast_start_applies(&domain) {
+    let out = if web.as_ref().map(|w| w.scripts).unwrap_or(false) && yt_fast_start_applies(&domain)
+    {
         inject_head_scriptlet_checked(&out, YT_FAST_START_SCRIPTLET, csp_nonce.as_deref())
     } else {
         out
@@ -5149,8 +6516,17 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
 
 /// Runs `run_html_pipeline` inline for small bodies and on the blocking pool (bounded by a
 /// semaphore) for bigger ones.
-async fn run_html_pipeline_offloaded(inp: HtmlPipelineInput) -> std::io::Result<HtmlPipelineOutput> {
-    if inp.raw_body.len() <= HTML_PIPELINE_INLINE_MAX {
+/// Only a small identity body is rewritten on the async worker. A compressed body's size says
+/// little about the page it decodes to (a few KiB can be megabytes), so it always goes to a
+/// blocking thread.
+fn html_pipeline_runs_inline(raw_len: usize, is_uncompressed: bool) -> bool {
+    is_uncompressed && raw_len <= HTML_PIPELINE_INLINE_MAX
+}
+
+async fn run_html_pipeline_offloaded(
+    inp: HtmlPipelineInput,
+) -> std::io::Result<HtmlPipelineOutput> {
+    if html_pipeline_runs_inline(inp.raw_body.len(), inp.is_uncompressed) {
         return Ok(run_html_pipeline(inp));
     }
     let _permit = html_pipeline_slots()
@@ -5174,7 +6550,9 @@ const YT_FAST_START_SCRIPTLET: &str = concat!(
 
 /// Pages that get the YouTube fast start script (mobile site only for now).
 pub fn yt_fast_start_applies(domain: &str) -> bool {
-    domain.trim_end_matches('.').eq_ignore_ascii_case("m.youtube.com")
+    domain
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case("m.youtube.com")
 }
 
 /// "Collapse Empty Ad Space" scriptlet (source: `src/collapse_ads.js`, tests: `tests/js/`).
@@ -5183,6 +6561,22 @@ pub fn yt_fast_start_applies(domain: &str) -> bool {
 const COLLAPSE_ADS_SCRIPTLET: &str = concat!(
     "<script data-ihateads=\"collapse-ads\">",
     include_str!("collapse_ads.js"),
+    "</script>"
+);
+
+/// "Auto-reject cookie banners" scriptlet (source: `src/cookie_reject.js`, tests:
+/// `tests/js/cookie_reject.test.js`). Clicks "Reject all" on consent popups.
+const COOKIE_REJECT_SCRIPTLET: &str = concat!(
+    "<script data-ihateads=\"cookie-reject\">",
+    include_str!("cookie_reject.js"),
+    "</script>"
+);
+
+/// "Clean links" scriptlet (source: `src/clean_links.js`, tests: `tests/js/clean_links.test.js`).
+/// Cleans tracking parameters from the address bar, page links and copy-link / share buttons.
+const CLEAN_LINKS_SCRIPTLET: &str = concat!(
+    "<script data-ihateads=\"clean-links\">",
+    include_str!("clean_links.js"),
     "</script>"
 );
 
@@ -5206,9 +6600,14 @@ fn html_esc(s: &str) -> String {
 /// page is not one (other hosts, other files, or `ihateads=raw` to see the code).
 pub fn build_userscript_install_page(domain: &str, target: &str) -> Option<String> {
     let host = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let store = ["greasyfork.org", "sleazyfork.org", "openuserjs.org", "scriptcat.org"]
-        .iter()
-        .any(|d| host_matches_domain(&host, d));
+    let store = [
+        "greasyfork.org",
+        "sleazyfork.org",
+        "openuserjs.org",
+        "scriptcat.org",
+    ]
+    .iter()
+    .any(|d| host_matches_domain(&host, d));
     if !store || !target.starts_with('/') {
         return None;
     }
@@ -5219,7 +6618,10 @@ pub fn build_userscript_install_page(domain: &str, target: &str) -> Option<Strin
     if !path.to_ascii_lowercase().ends_with(".user.js") {
         return None;
     }
-    if query.map(|q| q.split('&').any(|kv| kv == "ihateads=raw")).unwrap_or(false) {
+    if query
+        .map(|q| q.split('&').any(|kv| kv == "ihateads=raw"))
+        .unwrap_or(false)
+    {
         return None;
     }
     let url = format!("https://{}{}", host, target);
@@ -5229,13 +6631,19 @@ pub fn build_userscript_install_page(domain: &str, target: &str) -> Option<Strin
     };
     let seg = path.rsplit('/').next().unwrap_or("UserScript");
     let name = crate::api::url_decode(seg);
-    let name = name.trim_end_matches(".user.js").trim_end_matches(".User.js");
-    let name = if name.trim().is_empty() { "UserScript" } else { name.trim() };
+    let name = name
+        .trim_end_matches(".user.js")
+        .trim_end_matches(".User.js");
+    let name = if name.trim().is_empty() {
+        "UserScript"
+    } else {
+        name.trim()
+    };
     let name: String = name.chars().take(120).collect();
     let (n, u, r) = (html_esc(&name), html_esc(&url), html_esc(&raw));
     Some(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{n}</title><style>body{{font:16px system-ui,sans-serif;margin:0;padding:24px;background:#111;color:#eee}}h2{{font-size:20px;word-break:break-word}}a{{display:inline-block;margin:8px 8px 0 0;padding:10px 16px;border-radius:8px;text-decoration:none}}.install-link{{background:#2e7d32;color:#fff}}.raw{{color:#9cf;padding-left:0}}p{{color:#aaa;word-break:break-all;font-size:13px}}</style></head><body><header><h2>{n}</h2></header><p>{u}</p><a class=\"install-link\" href=\"{u}\">Install</a><a class=\"raw\" href=\"{r}\">View code</a>{}</body></html>",
-        USERSCRIPT_INSTALLER_SCRIPTLET
+        userscript_installer_scriptlet(&host)?
     ))
 }
 
@@ -5255,7 +6663,9 @@ const BLOCKED_FRAME_HTML: &str = "<!doctype html><meta charset=\"utf-8\"><script
 /// True for `Sec-Fetch-Dest: iframe` / `frame` navigations (an ad loading into a frame).
 pub fn is_frame_document_request(sec_fetch_dest: Option<&str>) -> bool {
     matches!(
-        sec_fetch_dest.map(|d| d.trim().to_ascii_lowercase()).as_deref(),
+        sec_fetch_dest
+            .map(|d| d.trim().to_ascii_lowercase())
+            .as_deref(),
         Some("iframe") | Some("frame")
     )
 }
@@ -5284,11 +6694,7 @@ pub fn inject_collapse_scriptlet(html: &[u8], csp_nonce: Option<&str>) -> Vec<u8
 
 /// Injects a `<script>` tag right after `<head>` (fallback `</head>` / `<body` / `</html>`),
 /// carrying the page's CSP nonce when present.
-fn inject_head_scriptlet_checked(
-    html: &[u8],
-    scriptlet: &str,
-    csp_nonce: Option<&str>,
-) -> Vec<u8> {
+fn inject_head_scriptlet_checked(html: &[u8], scriptlet: &str, csp_nonce: Option<&str>) -> Vec<u8> {
     if html.is_empty() {
         return html.to_vec();
     }
@@ -5326,7 +6732,7 @@ pub fn inject_html_payload(
         privacy_shield,
         userscripts,
         csp_nonce,
-        element_picker,
+        element_picker.then_some(""),
         true,
     )
 }
@@ -5340,11 +6746,15 @@ fn inject_html_payload_checked(
     privacy_shield: bool,
     userscripts: &[&UserScript],
     csp_nonce: Option<&str>,
-    element_picker: bool,
+    element_picker: Option<&str>,
     scroll_unlock: bool,
 ) -> Vec<u8> {
     let has_css = css.map(|c| !c.is_empty()).unwrap_or(false);
-    if (!has_css && !anti_adblock && !privacy_shield && userscripts.is_empty() && !element_picker)
+    if (!has_css
+        && !anti_adblock
+        && !privacy_shield
+        && userscripts.is_empty()
+        && element_picker.is_none())
         || html.is_empty()
     {
         return html.to_vec();
@@ -5429,7 +6839,7 @@ fn inject_html_payload_checked(
     }
 
     // 3. Inject matched UserScripts and optional Element Picker before `</body>` (fallback `</head>` / `</html>`).
-    if !userscripts.is_empty() || element_picker {
+    if !userscripts.is_empty() || element_picker.is_some() {
         let us_pos = rfind_ascii_case_insensitive(&current, b"</body>")
             .or_else(|| find_outside_raw_text(&current, b"</head>"))
             .or_else(|| rfind_ascii_case_insensitive(&current, b"</html>"));
@@ -5446,7 +6856,11 @@ fn inject_html_payload_checked(
                     } else {
                         crate::userscripts::parse_meta(&us.code).run_at == "document-start"
                     };
-                let bundle = if run_at_start { &mut start_bundle } else { &mut bundle };
+                let bundle = if run_at_start {
+                    &mut start_bundle
+                } else {
+                    &mut bundle
+                };
                 if crate::userscripts::is_remote(us) {
                     // Remote scripts load from a same-origin virtual path (cached by the browser).
                     let (Some(id), Some(ver)) = (
@@ -5470,7 +6884,7 @@ fn inject_html_payload_checked(
                     bundle.push_str("data-ihateads=\"userscript\" data-id=\"");
                     bundle.push_str(&safe_id);
                     bundle.push_str("\" src=\"");
-                    bundle.push_str(crate::userscripts::VIRTUAL_PREFIX);
+                    bundle.push_str(crate::userscripts::virtual_prefix());
                     bundle.push_str(&id);
                     bundle.push_str(".js?v=");
                     bundle.push_str(&ver);
@@ -5478,6 +6892,9 @@ fn inject_html_payload_checked(
                     bundle.push_str(crate::userscripts::WRAP_REV);
                     if us.mobile_hosts {
                         bundle.push_str("&amp;m=1");
+                    }
+                    if us.allow_html {
+                        bundle.push_str("&amp;h=1");
                     }
                     bundle.push_str("\"></script>");
                     continue;
@@ -5497,11 +6914,8 @@ fn inject_html_payload_checked(
                 bundle.push_str(&safe_code);
                 bundle.push_str("}catch(e){}})();</script>");
             }
-            if element_picker {
-                bundle.push_str(&format_script_tag_with_nonce(
-                    &element_picker_scriptlet(),
-                    csp_nonce,
-                ));
+            if let Some(picker) = element_picker.and_then(element_picker_scriptlet) {
+                bundle.push_str(&format_script_tag_with_nonce(&picker, csp_nonce));
             }
             let mut next = Vec::with_capacity(current.len() + bundle.len() + start_bundle.len());
             match head_pos {
@@ -5617,6 +7031,40 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
 
 /// Parses an HTTP `Host` header value (`example.com:8080`, `[2001:db8::1]:8443`, `[::1]`)
 /// into `(normalized_host, optional_port)`, preserving bracketed IPv6 literals.
+/// For a TLS connection with SNI `sni` (`default_host`; an IP when the client sent no SNI),
+/// the request's host (absolute-form target, else `Host`) must equal the SNI, port and
+/// trailing dot ignored, case-insensitive. No SNI or no host named: nothing to compare.
+pub(crate) fn request_host_matches_sni(
+    target: &str,
+    host_hdr: Option<&str>,
+    sni: Option<&str>,
+) -> bool {
+    let Some(sni) = sni
+        .map(|s| s.trim().trim_end_matches('.'))
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    if sni
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok()
+    {
+        return true;
+    }
+    let authority = target
+        .strip_prefix("https://")
+        .or_else(|| target.strip_prefix("http://"))
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .map(|a| a.rsplit_once('@').map(|(_, h)| h).unwrap_or(a));
+    let Some(named) = authority.or(host_hdr) else {
+        return true;
+    };
+    let (host, _) = parse_host_header(named);
+    host.trim_end_matches('.').eq_ignore_ascii_case(sni)
+}
+
 pub fn parse_host_header(raw: &str) -> (String, Option<u16>) {
     let t = raw.trim();
     if t.starts_with('[') {
@@ -5676,19 +7124,540 @@ pub(crate) mod fuzz_hooks {
 mod tests {
     use super::*;
 
+    /// Scam warning page (v1.0.150): one request on a sinkhole connection, answered locally.
+    async fn scam_request(
+        filter: &Arc<FilterEngine>,
+        config: &SharedConfig,
+        host: &str,
+        req: &str,
+    ) -> String {
+        scam_request_on(filter, config, host, 443, req).await
+    }
+
+    async fn scam_request_on(
+        filter: &Arc<FilterEngine>,
+        config: &SharedConfig,
+        host: &str,
+        port: u16,
+        req: &str,
+    ) -> String {
+        let (mut cli, srv) = tokio::io::duplex(256 * 1024);
+        cli.write_all(req.as_bytes()).await.unwrap();
+        cli.shutdown().await.unwrap();
+        let stats = crate::stats::Stats::new();
+        serve_scam_page(
+            ConnBuf::new(srv),
+            "https",
+            host,
+            port,
+            Some(10123),
+            config,
+            filter,
+            &stats,
+        )
+        .await
+        .unwrap();
+        let mut out = Vec::new();
+        cli.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn token_of(page: &str) -> String {
+        let at = page.find("name=\"token\" value=\"").expect("token field") + 20;
+        page[at..at + 32].to_string()
+    }
+
+    #[tokio::test]
+    async fn scam_page_on_a_non_default_port_and_speculative_loads() {
+        let (f, dir) = crate::filter::scam_test_engine(true);
+        let mut c = crate::config::Config::default();
+        c.filter_lists.clear();
+        let config: SharedConfig = Arc::new(crate::config::ConfigLock::new(c));
+        let host = "port.scam-a.example";
+        let page = scam_request_on(
+            &f,
+            &config,
+            host,
+            8443,
+            "GET /a HTTP/1.1\r\nHost: port.scam-a.example:8443\r\nSec-Fetch-Dest: document\r\n\r\n",
+        )
+        .await;
+        assert!(page.starts_with("HTTP/1.1 200 OK"), "{}", page);
+        let tok = token_of(&page);
+        let post = |tok: &str, origin: &str| {
+            format!(
+            "POST {} HTTP/1.1\r\nHost: port.scam-a.example:8443\r\nOrigin: {}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\ntoken={}&action=temp",
+            crate::scam::BYPASS_PATH, origin, 6 + tok.len() + 12, tok)
+        };
+        // The origin without the port is not the page's origin.
+        let r = scam_request_on(
+            &f,
+            &config,
+            host,
+            8443,
+            &post(&tok, "https://port.scam-a.example"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "{}", r);
+        let page = scam_request_on(
+            &f,
+            &config,
+            host,
+            8443,
+            "GET /a HTTP/1.1\r\nHost: port.scam-a.example:8443\r\nSec-Fetch-Dest: document\r\n\r\n",
+        )
+        .await;
+        let tok = token_of(&page);
+        let r = scam_request_on(
+            &f,
+            &config,
+            host,
+            8443,
+            &post(&tok, "https://port.scam-a.example:8443"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 303"), "{}", r);
+
+        // Prerender / prefetch: no page and no token.
+        for (h, v) in [
+            ("Sec-Purpose", "prefetch;prerender"),
+            ("Sec-Purpose", "prefetch"),
+            ("Purpose", "prefetch"),
+        ] {
+            let r = scam_request(&f, &config, "pre.scam-a.example", &format!(
+                "GET / HTTP/1.1\r\nHost: pre.scam-a.example\r\nSec-Fetch-Dest: document\r\n{}: {}\r\n\r\n", h, v)).await;
+            assert!(r.starts_with("HTTP/1.1 503"), "{}", r);
+            assert!(!r.contains("name=\"token\""));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v150_sinkhole_route_decisions() {
+        let (f, dir) = crate::filter::scam_test_engine(true);
+        assert_eq!(
+            sinkhole_route(&f, "scam-a.example", true, true, true, true),
+            SinkholeRoute::Page
+        );
+        // Not a browser we filter, page off, HTTPS filtering off: closed like a blocked host.
+        assert_eq!(
+            sinkhole_route(&f, "scam-a.example", true, true, true, false),
+            SinkholeRoute::Close
+        );
+        assert_eq!(
+            sinkhole_route(&f, "scam-a.example", true, false, true, true),
+            SinkholeRoute::Close
+        );
+        assert_eq!(
+            sinkhole_route(&f, "scam-a.example", true, true, false, true),
+            SinkholeRoute::Close
+        );
+        // Blocked but not a security host, or no host: closed.
+        assert_eq!(
+            sinkhole_route(&f, "ads.example", true, true, true, true),
+            SinkholeRoute::Close
+        );
+        assert_eq!(
+            sinkhole_route(&f, "", true, true, true, true),
+            SinkholeRoute::Close
+        );
+        // Not blocked any more (allowed meanwhile): normal handling, dialed by name.
+        assert_eq!(
+            sinkhole_route(&f, "fine.example", true, true, true, true),
+            SinkholeRoute::Normal
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn v150_scam_page_document_vs_subresource_and_bypass_tokens() {
+        let (f, dir) = crate::filter::scam_test_engine(true);
+        let mut c = crate::config::Config::default();
+        c.filter_lists.clear();
+        let config: SharedConfig = Arc::new(crate::config::ConfigLock::new(c));
+        let host = "pay.scam-a.example";
+
+        // Top-level page load: the warning page with a token, no upstream.
+        let page = scam_request(&f, &config, host,
+            "GET /login?next=1 HTTP/1.1\r\nHost: pay.scam-a.example\r\nSec-Fetch-Dest: document\r\nAccept-Language: de-DE,de;q=0.9\r\n\r\n").await;
+        assert!(page.starts_with("HTTP/1.1 200 OK"), "{}", page);
+        assert!(page.contains("lang=\"de\"") && page.contains("pay.scam-a.example"));
+        assert!(page.contains("frame-ancestors 'none'"));
+        let tok = token_of(&page);
+
+        // Sub-resources and frames: the normal blocked response, no page, no token.
+        for dest in ["image", "script", "iframe", "empty"] {
+            let r = scam_request(&f, &config, host, &format!(
+                "GET /x.js HTTP/1.1\r\nHost: pay.scam-a.example\r\nSec-Fetch-Dest: {}\r\nAccept: text/html\r\n\r\n", dest)).await;
+            assert!(!r.contains("name=\"token\""), "{}: {}", dest, r);
+            assert!(
+                r.contains("X-Blocked-By: IHateAds") || r.starts_with("HTTP/1.1 204"),
+                "{}: {}",
+                dest,
+                r
+            );
+        }
+        // Wrong Host header for this connection.
+        let r = scam_request(
+            &f,
+            &config,
+            host,
+            "GET / HTTP/1.1\r\nHost: other.example\r\nSec-Fetch-Dest: document\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 421"));
+
+        let post = |tok: &str, origin: &str| {
+            format!(
+            "POST {} HTTP/1.1\r\nHost: pay.scam-a.example\r\nOrigin: {}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\ntoken={}&action=temp",
+            crate::scam::BYPASS_PATH, origin, 6 + tok.len() + 12, tok)
+        };
+        // Missing token / unknown token: refused, nothing allowed.
+        let r = scam_request(&f, &config, host, &format!(
+            "POST {} HTTP/1.1\r\nHost: pay.scam-a.example\r\nOrigin: https://pay.scam-a.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 11\r\n\r\naction=temp", crate::scam::BYPASS_PATH)).await;
+        assert!(r.starts_with("HTTP/1.1 403"), "{}", r);
+        let r = scam_request(
+            &f,
+            &config,
+            host,
+            &post(
+                "0123456789abcdef0123456789abcdef",
+                "https://pay.scam-a.example",
+            ),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"));
+        assert!(f.check_domain(host).blocked);
+        // Forged from another site: refused, and the token is burnt.
+        let r = scam_request(&f, &config, host, &post(&tok, "https://evil.example")).await;
+        assert!(r.starts_with("HTTP/1.1 403"));
+        assert!(f.check_domain(host).blocked);
+        let r = scam_request(&f, &config, host, &post(&tok, "https://pay.scam-a.example")).await;
+        assert!(
+            r.starts_with("HTTP/1.1 403"),
+            "burnt token must not work: {}",
+            r
+        );
+
+        // A fresh page's token: "Continue anyway" once, back to the page, host allowed for now.
+        let page = scam_request(&f, &config, host,
+            "GET /login?next=1 HTTP/1.1\r\nHost: pay.scam-a.example\r\nSec-Fetch-Dest: document\r\n\r\n").await;
+        let tok = token_of(&page);
+        let r = scam_request(&f, &config, host, &post(&tok, "https://pay.scam-a.example")).await;
+        assert!(r.starts_with("HTTP/1.1 303"), "{}", r);
+        assert!(r.contains("Location: /login?next=1\r\n"));
+        assert!(!f.check_domain(host).blocked);
+        assert_eq!(
+            sinkhole_route(&f, host, true, true, true, true),
+            SinkholeRoute::Normal
+        );
+        // Reused token: refused.
+        let r = scam_request(&f, &config, host, &post(&tok, "https://pay.scam-a.example")).await;
+        assert!(r.starts_with("HTTP/1.1 403"));
+        // Other hosts of the same site stay blocked.
+        assert!(f.check_domain("scam-a.example").blocked);
+
+        // "Add to allow list": permanent, through the user's allow list.
+        let host2 = "shop.scam-a.example";
+        let page = scam_request(
+            &f,
+            &config,
+            host2,
+            "GET / HTTP/1.1\r\nHost: shop.scam-a.example\r\nAccept: text/html\r\n\r\n",
+        )
+        .await;
+        let tok = token_of(&page);
+        let body = format!("token={}&action=perm", tok);
+        let r = scam_request(&f, &config, host2, &format!(
+            "POST {} HTTP/1.1\r\nHost: shop.scam-a.example\r\nOrigin: https://shop.scam-a.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+            crate::scam::BYPASS_PATH, body.len(), body)).await;
+        assert!(r.starts_with("HTTP/1.1 303"), "{}", r);
+        assert!(config.read().await.custom_allow.iter().any(|x| x == host2));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// v1.0.150-canary.1 bug: every real press of "Continue anyway" / "Add to allow list" in Chrome
+    /// got the "button has expired" page. The page had referrer policy `no-referrer`, so Chrome
+    /// sent `Origin: null` on the same-origin form POST (captured from Chromium 131). Both header
+    /// sets real Chrome sends (old page: null; fixed page: real origin) must now work; foreign,
+    /// cross-site and reused tokens still must not.
+    #[tokio::test]
+    async fn v150_bypass_accepts_real_chrome_headers() {
+        let (f, dir) = crate::filter::scam_test_engine(true);
+        let mut c = crate::config::Config::default();
+        c.filter_lists.clear();
+        let config: SharedConfig = Arc::new(crate::config::ConfigLock::new(c));
+        let chrome_post = |host: &str, tok: &str, origin: &str, site: &str, action: &str| {
+            let body = format!("token={}&action={}", tok, action);
+            format!(
+                "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nCache-Control: max-age=0\r\nOrigin: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nUpgrade-Insecure-Requests: 1\r\nUser-Agent: Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nSec-Fetch-Site: {}\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-User: ?1\r\nSec-Fetch-Dest: document\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nAccept-Language: en-US,en;q=0.9\r\n\r\n{}",
+                crate::scam::BYPASS_PATH, host, body.len(), origin, site, body)
+        };
+        let open = |host: &str| {
+            format!(
+            "GET /login HTTP/1.1\r\nHost: {}\r\nSec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-User: ?1\r\nSec-Fetch-Dest: document\r\nAccept: text/html\r\n\r\n", host)
+        };
+
+        // The page now tells the browser to send the real origin.
+        let page = scam_request(&f, &config, "a.scam-a.example", &open("a.scam-a.example")).await;
+        assert!(page.contains("Referrer-Policy: same-origin") && !page.contains("no-referrer"));
+        // No root close possible here (not on a phone): no Close tab button.
+        assert!(!page.contains("value=\"close\""));
+
+        // Fixed page: real Chrome sends its origin + same-origin → accepted.
+        let tok = token_of(&page);
+        let r = scam_request(
+            &f,
+            &config,
+            "a.scam-a.example",
+            &chrome_post(
+                "a.scam-a.example",
+                &tok,
+                "https://a.scam-a.example",
+                "same-origin",
+                "temp",
+            ),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 303"), "{}", r);
+        assert!(r.contains("Location: /login\r\n"));
+        assert!(!f.check_domain("a.scam-a.example").blocked);
+        // The GET after the 303 on a connection the browser opened before the allow (a spare
+        // connection from the tap): sent to the same URL again, never the page again.
+        let r = scam_request(&f, &config, "a.scam-a.example", &open("a.scam-a.example")).await;
+        assert!(r.starts_with("HTTP/1.1 307"), "{}", r);
+        assert!(r.contains("Location: /login\r\n") && r.contains("Connection: close\r\n"));
+        assert!(!r.contains("name=\"token\""));
+        let r = scam_request(
+            &f,
+            &config,
+            "a.scam-a.example",
+            "GET /x?q=1#frag HTTP/1.1\r\nHost: a.scam-a.example\r\nSec-Fetch-Dest: image\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r.starts_with("HTTP/1.1 307") && r.contains("Location: /x?q=1\r\n"),
+            "{}",
+            r
+        );
+
+        // A page still open from canary.1 (no-referrer): Origin null + same-origin → accepted.
+        // (Own engine: "Add to allow list" reloads the filter from this test config.)
+        {
+            let (f2, dir2) = crate::filter::scam_test_engine(true);
+            let page =
+                scam_request(&f2, &config, "b.scam-a.example", &open("b.scam-a.example")).await;
+            let tok = token_of(&page);
+            let r = scam_request(
+                &f2,
+                &config,
+                "b.scam-a.example",
+                &chrome_post("b.scam-a.example", &tok, "null", "same-origin", "perm"),
+            )
+            .await;
+            assert!(r.starts_with("HTTP/1.1 303"), "{}", r);
+            assert!(config
+                .read()
+                .await
+                .custom_allow
+                .iter()
+                .any(|x| x == "b.scam-a.example"));
+            let _ = std::fs::remove_dir_all(dir2);
+        }
+
+        // Still refused: opaque origin from another site, foreign origin, missing token, reuse.
+        let host = "c.scam-a.example";
+        let page = scam_request(&f, &config, host, &open(host)).await;
+        let tok = token_of(&page);
+        let r = scam_request(
+            &f,
+            &config,
+            host,
+            &chrome_post(host, &tok, "null", "cross-site", "temp"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "{}", r);
+        let r = scam_request(
+            &f,
+            &config,
+            host,
+            &chrome_post(
+                host,
+                &tok,
+                "https://c.scam-a.example",
+                "same-origin",
+                "temp",
+            ),
+        )
+        .await;
+        assert!(
+            r.starts_with("HTTP/1.1 403"),
+            "burnt by the cross-site try: {}",
+            r
+        );
+        let page = scam_request(&f, &config, host, &open(host)).await;
+        let tok = token_of(&page);
+        let r = scam_request(
+            &f,
+            &config,
+            host,
+            &chrome_post(host, &tok, "https://evil.example", "cross-site", "temp"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"));
+        let r = scam_request(
+            &f,
+            &config,
+            host,
+            &chrome_post(host, "", "https://c.scam-a.example", "same-origin", "temp"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"));
+        // A token of another host.
+        let other = scam_request(&f, &config, "d.scam-a.example", &open("d.scam-a.example")).await;
+        let r = scam_request(
+            &f,
+            &config,
+            host,
+            &chrome_post(
+                host,
+                &token_of(&other),
+                "https://c.scam-a.example",
+                "same-origin",
+                "temp",
+            ),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"));
+        assert!(f.check_domain(host).blocked);
+
+        // Close tab: a bypass token never closes; a close token never allows; a close that
+        // cannot be done (no browser in front) shows the page again and leaves it usable.
+        let page = scam_request(&f, &config, host, &open(host)).await;
+        let tok = token_of(&page);
+        let r = scam_request(
+            &f,
+            &config,
+            host,
+            &chrome_post(
+                host,
+                &tok,
+                "https://c.scam-a.example",
+                "same-origin",
+                "close",
+            ),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "{}", r);
+        let page = scam_request(&f, &config, host, &open(host)).await;
+        let tok = token_of(&page);
+        let ctok = crate::scam::issue_close_token(host, "/login").unwrap();
+        let r = scam_request(
+            &f,
+            &config,
+            host,
+            &chrome_post(
+                host,
+                &ctok,
+                "https://c.scam-a.example",
+                "same-origin",
+                "temp",
+            ),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "{}", r);
+        let ctok = crate::scam::issue_close_token(host, "/login").unwrap();
+        let r = scam_request(
+            &f,
+            &config,
+            host,
+            &chrome_post(host, &ctok, "https://evil.example", "cross-site", "close"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "{}", r);
+        let ctok = crate::scam::issue_close_token(host, "/login").unwrap();
+        let r = scam_request(
+            &f,
+            &config,
+            host,
+            &chrome_post(
+                host,
+                &ctok,
+                "https://c.scam-a.example",
+                "same-origin",
+                "close",
+            ),
+        )
+        .await;
+        assert!(
+            r.starts_with("HTTP/1.1 303") && r.contains("Location: /login\r\n"),
+            "{}",
+            r
+        );
+        assert!(f.check_domain(host).blocked);
+        let r = scam_request(
+            &f,
+            &config,
+            host,
+            &chrome_post(
+                host,
+                &ctok,
+                "https://c.scam-a.example",
+                "same-origin",
+                "close",
+            ),
+        )
+        .await;
+        assert!(
+            r.starts_with("HTTP/1.1 403"),
+            "close token is single use: {}",
+            r
+        );
+        let _ = tok;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn picker_cache_bypass_is_only_right_after_turning_on() {
+        assert!(!picker_cache_bypass_now(false));
+        assert!(picker_cache_bypass_now(true));
+        assert!(picker_cache_bypass_now(true));
+        assert!(!picker_cache_bypass_now(false));
+    }
+
     #[test]
     fn picker_request_gate_refuses_cross_site_and_bad_token() {
         use std::collections::HashMap;
         let tok = picker_token().to_string();
         let run = |h: &[(&str, &str)], host: &str| {
-            let m: HashMap<String, String> = h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let m: HashMap<String, String> = h
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
             validate_picker_request(&|n: &str| m.get(n).cloned(), host)
         };
         let j = ("content-type", "application/json");
         let t = ("x-ihateads-picker", tok.as_str());
         assert!(run(&[t, j], "bank.example").is_ok());
-        assert!(run(&[t, ("content-type", "application/json; charset=utf-8"), ("origin", "http://bank.example:8080")], "bank.example").is_ok());
-        assert!(run(&[t, j, ("origin", "https://bank.example"), ("sec-fetch-site", "same-origin")], "bank.example").is_ok());
+        assert!(run(
+            &[
+                t,
+                ("content-type", "application/json; charset=utf-8"),
+                ("origin", "http://bank.example:8080")
+            ],
+            "bank.example"
+        )
+        .is_ok());
+        assert!(run(
+            &[
+                t,
+                j,
+                ("origin", "https://bank.example"),
+                ("sec-fetch-site", "same-origin")
+            ],
+            "bank.example"
+        )
+        .is_ok());
         assert!(run(&[j], "bank.example").is_err());
         assert!(run(&[("x-ihateads-picker", "wrong"), j], "bank.example").is_err());
         assert!(run(&[t, ("content-type", "text/plain")], "bank.example").is_err());
@@ -5751,7 +7720,10 @@ mod tests {
             ..Default::default()
         };
         assert!(wg_excluded_app(&p, Some(10189)));
-        assert!(wg_excluded_app(&p, Some(1_010_189)), "clone / work profile copy");
+        assert!(
+            wg_excluded_app(&p, Some(1_010_189)),
+            "clone / work profile copy"
+        );
         assert!(!wg_excluded_app(&p, Some(10190)));
         assert!(!wg_excluded_app(&p, None));
         p.vpn_mode = "include".to_string();
@@ -5773,8 +7745,12 @@ mod tests {
 
     #[test]
     fn test_parse_tls_sni_non_tls_and_truncated() {
-        assert!(!is_tls_client_hello(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"));
-        assert!(is_http_request(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"));
+        assert!(!is_tls_client_hello(
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        ));
+        assert!(is_http_request(
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        ));
         assert_eq!(parse_tls_sni(b"GET / HTTP/1.1\r\n"), None);
         assert_eq!(parse_tls_sni(&[0x16, 0x03, 0x01, 0x00, 0x02, 0x01]), None);
     }
@@ -5785,7 +7761,9 @@ mod tests {
         let css = ".ad, #banner { display: none !important; }";
         let res = inject_cosmetic_css(html, css);
         let res_str = String::from_utf8(res).unwrap();
-        assert!(res_str.contains("<style data-ihateads=\"1\">.ad, #banner { display: none !important; }</style></HEAD>"));
+        assert!(res_str.contains(
+            "<style data-ihateads=\"1\">.ad, #banner { display: none !important; }</style></HEAD>"
+        ));
     }
 
     #[test]
@@ -5793,7 +7771,9 @@ mod tests {
         let html_no_head = b"<html><body><div class='ad'>hi</div></body></html>";
         let css = ".ad { display: none !important; }";
         let res = String::from_utf8(inject_cosmetic_css(html_no_head, css)).unwrap();
-        assert!(res.contains("<style data-ihateads=\"1\">.ad { display: none !important; }</style><body>"));
+        assert!(res.contains(
+            "<style data-ihateads=\"1\">.ad { display: none !important; }</style><body>"
+        ));
 
         let json_body = br#"{"hello":"world"}"#;
         let unchanged = inject_cosmetic_css(json_body, css);
@@ -5852,9 +7832,14 @@ mod tests {
         ))
         .unwrap();
         assert!(both.contains("<head><script data-ihateads=\"anti-adblock\">"));
-        let script_idx = both.find("<script data-ihateads=\"anti-adblock\">").unwrap();
+        let script_idx = both
+            .find("<script data-ihateads=\"anti-adblock\">")
+            .unwrap();
         let app_js_idx = both.find("<script src=\"/app.js\"></script>").unwrap();
-        assert!(script_idx < app_js_idx, "defuser must execute before page scripts");
+        assert!(
+            script_idx < app_js_idx,
+            "defuser must execute before page scripts"
+        );
         assert!(both.contains("window.canRunAds=true"));
         assert!(both.contains("window.adsbygoogle=window.adsbygoogle||[]"));
         assert!(both.contains("window.blockAdBlock=b;window.fuckAdBlock=b"));
@@ -5867,14 +7852,18 @@ mod tests {
         assert!(both.contains("window.fetch="));
         assert!(both.contains("XMLHttpRequest.prototype.open="));
         assert!(both.contains("MutationObserver"));
-        assert!(both.contains("<style data-ihateads=\"1\">.popup-promo { display: none !important; }</style></head>"));
+        assert!(both.contains(
+            "<style data-ihateads=\"1\">.popup-promo { display: none !important; }</style></head>"
+        ));
         assert!(!both.contains(".adsbox"));
         assert!(!both.contains(".ad-slot"));
         assert!(!both.contains(".pub_300x250"));
 
         // If all selectors are bait selectors, omit the <style> tag completely
         assert_eq!(
-            sanitize_cosmetic_css_for_anti_adblock(".adsbox, #ad-banner { display: none !important; }"),
+            sanitize_cosmetic_css_for_anti_adblock(
+                ".adsbox, #ad-banner { display: none !important; }"
+            ),
             None
         );
 
@@ -5885,51 +7874,91 @@ mod tests {
 
         // Anti-adblock standalone (no cosmetic rules for domain) + <header> must NOT be matched as <head>
         let no_head = b"<html><header>top</header><body><main>ok</main></body></html>";
-        let only_script = String::from_utf8(inject_html_payload(no_head, None, true, false, &[], None, false)).unwrap();
+        let only_script = String::from_utf8(inject_html_payload(
+            no_head,
+            None,
+            true,
+            false,
+            &[],
+            None,
+            false,
+        ))
+        .unwrap();
         assert!(!only_script.contains("<header><script"));
         assert!(only_script.contains("<script data-ihateads=\"anti-adblock\">"));
         assert!(only_script.contains("</script><body>"));
 
         // Non-HTML payload stays untouched
         let json = br#"{"status":"ok"}"#;
-        assert_eq!(inject_html_payload(json, None, true, true, &[], None, true), json);
+        assert_eq!(
+            inject_html_payload(json, None, true, true, &[], None, true),
+            json
+        );
     }
 
     #[test]
     fn test_privacy_shield_scriptlet_and_header_hardening() {
         let html = b"<!doctype html><html><head><script src=\"/leak.js\"></script></head><body>ok</body></html>";
-        let injected = String::from_utf8(inject_html_payload(html, None, true, true, &[], None, false)).unwrap();
+        let injected = String::from_utf8(inject_html_payload(
+            html,
+            None,
+            true,
+            true,
+            &[],
+            None,
+            false,
+        ))
+        .unwrap();
         assert!(injected.contains("<head><script data-ihateads=\"privacy-shield\">"));
         assert!(injected.contains("RTCPeerConnection"));
         assert!(injected.contains("navigator.getBattery"));
         assert!(injected.contains("removeAttribute('ping')"));
-        let shield_idx = injected.find("<script data-ihateads=\"privacy-shield\">").unwrap();
+        let shield_idx = injected
+            .find("<script data-ihateads=\"privacy-shield\">")
+            .unwrap();
         let page_js_idx = injected.find("<script src=\"/leak.js\"></script>").unwrap();
-        assert!(shield_idx < page_js_idx, "privacy shield must execute before page scripts");
+        assert!(
+            shield_idx < page_js_idx,
+            "privacy shield must execute before page scripts"
+        );
 
         // Header hardening: strip X-Client-Data & Sec-CH-UA-Full-Version-List, add Sec-GPC: 1
         let mut hdrs = vec![
             ("Host".to_string(), "example.com".to_string()),
             ("X-Client-Data".to_string(), "CIW2yQEIpbbJAQ==".to_string()),
-            ("sec-ch-ua-full-version-list".to_string(), "\"Chromium\";v=\"131.0.0.0\"".to_string()),
+            (
+                "sec-ch-ua-full-version-list".to_string(),
+                "\"Chromium\";v=\"131.0.0.0\"".to_string(),
+            ),
             ("User-Agent".to_string(), "Mozilla/5.0".to_string()),
         ];
         harden_privacy_headers(&mut hdrs);
-        assert!(!hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-client-data")));
-        assert!(!hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua-full-version-list")));
+        assert!(!hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-client-data")));
+        assert!(!hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua-full-version-list")));
         assert_eq!(
-            hdrs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("sec-gpc")).count(),
+            hdrs.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("sec-gpc"))
+                .count(),
             1
         );
         assert_eq!(
-            hdrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("sec-gpc")).unwrap().1,
+            hdrs.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("sec-gpc"))
+                .unwrap()
+                .1,
             "1"
         );
 
         // Calling again must not duplicate Sec-GPC
         harden_privacy_headers(&mut hdrs);
         assert_eq!(
-            hdrs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("sec-gpc")).count(),
+            hdrs.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("sec-gpc"))
+                .count(),
             1
         );
     }
@@ -5970,7 +7999,8 @@ mod tests {
             name: "Early".to_string(),
             enabled: true,
             domains: vec!["*".to_string()],
-            code: "// ==UserScript==\n// @run-at document-start\n// ==/UserScript==\nwindow.__e=1;".to_string(),
+            code: "// ==UserScript==\n// @run-at document-start\n// ==/UserScript==\nwindow.__e=1;"
+                .to_string(),
             ..Default::default()
         };
         let late = UserScript {
@@ -5983,12 +8013,26 @@ mod tests {
         };
         let refs = vec![&early, &late];
         let html = b"<html><head><title>t</title></head><body><p>x</p></body></html>";
-        let out = String::from_utf8(inject_html_payload(html, None, false, false, &refs, None, false)).unwrap();
-        assert!(out.starts_with("<html><head><script data-ihateads=\"userscript\" data-id=\"early\">"), "{}", out);
-        assert!(out.contains("window.__l=1;}catch(e){}})();</script></body>"), "{}", out);
+        let out = String::from_utf8(inject_html_payload(
+            html, None, false, false, &refs, None, false,
+        ))
+        .unwrap();
+        assert!(
+            out.starts_with("<html><head><script data-ihateads=\"userscript\" data-id=\"early\">"),
+            "{}",
+            out
+        );
+        assert!(
+            out.contains("window.__l=1;}catch(e){}})();</script></body>"),
+            "{}",
+            out
+        );
         // No <head>: both fall back to the end position, early first.
         let html2 = b"<p>x</p></body>";
-        let out2 = String::from_utf8(inject_html_payload(html2, None, false, false, &refs, None, false)).unwrap();
+        let out2 = String::from_utf8(inject_html_payload(
+            html2, None, false, false, &refs, None, false,
+        ))
+        .unwrap();
         let e = out2.find("data-id=\"early\"").unwrap();
         let l = out2.find("data-id=\"late\"").unwrap();
         assert!(e < l && out2.ends_with("</script></body>"), "{}", out2);
@@ -6026,17 +8070,51 @@ mod tests {
         // connect-src without 'self' gets it; trusted-types allowlist gets our policy name
         let p = "default-src 'none'; script-src 'nonce-a'; connect-src https://api.github.com; require-trusted-types-for 'script'; trusted-types github-policy";
         let out = csp_add_userscript_needs(p).unwrap();
-        assert!(out.contains("connect-src https://api.github.com 'self'"), "{}", out);
-        assert!(out.contains("trusted-types github-policy ihateads-us"), "{}", out);
+        assert!(
+            out.contains("connect-src https://api.github.com 'self'"),
+            "{}",
+            out
+        );
+        assert!(
+            out.contains("trusted-types github-policy ihateads-us"),
+            "{}",
+            out
+        );
         assert!(out.contains("default-src 'none'"));
         // no connect-src: derived from default-src
-        let out2 = csp_add_userscript_needs("default-src https://cdn.x.com; script-src 'self'").unwrap();
-        assert!(out2.contains("connect-src https://cdn.x.com 'self'"), "{}", out2);
+        let out2 =
+            csp_add_userscript_needs("default-src https://cdn.x.com; script-src 'self'").unwrap();
+        assert!(
+            out2.contains("connect-src https://cdn.x.com 'self'"),
+            "{}",
+            out2
+        );
         // nothing to do
         assert!(csp_add_userscript_needs("connect-src 'self' https:; trusted-types *").is_none());
         assert!(csp_add_userscript_needs("connect-src 'none'; trusted-types 'none'").is_none());
         assert!(csp_add_userscript_needs("default-src 'none'").is_none());
-        let mut h = vec![("Content-Security-Policy".to_string(), "connect-src https://a.com".to_string()), ("X".to_string(), "connect-src https://a.com".to_string())];
+        // "Allow HTML on strict sites": the default policy name is allowed too, never on 'none'.
+        let tt = csp_add_userscript_needs_with(
+            "require-trusted-types-for 'script'; trusted-types site",
+            true,
+        )
+        .unwrap();
+        assert!(
+            tt.contains("trusted-types site ihateads-us default"),
+            "{}",
+            tt
+        );
+        assert!(csp_add_userscript_needs_with("trusted-types 'none'", true).is_none());
+        assert!(!csp_add_userscript_needs("trusted-types site")
+            .unwrap()
+            .contains("default"));
+        let mut h = vec![
+            (
+                "Content-Security-Policy".to_string(),
+                "connect-src https://a.com".to_string(),
+            ),
+            ("X".to_string(), "connect-src https://a.com".to_string()),
+        ];
         apply_userscript_csp(&mut h);
         assert_eq!(h[0].1, "connect-src https://a.com 'self'");
         assert_eq!(h[1].1, "connect-src https://a.com");
@@ -6060,8 +8138,16 @@ mod tests {
         assert!(!userscript_may_run(&us, "https://example.com/"));
         assert!(!userscript_may_run(&us, "https://m.youtube.com/watch?v=1"));
         assert!(!userscript_noframes(&us));
-        crate::userscripts::insert_cached_for_test("v137-nf", "// ==UserScript==\n// @noframes\n// ==/UserScript==\n1;\n");
-        let nf = UserScript { id: "v137-nf".into(), enabled: true, source_url: "https://e.org/a.user.js".into(), ..Default::default() };
+        crate::userscripts::insert_cached_for_test(
+            "v137-nf",
+            "// ==UserScript==\n// @noframes\n// ==/UserScript==\n1;\n",
+        );
+        let nf = UserScript {
+            id: "v137-nf".into(),
+            enabled: true,
+            source_url: "https://e.org/a.user.js".into(),
+            ..Default::default()
+        };
         assert!(userscript_noframes(&nf));
         us.mobile_hosts = true;
         assert!(userscript_may_run(&us, "https://m.youtube.com/watch?v=1"));
@@ -6069,8 +8155,11 @@ mod tests {
         // tag carries m=1 so the in-page guard tests the desktop host too
         let html = b"<html><head></head><body></body></html>";
         let refs = vec![&us];
-        let out = String::from_utf8(inject_html_payload(html, None, false, false, &refs, None, false)).unwrap();
-        assert!(out.contains("v137-spot.js?v=2.w10&amp;m=1\""), "{}", out);
+        let out = String::from_utf8(inject_html_payload(
+            html, None, false, false, &refs, None, false,
+        ))
+        .unwrap();
+        assert!(out.contains("v137-spot.js?v=2.w13&amp;m=1\""), "{}", out);
         // desktop mode: off by default, then only for hosts the script names
         let mut list = vec![us.clone()];
         assert!(!userscript_desktop_site(&list, "open.spotify.com"));
@@ -6081,13 +8170,33 @@ mod tests {
         list[0].enabled = false;
         assert!(!userscript_desktop_site(&list, "open.spotify.com"));
         // an all-sites inline script never puts every site in desktop mode
-        let all = vec![UserScript { id: "x".into(), enabled: true, desktop_mode: true, domains: vec!["*".into()], code: "1".into(), ..Default::default() }];
+        let all = vec![UserScript {
+            id: "x".into(),
+            enabled: true,
+            desktop_mode: true,
+            domains: vec!["*".into()],
+            code: "1".into(),
+            ..Default::default()
+        }];
         assert!(!userscript_desktop_site(&all, "open.spotify.com"));
-        let one = vec![UserScript { id: "y".into(), enabled: true, desktop_mode: true, domains: vec!["spotify.com".into()], code: "1".into(), ..Default::default() }];
+        let one = vec![UserScript {
+            id: "y".into(),
+            enabled: true,
+            desktop_mode: true,
+            domains: vec!["spotify.com".into()],
+            code: "1".into(),
+            ..Default::default()
+        }];
         assert!(userscript_desktop_site(&one, "open.spotify.com"));
         // the desktop scriptlet goes in right after <head>
-        let page = inject_head_scriptlet_checked(b"<html><head><title>t</title></head></html>", DESKTOP_NAV_SCRIPTLET, None);
-        assert!(String::from_utf8(page).unwrap().starts_with("<html><head><script data-ihateads=\"desktop\">"));
+        let page = inject_head_scriptlet_checked(
+            b"<html><head><title>t</title></head></html>",
+            DESKTOP_NAV_SCRIPTLET,
+            None,
+        );
+        assert!(String::from_utf8(page)
+            .unwrap()
+            .starts_with("<html><head><script data-ihateads=\"desktop\">"));
     }
 
     #[test]
@@ -6129,7 +8238,16 @@ mod tests {
         assert_eq!(matched_other[0].id, "global");
 
         let html = b"<html><head></head><body><main>hi</main></body></html>";
-        let out = String::from_utf8(inject_html_payload(html, None, false, false, &matched_yt, None, false)).unwrap();
+        let out = String::from_utf8(inject_html_payload(
+            html,
+            None,
+            false,
+            false,
+            &matched_yt,
+            None,
+            false,
+        ))
+        .unwrap();
         assert!(out.contains("<script data-ihateads=\"userscript\" data-id=\"yt-shorts\">(function(){try{console.log('<\\/script>');}catch(e){}})();</script>"));
         assert!(out.contains("<script data-ihateads=\"userscript\" data-id=\"global\">(function(){try{window.__ok=1;}catch(e){}})();</script></body>"));
         assert!(!out.contains("alert(1)"));
@@ -6143,8 +8261,20 @@ mod tests {
    1: 0100007F:9A10 0100007F:3BF2 06 00000000:00000000 00:00000000 00000000  9999        0 101
    2: 0100007F:9A10 0100007F:3BF2 01 00000000:00000000 00:00000000 00000000 10189        0 102
 ";
-        assert_eq!(parse_proc_net_uid_from_str(proc_tcp, "9A10"), Some(10189));
-        assert_eq!(parse_proc_net_uid_from_str(proc_tcp, "FFFF"), None);
+        // Exact tuple: local 127.0.0.1:39440, remote 127.0.0.1:15346; LISTEN/TIME_WAIT skipped.
+        assert_eq!(
+            crate::sockdiag::proc_tcp_uid_in(proc_tcp, "0100007F:9A10", "0100007F:3BF2"),
+            Some(10189)
+        );
+        assert_eq!(
+            crate::sockdiag::proc_tcp_uid_in(proc_tcp, "0100007F:FFFF", "0100007F:3BF2"),
+            None
+        );
+        // Same local port, other remote: not this socket.
+        assert_eq!(
+            crate::sockdiag::proc_tcp_uid_in(proc_tcp, "0100007F:9A10", "0100007F:3BF3"),
+            None
+        );
     }
 
     #[test]
@@ -6167,35 +8297,83 @@ mod tests {
         }];
 
         // Enabled: /messages, /t/, and messenger.com match; normal feed `/` does NOT.
-        assert!(should_rewrite_fb_desktop_ua("m.facebook.com", "/messages/t/123", &enabled_scripts));
-        assert!(should_rewrite_fb_desktop_ua("www.facebook.com", "/t/98765", &enabled_scripts));
-        assert!(should_rewrite_fb_desktop_ua("messenger.com", "/", &enabled_scripts));
-        assert!(should_rewrite_fb_desktop_ua("www.messenger.com", "/t/abc", &enabled_scripts));
-        assert!(!should_rewrite_fb_desktop_ua("m.facebook.com", "/", &enabled_scripts));
-        assert!(!should_rewrite_fb_desktop_ua("m.facebook.com", "/home.php", &enabled_scripts));
-        assert!(!should_rewrite_fb_desktop_ua("example.com", "/messages", &enabled_scripts));
+        assert!(should_rewrite_fb_desktop_ua(
+            "m.facebook.com",
+            "/messages/t/123",
+            &enabled_scripts
+        ));
+        assert!(should_rewrite_fb_desktop_ua(
+            "www.facebook.com",
+            "/t/98765",
+            &enabled_scripts
+        ));
+        assert!(should_rewrite_fb_desktop_ua(
+            "messenger.com",
+            "/",
+            &enabled_scripts
+        ));
+        assert!(should_rewrite_fb_desktop_ua(
+            "www.messenger.com",
+            "/t/abc",
+            &enabled_scripts
+        ));
+        assert!(!should_rewrite_fb_desktop_ua(
+            "m.facebook.com",
+            "/",
+            &enabled_scripts
+        ));
+        assert!(!should_rewrite_fb_desktop_ua(
+            "m.facebook.com",
+            "/home.php",
+            &enabled_scripts
+        ));
+        assert!(!should_rewrite_fb_desktop_ua(
+            "example.com",
+            "/messages",
+            &enabled_scripts
+        ));
 
         // Disabled: never rewrites
-        assert!(!should_rewrite_fb_desktop_ua("m.facebook.com", "/messages", &disabled_scripts));
-        assert!(!should_rewrite_fb_desktop_ua("messenger.com", "/", &disabled_scripts));
+        assert!(!should_rewrite_fb_desktop_ua(
+            "m.facebook.com",
+            "/messages",
+            &disabled_scripts
+        ));
+        assert!(!should_rewrite_fb_desktop_ua(
+            "messenger.com",
+            "/",
+            &disabled_scripts
+        ));
 
         // Header rewrite replaces User-Agent, Sec-CH-UA-Mobile, Sec-CH-UA-Platform
         let mut hdrs = vec![
             ("Host".to_string(), "m.facebook.com".to_string()),
-            ("User-Agent".to_string(), "Mozilla/5.0 (Linux; Android 15) Mobile".to_string()),
+            (
+                "User-Agent".to_string(),
+                "Mozilla/5.0 (Linux; Android 15) Mobile".to_string(),
+            ),
             ("sec-ch-ua-mobile".to_string(), "?1".to_string()),
         ];
         apply_desktop_ua_headers(&mut hdrs);
         assert_eq!(
-            hdrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).unwrap().1,
+            hdrs.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .unwrap()
+                .1,
             DESKTOP_CHROME_UA
         );
         assert_eq!(
-            hdrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua-mobile")).unwrap().1,
+            hdrs.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua-mobile"))
+                .unwrap()
+                .1,
             "?0"
         );
         assert_eq!(
-            hdrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua-platform")).unwrap().1,
+            hdrs.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("sec-ch-ua-platform"))
+                .unwrap()
+                .1,
             "\"Linux\""
         );
     }
@@ -6286,8 +8464,20 @@ mod tests {
 
         // Works alongside the other injected payloads (same order as proxy_http1: collapse first).
         let with_collapse = inject_collapse_scriptlet(html, Some("n1"));
-        let both = String::from_utf8(inject_html_payload(&with_collapse, Some(".ad-slot"), true, true, &[], Some("n1"), false)).unwrap();
-        assert!(both.find("data-ihateads=\"anti-adblock\"").unwrap() < both.find("data-ihateads=\"collapse-ads\"").unwrap());
+        let both = String::from_utf8(inject_html_payload(
+            &with_collapse,
+            Some(".ad-slot"),
+            true,
+            true,
+            &[],
+            Some("n1"),
+            false,
+        ))
+        .unwrap();
+        assert!(
+            both.find("data-ihateads=\"anti-adblock\"").unwrap()
+                < both.find("data-ihateads=\"collapse-ads\"").unwrap()
+        );
         assert!(both.contains("data-ihateads=\"anti-adblock\""));
         assert!(both.contains("data-ihateads=\"privacy-shield\""));
         assert!(both.contains("<style nonce=\"n1\" data-ihateads=\"1\">"));
@@ -6319,7 +8509,8 @@ mod tests {
         assert!(resp.contains("Content-Type: text/html"));
         assert!(resp.contains("Cache-Control: no-store"));
         assert!(resp.contains("X-Blocked-By: IHateAds"));
-        assert!(resp.contains("Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'"));
+        assert!(resp
+            .contains("Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'"));
         let (head, body) = resp.split_once("\r\n\r\n").unwrap();
         assert!(head.contains(&format!("Content-Length: {}", body.len())));
         assert!(body.contains(BLOCKED_FRAME_MESSAGE));
@@ -6330,16 +8521,20 @@ mod tests {
     fn test_element_picker_validation_and_injection() {
         let h = "example.com";
         assert_eq!(
-            parse_and_validate_picker_body(br##"{"rule":"Example.COM##.promo-modal"}"##, h).unwrap(),
+            parse_and_validate_picker_body(br##"{"rule":"Example.COM##.promo-modal"}"##, h)
+                .unwrap(),
             "example.com##.promo-modal"
         );
         // Child combinators from the picker's generated selectors are fine.
         assert_eq!(
-            parse_and_validate_picker_body(br##"{"rule":"example.com##div.a > span"}"##, h).unwrap(),
+            parse_and_validate_picker_body(br##"{"rule":"example.com##div.a > span"}"##, h)
+                .unwrap(),
             "example.com##div.a > span"
         );
         assert!(parse_and_validate_picker_body(br##"{"rule":"no-separator"}"##, h).is_err());
-        assert!(parse_and_validate_picker_body(br##"{"rule":"example.com##<script>"}"##, h).is_err());
+        assert!(
+            parse_and_validate_picker_body(br##"{"rule":"example.com##<script>"}"##, h).is_err()
+        );
         assert!(parse_and_validate_picker_body(br###"{"rule":"##.empty-domain"}"###, h).is_err());
         let too_long = format!("{{\"rule\":\"example.com##{}\"}}", "a".repeat(300));
         assert!(parse_and_validate_picker_body(too_long.as_bytes(), h).is_err());
@@ -6355,17 +8550,41 @@ mod tests {
             br##"{"rule":"example.com##body:style(display:none)"}"##,
             br##"{"rule":"example.com##a{x}"}"##,
         ] {
-            assert!(parse_and_validate_picker_body(bad, h).is_err(), "{}", String::from_utf8_lossy(bad));
+            assert!(
+                parse_and_validate_picker_body(bad, h).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
         }
-        assert!(parse_and_validate_picker_body(br##"{"rule":"example.com##body"}"##, "com").is_err());
+        assert!(
+            parse_and_validate_picker_body(br##"{"rule":"example.com##body"}"##, "com").is_err()
+        );
 
         let html = b"<html><head></head><body><div>hi</div></body></html>";
         // Disabled -> not injected
-        let off = String::from_utf8(inject_html_payload(html, None, false, false, &[], Some("n123"), false)).unwrap();
+        let off = String::from_utf8(inject_html_payload(
+            html,
+            None,
+            false,
+            false,
+            &[],
+            Some("n123"),
+            false,
+        ))
+        .unwrap();
         assert!(!off.contains("element-picker"));
 
         // Enabled -> injected with CSP nonce before </body>
-        let on = String::from_utf8(inject_html_payload(html, None, false, false, &[], Some("n123"), true)).unwrap();
+        let on = String::from_utf8(inject_html_payload(
+            html,
+            None,
+            false,
+            false,
+            &[],
+            Some("n123"),
+            true,
+        ))
+        .unwrap();
         assert!(on.contains("<script nonce=\"n123\" data-ihateads=\"element-picker\">"));
         assert!(on.contains("window!==window.top"));
         assert!(on.contains("width:0;height:0;overflow:visible"));
@@ -6376,11 +8595,50 @@ mod tests {
         assert!(on.contains("attachShadow"));
         assert!(on.contains("/__ihateads_picker__/add"));
         assert!(on.contains("</script></body>"));
-        // The per-boot token is filled in (no placeholder left).
+        // A page key is filled in (no placeholder left) and the script clears its own text.
         assert!(!on.contains("__IHA_PICKER_TOKEN__"));
-        assert!(on.contains(&format!("'X-IHateAds-Picker':'{}'", picker_token())));
+        let i = on.find("'X-IHateAds-Picker':'").unwrap() + "'X-IHateAds-Picker':'".len();
+        assert!(on[i..i + 32].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!on.contains(&format!("'X-IHateAds-Picker':'{}'", picker_token())));
+        assert!(on.contains("document.currentScript.textContent=''"));
+        // Only a real tap opens the picker and blocks; the add says so.
+        assert!(on.contains("if(!e.isTrusted)return;picking=true"));
+        assert!(on.contains("'X-IHA-Gesture':'1'"));
     }
 
+    #[test]
+    fn decode_allowance_scales_with_the_body_within_limits() {
+        assert_eq!(decode_allowance(0), MAX_COSMETIC_HTML_BYTES);
+        assert_eq!(decode_allowance(50 * 1024), MAX_COSMETIC_HTML_BYTES);
+        assert_eq!(decode_allowance(690 * 1024), 690 * 1024 * 32);
+        assert_eq!(decode_allowance(4 * 1024 * 1024), MAX_INJECT_HTML_BYTES);
+        assert_eq!(decode_allowance(usize::MAX), MAX_INJECT_HTML_BYTES);
+        // A 6.5 MB page from a 690 KB brotli body fits.
+        assert!(decode_allowance(690 * 1024) > 6_600_000);
+    }
+
+    #[test]
+    fn inject_accept_encoding_only_asks_for_what_the_client_accepts() {
+        assert_eq!(
+            inject_accept_encoding(Some("gzip, deflate, br, zstd")),
+            "br, gzip"
+        );
+        assert_eq!(inject_accept_encoding(Some("gzip, deflate")), "gzip");
+        assert_eq!(inject_accept_encoding(Some("br")), "br");
+        assert_eq!(inject_accept_encoding(Some("deflate")), "identity");
+        assert_eq!(inject_accept_encoding(Some("identity")), "identity");
+        assert_eq!(inject_accept_encoding(None), "identity");
+        assert_eq!(inject_accept_encoding(Some("")), "identity");
+        assert_eq!(inject_accept_encoding(Some("*")), "br, gzip");
+        assert_eq!(inject_accept_encoding(Some("*, br;q=0")), "gzip");
+        assert_eq!(inject_accept_encoding(Some("br;q=0, gzip;q=0.5")), "gzip");
+        assert_eq!(
+            inject_accept_encoding(Some("GZIP ; Q=1.0, BR;q=0.9")),
+            "br, gzip"
+        );
+        assert_eq!(inject_accept_encoding(Some("x-gzip")), "gzip");
+        assert_eq!(inject_accept_encoding(Some("br;q=bogus")), "identity");
+    }
     #[tokio::test]
     async fn test_chunked_overflow_seamless_streaming() {
         // Simulate a chunked HTTP body whose total size exceeds max_bytes (64 bytes):
@@ -6472,21 +8730,44 @@ mod tests {
         // Inline JS string literal must stay 100% intact!
         assert!(out.contains("var tpl=\"</head><body></body>\";</script>"));
         // Style must be injected before the real </head>, not inside the <script>
-        assert!(out.contains("</script><style data-ihateads=\"1\">.ad { display: none !important; }</style></head>"));
+        assert!(out.contains(
+            "</script><style data-ihateads=\"1\">.ad { display: none !important; }</style></head>"
+        ));
         // UserScript must be injected before the real final </body>, not inside the <script>
-        assert!(out.contains("<main>hi</main><script data-ihateads=\"userscript\" data-id=\"test-us\">"));
+        assert!(out
+            .contains("<main>hi</main><script data-ihateads=\"userscript\" data-id=\"test-us\">"));
         assert!(out.ends_with("</body></html>"));
     }
 
     #[test]
     fn test_strip_tracking_params_html_only_and_auth_exempt() {
-        assert!(should_strip_tracking_for_request("example.com", "/article?utm_source=x", true));
+        assert!(should_strip_tracking_for_request(
+            "example.com",
+            "/article?utm_source=x",
+            true
+        ));
         // Non-HTML (API/fetch/XHR) must NOT strip
-        assert!(!should_strip_tracking_for_request("example.com", "/api/data?si=123", false));
+        assert!(!should_strip_tracking_for_request(
+            "example.com",
+            "/api/data?si=123",
+            false
+        ));
         // Auth / OAuth / Google Accounts must NOT strip even when wants_html == true
-        assert!(!should_strip_tracking_for_request("accounts.google.com", "/ServiceLogin?si=1", true));
-        assert!(!should_strip_tracking_for_request("example.com", "/oauth/authorize?ref_url=abc", true));
-        assert!(!should_strip_tracking_for_request("example.com", "/auth/callback?si=xyz", true));
+        assert!(!should_strip_tracking_for_request(
+            "accounts.google.com",
+            "/ServiceLogin?si=1",
+            true
+        ));
+        assert!(!should_strip_tracking_for_request(
+            "example.com",
+            "/oauth/authorize?ref_url=abc",
+            true
+        ));
+        assert!(!should_strip_tracking_for_request(
+            "example.com",
+            "/auth/callback?si=xyz",
+            true
+        ));
     }
 
     #[test]
@@ -6512,7 +8793,10 @@ mod tests {
             hdrs[0].1,
             format!("script-src 'self' 'nonce-abc123' 'nonce-{n}'; style-src 'self' 'nonce-{n}'")
         );
-        assert_eq!(hdrs[1].1, format!("script-src 'self' 'strict-dynamic' 'nonce-{n}'"));
+        assert_eq!(
+            hdrs[1].1,
+            format!("script-src 'self' 'strict-dynamic' 'nonce-{n}'")
+        );
         // Single header with the page nonce: reused, script-src left untouched.
         let mut one = vec![(
             "Content-Security-Policy".to_string(),
@@ -6549,7 +8833,9 @@ mod tests {
             false,
         ))
         .unwrap();
-        assert!(injected.contains("<style data-ihateads=\"1\">.ad { display: none !important; }</style></head>"));
+        assert!(injected.contains(
+            "<style data-ihateads=\"1\">.ad { display: none !important; }</style></head>"
+        ));
         assert!(injected.contains("<script data-ihateads=\"anti-adblock\">"));
 
         // 2. Gzip bomb / oversized cap returns None safely (never OOMs)
@@ -6583,7 +8869,9 @@ mod tests {
             false,
         ))
         .unwrap();
-        assert!(injected.contains("<style data-ihateads=\"1\">.ad { display: none !important; }</style></head>"));
+        assert!(injected.contains(
+            "<style data-ihateads=\"1\">.ad { display: none !important; }</style></head>"
+        ));
         assert!(injected.contains("<script data-ihateads=\"anti-adblock\">"));
 
         // 2. Brotli bomb / oversized cap returns None safely
@@ -6598,8 +8886,14 @@ mod tests {
         let custom = vec!["mybank.example".to_string(), "*.corp.internal.".to_string()];
 
         // Media / Download / Upload CDNs
-        assert!(is_direct_passthrough_sni("rr3---sn-4g5e6nsz.googlevideo.com", &custom));
-        assert!(is_direct_passthrough_sni("objects.githubusercontent.com", &custom));
+        assert!(is_direct_passthrough_sni(
+            "rr3---sn-4g5e6nsz.googlevideo.com",
+            &custom
+        ));
+        assert!(is_direct_passthrough_sni(
+            "objects.githubusercontent.com",
+            &custom
+        ));
         assert!(is_direct_passthrough_sni("dl.google.com", &custom));
 
         // TLS ECH outer SNIs
@@ -6624,7 +8918,10 @@ mod tests {
         assert!(is_direct_passthrough_sni("old.reddit.com", &custom));
         assert!(is_direct_passthrough_sni("redd.it", &custom));
         assert!(is_direct_passthrough_sni("www.redditstatic.com", &custom));
-        assert!(is_direct_passthrough_sni("external-preview.redd.it", &custom));
+        assert!(is_direct_passthrough_sni(
+            "external-preview.redd.it",
+            &custom
+        ));
         assert!(is_direct_passthrough_sni("www.redditmedia.com", &custom));
 
         // Non-matching / lookalike domains still get MITM
@@ -6717,7 +9014,11 @@ mod tests {
 
         // YouTube app matching YouTube/googlevideo domains routes to 91.239.7.227:443
         assert_eq!(
-            match_sni_proxy(Some("rr3---sn-4g5e6nsz.googlevideo.com"), Some(yt_uid), &rules),
+            match_sni_proxy(
+                Some("rr3---sn-4g5e6nsz.googlevideo.com"),
+                Some(yt_uid),
+                &rules
+            ),
             Some("91.239.7.227:443".parse().unwrap())
         );
         assert_eq!(
@@ -6780,12 +9081,8 @@ mod tests {
         assert!(!is_anti_adblock_loader_domain("www.techradar.com"));
 
         // Static <script src="https://html-load.com/themeBundle/3vkz-J.js"> gets 200 OK JS stub
-        let stub = String::from_utf8(build_blocked_response(
-            "/themeBundle/3vkz-J.js",
-            None,
-            true,
-        ))
-        .unwrap();
+        let stub = String::from_utf8(build_blocked_response("/themeBundle/3vkz-J.js", None, true))
+            .unwrap();
         assert!(stub.starts_with("HTTP/1.1 200 OK"));
         assert!(stub.contains("application/javascript"));
         assert!(stub.contains("/* ihateads */"));
@@ -6805,7 +9102,8 @@ mod tests {
             "</head><body><p>Article</p></body></html>"
         );
 
-        let stripped = String::from_utf8(strip_anti_adblock_loader_scripts(html.as_bytes())).unwrap();
+        let stripped =
+            String::from_utf8(strip_anti_adblock_loader_scripts(html.as_bytes())).unwrap();
         assert!(!stripped.contains("html-load.com"));
         assert!(!stripped.contains("data-sdk=\"l/1.2.22\""));
         assert!(!stripped.contains("onload="));
@@ -6835,9 +9133,10 @@ mod tests {
             "<script>console.log('keep inline');</script>",
             "</head><body>ok</body></html>"
         );
-        let stripped_inline =
-            String::from_utf8(strip_anti_adblock_loader_scripts(inline_adshield.as_bytes()))
-                .unwrap();
+        let stripped_inline = String::from_utf8(strip_anti_adblock_loader_scripts(
+            inline_adshield.as_bytes(),
+        ))
+        .unwrap();
         assert!(!stripped_inline.contains("nowprocket"));
         assert!(!stripped_inline.contains("r.alert('adblock')"));
         assert!(stripped_inline.contains("<script>console.log('keep inline');</script>"));
@@ -6853,7 +9152,8 @@ mod tests {
             "<script src=\"/main.js\"></script>",
             "</head><body>ok</body></html>"
         );
-        let stripped = String::from_utf8(strip_anti_adblock_loader_scripts(html.as_bytes())).unwrap();
+        let stripped =
+            String::from_utf8(strip_anti_adblock_loader_scripts(html.as_bytes())).unwrap();
         assert!(!stripped.contains("cdn.privacy-mgmt.com"));
         assert!(!stripped.contains("cdn.cookielaw.org"));
         assert!(!stripped.contains("consent.cookiebot.com"));
@@ -7024,7 +9324,11 @@ mod tests {
             Some("www.example.co.uk"),
             None,
         ));
-        assert!(!compute_is_third_party("web.cmp.usercentrics.eu", None, None));
+        assert!(!compute_is_third_party(
+            "web.cmp.usercentrics.eu",
+            None,
+            None
+        ));
 
         assert_eq!(extract_origin_host("null"), None);
         assert_eq!(
@@ -7063,9 +9367,117 @@ mod tests {
         assert!(stripped.contains("data-ihateads=\"privacy-shield\""));
     }
     #[test]
+    fn v147_cookie_reject_scriptlet_injected_with_nonce() {
+        let js = include_str!("cookie_reject.js");
+        assert!(js.contains("__ihaCookie"));
+        assert!(
+            !js.contains("</script"),
+            "scriptlet must not close its own tag"
+        );
+        let filter = FilterEngine::new();
+        let html = b"<html><head><title>x</title></head><body>ok</body></html>";
+        let mk = |on: bool| HtmlPipelineInput {
+            raw_body: html.to_vec(),
+            is_br: false,
+            is_gzip: false,
+            is_uncompressed: true,
+            decode_limit: MAX_INJECT_HTML_BYTES,
+            domain: "news.example.com".to_string(),
+            filter: filter.clone(),
+            strip_scripts: true,
+            collapse: false,
+            cookie_reject: on,
+            clean_links: false,
+            desktop: false,
+            css: None,
+            anti_adblock: false,
+            privacy_shield: false,
+            element_picker: false,
+            userscripts: Vec::new(),
+            csp_nonce: Some("ck1".to_string()),
+            meta_csp_scripts: true,
+            meta_csp_styles: false,
+            web: None,
+            web_styles: false,
+        };
+        let on = match run_html_pipeline(mk(true)) {
+            HtmlPipelineOutput::Injected(b) => String::from_utf8(b).unwrap(),
+            _ => panic!("expected Injected"),
+        };
+        assert!(on.contains("<script nonce=\"ck1\" data-ihateads=\"cookie-reject\">"));
+        assert_eq!(on.matches("data-ihateads=\"cookie-reject\"").count(), 1);
+        assert!(on.find("cookie-reject").unwrap() < on.find("<title>").unwrap());
+        let off = match run_html_pipeline(mk(false)) {
+            HtmlPipelineOutput::Injected(b) => String::from_utf8(b).unwrap(),
+            _ => panic!("expected Injected"),
+        };
+        assert!(!off.contains("cookie-reject"));
+    }
+
+    #[test]
+    fn v147_clean_links_list_matches_rust_and_injects() {
+        let js = include_str!("clean_links.js");
+        assert!(!js.contains("</script"));
+        let start = js.find("var P=[").expect("param list") + "var P=[".len();
+        let end = start + js[start..].find("];").unwrap();
+        let mut js_params: Vec<String> = js[start..end]
+            .split(',')
+            .map(|s| s.trim().trim_matches('\'').to_string())
+            .collect();
+        let mut rs_params: Vec<String> = TRACKING_PARAMS.iter().map(|s| s.to_string()).collect();
+        js_params.sort();
+        rs_params.sort();
+        assert_eq!(
+            js_params, rs_params,
+            "src/clean_links.js and TRACKING_PARAMS must list the same params"
+        );
+        assert_eq!(
+            strip_tracking_params_from_target("/p/abc/?igsh=MWQ1&x=1"),
+            "/p/abc/?x=1"
+        );
+        let filter = FilterEngine::new();
+        let out = match run_html_pipeline(HtmlPipelineInput {
+            raw_body: b"<html><head></head><body>ok</body></html>".to_vec(),
+            is_br: false,
+            is_gzip: false,
+            is_uncompressed: true,
+            decode_limit: MAX_INJECT_HTML_BYTES,
+            domain: "news.example.com".to_string(),
+            filter,
+            strip_scripts: true,
+            collapse: false,
+            cookie_reject: false,
+            clean_links: true,
+            desktop: false,
+            css: None,
+            anti_adblock: false,
+            privacy_shield: false,
+            element_picker: false,
+            userscripts: Vec::new(),
+            csp_nonce: Some("cl1".to_string()),
+            meta_csp_scripts: true,
+            meta_csp_styles: false,
+            web: None,
+            web_styles: false,
+        }) {
+            HtmlPipelineOutput::Injected(b) => String::from_utf8(b).unwrap(),
+            _ => panic!("expected Injected"),
+        };
+        assert!(out.contains("<script nonce=\"cl1\" data-ihateads=\"clean-links\">"));
+    }
+
+    #[test]
     fn test_scroll_unlock_injected_with_css_and_nonce() {
         let html = b"<html><head><title>x</title></head><body><p>hi</p></body></html>";
-        let out = inject_html_payload(html, Some(".promo{display:none!important}"), false, false, &[], Some("abc123"), false);
+        let out = inject_html_payload(
+            html,
+            Some(".promo{display:none!important}"),
+            false,
+            false,
+            &[],
+            Some("abc123"),
+            false,
+        );
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("<script nonce=\"abc123\" data-ihateads=\"scroll-unlock\">"));
         assert!(s.find("scroll-unlock").unwrap() < s.find("</head>").unwrap());
@@ -7106,8 +9518,17 @@ mod tests {
         assert!(YT_FAST_START_SCRIPTLET.ends_with("</script>"));
         assert_eq!(YT_FAST_START_SCRIPTLET.matches("</script").count(), 1);
         let html = b"<html><head><title>x</title></head><body></body></html>";
-        let out = String::from_utf8(inject_head_scriptlet_checked(html, YT_FAST_START_SCRIPTLET, Some("n0nce"))).unwrap();
-        assert!(out.starts_with("<html><head><script nonce=\"n0nce\" data-ihateads=\"yt-fast-start\">"), "{}", &out[..80]);
+        let out = String::from_utf8(inject_head_scriptlet_checked(
+            html,
+            YT_FAST_START_SCRIPTLET,
+            Some("n0nce"),
+        ))
+        .unwrap();
+        assert!(
+            out.starts_with("<html><head><script nonce=\"n0nce\" data-ihateads=\"yt-fast-start\">"),
+            "{}",
+            &out[..80]
+        );
     }
 
     #[test]
@@ -7128,10 +9549,13 @@ mod tests {
             is_br: false,
             is_gzip: false,
             is_uncompressed: true,
+            decode_limit: MAX_INJECT_HTML_BYTES,
             domain: "m.youtube.com".to_string(),
             filter: filter.clone(),
             strip_scripts: true,
             collapse: false,
+            cookie_reject: false,
+            clean_links: false,
             desktop: false,
             css: Some(".ad-banner { display: none; }".into()),
             anti_adblock: false,
@@ -7159,10 +9583,13 @@ mod tests {
             is_br: false,
             is_gzip: false,
             is_uncompressed: true,
+            decode_limit: MAX_INJECT_HTML_BYTES,
             domain: "forbes.com".to_string(),
             filter,
             strip_scripts: true,
             collapse: false,
+            cookie_reject: false,
+            clean_links: false,
             desktop: false,
             css: None,
             anti_adblock: true,
@@ -7206,14 +9633,11 @@ mod tests {
             "https://raw.githubusercontent.com/user/repo/main/script.js"
         )
         .is_ok());
-        assert!(validate_userscript_install_url(
-            "http://greasyfork.org/scripts/1/test.user.js"
-        )
-        .is_err());
-        assert!(validate_userscript_install_url(
-            "https://evil.example.com/payload.js"
-        )
-        .is_err());
+        assert!(
+            validate_userscript_install_url("http://greasyfork.org/scripts/1/test.user.js")
+                .is_err()
+        );
+        assert!(validate_userscript_install_url("https://evil.example.com/payload.js").is_err());
         assert!(validate_userscript_install_url(
             "https://greasyfork.org/scripts/1/bad space.user.js"
         )
@@ -7229,10 +9653,13 @@ mod tests {
             is_br: false,
             is_gzip: false,
             is_uncompressed: true,
+            decode_limit: MAX_INJECT_HTML_BYTES,
             domain: "greasyfork.org".to_string(),
             filter: filter.clone(),
             strip_scripts: true,
             collapse: false,
+            cookie_reject: false,
+            clean_links: false,
             desktop: false,
             css: None,
             anti_adblock: false,
@@ -7255,10 +9682,13 @@ mod tests {
             is_br: false,
             is_gzip: false,
             is_uncompressed: true,
+            decode_limit: MAX_INJECT_HTML_BYTES,
             domain: "example.com".to_string(),
             filter,
             strip_scripts: true,
             collapse: false,
+            cookie_reject: false,
+            clean_links: false,
             desktop: false,
             css: None,
             anti_adblock: true,
@@ -7314,10 +9744,13 @@ mod tests {
             is_br: false,
             is_gzip: false,
             is_uncompressed: true,
+            decode_limit: MAX_INJECT_HTML_BYTES,
             domain: "www.reddit.com".to_string(),
             filter,
             strip_scripts: true,
             collapse: false,
+            cookie_reject: false,
+            clean_links: false,
             desktop: false,
             css: Some(".promotedlink { display: none; }".into()),
             anti_adblock: false,
@@ -7350,14 +9783,22 @@ mod tests {
         assert!(p.contains("class=\"install-link\" href=\"https://update.greasyfork.org/scripts/1/Free%20All%20%3Cx%3E.user.js\""));
         assert!(p.contains("?ihateads=raw"));
         assert!(p.contains("data-ihateads=\"us-installer\""));
-        assert!(build_userscript_install_page("update.greasyfork.org", "/scripts/1/a.user.js?ihateads=raw").is_none());
-        assert!(build_userscript_install_page("update.greasyfork.org", "/scripts/1/a.js").is_none());
+        assert!(build_userscript_install_page(
+            "update.greasyfork.org",
+            "/scripts/1/a.user.js?ihateads=raw"
+        )
+        .is_none());
+        assert!(
+            build_userscript_install_page("update.greasyfork.org", "/scripts/1/a.js").is_none()
+        );
         assert!(build_userscript_install_page("example.com", "/a.user.js").is_none());
-        assert!(build_userscript_install_page("raw.githubusercontent.com", "/a/b/a.user.js").is_none());
-        let q = build_userscript_install_page("openuserjs.org", "/install/u/a.user.js?x=1").unwrap();
+        assert!(
+            build_userscript_install_page("raw.githubusercontent.com", "/a/b/a.user.js").is_none()
+        );
+        let q =
+            build_userscript_install_page("openuserjs.org", "/install/u/a.user.js?x=1").unwrap();
         assert!(q.contains("?x=1&amp;ihateads=raw"));
     }
-
 }
 
 #[cfg(test)]
@@ -7371,3 +9812,96 @@ mod https_audit_tests;
 #[cfg(test)]
 #[path = "https_review_fix_tests.rs"]
 mod https_review_fix_tests;
+
+#[cfg(test)]
+mod stream_flush_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    /// Records bytes written and, at every flush, how many bytes were out by then.
+    #[derive(Clone, Default)]
+    struct Probe(Arc<Mutex<(Vec<u8>, Vec<usize>)>>);
+
+    impl AsyncWrite for Probe {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.lock().unwrap().0.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let mut g = self.0.lock().unwrap();
+            let n = g.0.len();
+            g.1.push(n);
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_body_is_flushed_before_waiting_not_per_read() {
+        let (mut up, conn_side) = tokio::io::duplex(1 << 20);
+        let mut conn = ConnBuf::new(conn_side);
+        let probe = Probe::default();
+        let mut out = probe.clone();
+        up.write_all(&[1u8; 200_000]).await.unwrap();
+        let task = tokio::spawn(async move { conn.copy_exact_to(260_000, &mut out).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        {
+            // Several reads were ready at once: one flush, right before the copy had to wait,
+            // and everything that arrived is out.
+            let g = probe.0.lock().unwrap();
+            assert_eq!(g.0.len(), 200_000);
+            assert_eq!(g.1, vec![200_000]);
+        }
+        up.write_all(&[2u8; 60_000]).await.unwrap();
+        task.await.unwrap().unwrap();
+        let g = probe.0.lock().unwrap();
+        assert_eq!(g.0.len(), 260_000);
+        assert_eq!(*g.1.last().unwrap(), 260_000);
+        assert!(g.1.len() <= 4, "{:?}", g.1);
+    }
+
+    #[tokio::test]
+    async fn chunked_body_is_flushed_before_each_wait() {
+        let (mut up, conn_side) = tokio::io::duplex(1 << 20);
+        let mut conn = ConnBuf::new(conn_side);
+        let probe = Probe::default();
+        let mut out = probe.clone();
+        // Two events arrive together, then the stream goes quiet (SSE-like).
+        up.write_all(b"5\r\nhello\r\n5\r\nworld\r\n").await.unwrap();
+        let task = tokio::spawn(async move { conn.copy_chunked_to(&mut out).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        {
+            let g = probe.0.lock().unwrap();
+            assert_eq!(&g.0[..], b"5\r\nhello\r\n5\r\nworld\r\n");
+            assert_eq!(g.1.last().copied(), Some(g.0.len()));
+        }
+        up.write_all(b"1\r\n!\r\n0\r\n\r\n").await.unwrap();
+        task.await.unwrap().unwrap();
+        let g = probe.0.lock().unwrap();
+        assert_eq!(&g.0[..], b"5\r\nhello\r\n5\r\nworld\r\n1\r\n!\r\n0\r\n\r\n");
+        assert_eq!(g.1.last().copied(), Some(g.0.len()));
+    }
+
+    #[tokio::test]
+    async fn close_delimited_body_is_flushed_before_waiting() {
+        let (mut up, conn_side) = tokio::io::duplex(1 << 20);
+        let mut conn = ConnBuf::new(conn_side);
+        let probe = Probe::default();
+        let mut out = probe.clone();
+        up.write_all(&[7u8; 100_000]).await.unwrap();
+        let task = tokio::spawn(async move { conn.copy_until_eof_to(&mut out).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(probe.0.lock().unwrap().1, vec![100_000]);
+        drop(up);
+        task.await.unwrap().unwrap();
+        assert_eq!(probe.0.lock().unwrap().0.len(), 100_000);
+    }
+}

@@ -125,7 +125,11 @@ fn bind_wake_socket() -> Option<tokio::net::UnixDatagram> {
         Err(e) => {
             // Fail open for the user: without a wake channel the port stays open (the
             // iptables gate still hides it from other apps).
-            eprintln!("[api] wake socket {} unavailable ({}); port stays open", path.display(), e);
+            eprintln!(
+                "[api] wake socket {} unavailable ({}); port stays open",
+                path.display(),
+                e
+            );
             None
         }
     }
@@ -141,7 +145,9 @@ fn now_secs() -> u64 {
 /// Close the port when nothing is in flight and the last request is older than the
 /// chosen idle time (0 = never close).
 fn api_idle_expired(idle_minutes: u32, last_activity: u64, now: u64, in_flight: usize) -> bool {
-    idle_minutes != 0 && in_flight == 0 && now.saturating_sub(last_activity) >= idle_minutes as u64 * 60
+    idle_minutes != 0
+        && in_flight == 0
+        && now.saturating_sub(last_activity) >= idle_minutes as u64 * 60
 }
 
 /// Keeps the in-flight count and the last-activity stamp right however a connection ends.
@@ -270,18 +276,23 @@ pub async fn run_api_server(
 }
 
 /// `ping` on the wake socket is the supervisor's liveness probe while the port is closed:
-/// answered with `pong` from the API task itself, and it opens nothing. Returns true for a ping.
+/// answered with `pong` from the API task itself, and it opens nothing. `dnsq` asks whether the
+/// DNS upstream path is stuck (`wedged` / `ok`). Returns true for either probe.
 async fn answer_ping(
     w: &tokio::net::UnixDatagram,
     buf: &[u8],
     r: std::io::Result<(usize, tokio::net::unix::SocketAddr)>,
 ) -> bool {
     let Ok((n, from)) = r else { return false };
-    if &buf[..n.min(buf.len())] != b"ping" {
-        return false;
-    }
+    let reply: &[u8] = match &buf[..n.min(buf.len())] {
+        b"ping" => b"pong",
+        // `dnsq`: is the DNS upstream path stuck (lookups open, none ending for a minute)?
+        b"dnsq" if crate::dns::upstream_wedged() => b"wedged",
+        b"dnsq" => b"ok",
+        _ => return false,
+    };
     if let Some(path) = from.as_pathname() {
-        let _ = w.send_to(b"pong", path).await;
+        let _ = w.send_to(reply, path).await;
     }
     true
 }
@@ -300,6 +311,27 @@ pub fn cli_ping_api(timeout: Duration) -> bool {
     };
     let _ = std::fs::remove_file(&me);
     ok
+}
+
+/// Asks the running daemon whether its DNS upstream path is stuck. `None` when it does not
+/// answer (an older build, or the API task is busy): unknown, never a reason to fail open.
+pub fn cli_dns_wedged(timeout: Duration) -> Option<bool> {
+    let me = crate::config::data_dir().join(format!("api.dnsq.{}", std::process::id()));
+    let _ = std::fs::remove_file(&me);
+    let sock = std::os::unix::net::UnixDatagram::bind(&me).ok()?;
+    let _ = sock.set_read_timeout(Some(timeout));
+    let res = if sock.send_to(b"dnsq", api_wake_socket_path()).is_ok() {
+        let mut buf = [0u8; 16];
+        match sock.recv(&mut buf) {
+            Ok(n) if &buf[..n] == b"wedged" => Some(true),
+            Ok(n) if &buf[..n] == b"ok" => Some(false),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&me);
+    res
 }
 
 /// `ihateadsd --wake-api`: open the WebUI port of the running daemon (if it is closed) and
@@ -325,15 +357,21 @@ pub fn cli_wake_api(port: u16, wait: Duration) -> bool {
     false
 }
 
+/// Most lines `/api/rules/check` looks at per list.
+const MAX_RULE_CHECK_LINES: usize = 20_000;
+
 /// Body cap per route: only the config/profile endpoints take large payloads.
 fn max_body_for(method: &str, path: &str) -> usize {
     match (method, path) {
         ("POST", "/api/config")
         | ("POST", "/api/proxy/profiles")
         | ("POST", "/api/certs/preview")
-        | ("POST", "/api/certs/install") => MAX_REQUEST_BYTES,
+        | ("POST", "/api/certs/install")
+        | ("POST", "/api/rules/check") => MAX_REQUEST_BYTES,
         // Userscript values restored from a backup (each script's store is capped at 4 MB).
         ("POST", "/api/userscripts/values") => 8 * 1024 * 1024,
+        // Privacy report picture (PNG, base64).
+        ("POST", "/api/report/save") => 4 * 1024 * 1024,
         _ => MAX_SMALL_BODY_BYTES,
     }
 }
@@ -359,6 +397,22 @@ fn host_header_allowed(host: Option<&str>, api_port: u16) -> bool {
 /// and `<img>` app icons. Every other API call must use the X-WebUI-Token header.
 fn query_token_route(method: &str, path: &str) -> bool {
     method == "GET" && (path == "/" || path == "/index.html" || path == "/api/app-icon")
+}
+
+/// Key for `<img>` app icons (`/api/app-icon?k=`), handed out only with the token (in
+/// `/api/status` and `/api/apps`). It opens nothing but the icons, so icon URLs no longer
+/// carry the API token and the icon cache survives a new token.
+fn icon_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(crate::config::icon_key)
+}
+
+fn icon_key_ok(method: &str, path: &str, query: Option<&str>) -> bool {
+    method == "GET"
+        && path == "/api/app-icon"
+        && parse_query_str(query, "k")
+            .map(|k| token_eq(&k, icon_key()))
+            .unwrap_or(false)
 }
 
 async fn handle_connection(
@@ -396,7 +450,12 @@ async fn handle_connection(
     .await
     {
         Ok(Ok(Some(usize::MAX))) => {
-            write_json(&mut stream, 413, &json!({"ok": false, "error": "payload too large"})).await?;
+            write_json(
+                &mut stream,
+                413,
+                &json!({"ok": false, "error": "payload too large"}),
+            )
+            .await?;
             return Ok(());
         }
         Ok(Ok(Some(pos))) => pos,
@@ -431,7 +490,12 @@ async fn handle_connection(
     stream.cors_origin = allowed_cors_origin(origin_hdr.as_deref(), api_port);
 
     if !host_header_allowed(host_hdr.as_deref(), api_port) {
-        write_json(&mut stream, 421, &json!({"ok": false, "error": "misdirected request"})).await?;
+        write_json(
+            &mut stream,
+            421,
+            &json!({"ok": false, "error": "misdirected request"}),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -466,7 +530,8 @@ async fn handle_connection(
             }
         });
         let origin_ok = origin_hdr.is_none() || stream.cors_origin.is_some();
-        let token_ok = provided.map(|t| token_eq(&t, &expected)).unwrap_or(false);
+        let token_ok = provided.map(|t| token_eq(&t, &expected)).unwrap_or(false)
+            || icon_key_ok(method, path, query);
         if !(origin_ok && token_ok) {
             write_json(
                 &mut stream,
@@ -479,7 +544,12 @@ async fn handle_connection(
     }
 
     if content_length > max_body_for(method, path) {
-        write_json(&mut stream, 413, &json!({"ok": false, "error": "payload too large"})).await?;
+        write_json(
+            &mut stream,
+            413,
+            &json!({"ok": false, "error": "payload too large"}),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -516,7 +586,20 @@ async fn handle_connection(
             };
             let installed_ver = read_installed_module_version();
             let version_clean = installed_ver.trim_start_matches(['v', 'V']).to_string();
+            let oem = crate::oem::detect()
+                .await
+                .map(|o| json!({ "name": o.name, "list_url": o.list_url }));
+            let scam_info = {
+                let (marked, bytes) = filter.scam_filter_info();
+                json!({
+                    "listed": marked,
+                    "bytes": bytes,
+                    "shown": crate::scam::pages_shown(),
+                    "temp_allowed": crate::scam::temp_allow_count(),
+                })
+            };
             let payload = json!({
+                "oem": oem,
                 "enabled": cfg.enabled,
                 "https_mitm_enabled": cfg.https_mitm_enabled,
                 "system_ca_trust": cfg.system_ca_trust,
@@ -528,6 +611,8 @@ async fn handle_connection(
                 "strip_tracking_params": cfg.strip_tracking_params,
                 "element_picker_enabled": cfg.element_picker_enabled,
                 "collapse_empty_ads": cfg.collapse_empty_ads,
+                "cookie_auto_reject": cfg.cookie_auto_reject,
+                "scam_warning_page": cfg.scam_warning_page,
                 "query_logging_enabled": cfg.query_logging_enabled,
                 "dns_rebinding_protection": cfg.dns_rebinding_protection,
                 "safe_search_enabled": cfg.safe_search_enabled,
@@ -547,8 +632,9 @@ async fn handle_connection(
                 "upstream_mode": cfg.upstream_mode,
                 "upstream_dns": cfg.upstream_dns,
                 "rules": filter.stats(),
+                "scam_page": scam_info,
                 "excluded_count": cfg.excluded_uids.len(),
-                "firewall_count": cfg.firewall_rules.iter().filter(|r| r.block_wifi || r.block_mobile).count(),
+                "firewall_count": cfg.firewall_rules.iter().filter(|r| r.blocks_any()).count(),
                 "userscripts_active": cfg.userscripts.iter().filter(|u| u.enabled).count(),
                 "gaming_count": cfg.gaming_uids.len(),
                 "tuning_status": crate::config::read_tuning_status(),
@@ -559,11 +645,16 @@ async fn handle_connection(
                     "no_response": wg_on && crate::proxy::wg_stalled_secs() >= crate::proxy::WG_STALL_SECS,
                     "nord_repicks": crate::proxy::nord_repicks(),
                     "nord_gave_up": crate::proxy::nord_gave_up(),
+                    "gave_up": crate::proxy::vpn_gave_up(),
                     "wg_supported": wg_supported,
                     "active_proxy_id": cfg.active_proxy_id,
                     "kill_switch": cfg.proxy.kill_switch,
                     "vpn_mode": cfg.proxy.vpn_mode,
+                    "trusted_paused": crate::trusted_wifi::vpn_paused(),
                 },
+                "trusted_wifi": crate::trusted_wifi::status(),
+                "icon_key": icon_key(),
+                "config_rev": crate::config::config_rev(),
             });
             let mut payload = payload;
             payload["trust_user_certs"] = json!(cfg.trust_user_certs);
@@ -592,13 +683,18 @@ async fn handle_connection(
         ("GET", "/api/logs") => {
             let limit = parse_query_usize(query, "limit").unwrap_or(200);
             let uid_f = parse_query_str(query, "uid").and_then(|u| u.parse::<u32>().ok());
-            let dom_f = parse_query_str(query, "domain").map(|d| url_decode(&d).to_ascii_lowercase());
+            let dom_f =
+                parse_query_str(query, "domain").map(|d| url_decode(&d).to_ascii_lowercase());
             let logs: Vec<crate::stats::QueryLog> = if uid_f.is_some() || dom_f.is_some() {
                 stats
                     .recent_logs(usize::MAX)
                     .into_iter()
                     .filter(|l| uid_f.is_none_or(|u| l.uid == Some(u)))
-                    .filter(|l| dom_f.as_deref().is_none_or(|d| l.domain.eq_ignore_ascii_case(d)))
+                    .filter(|l| {
+                        dom_f
+                            .as_deref()
+                            .is_none_or(|d| l.domain.eq_ignore_ascii_case(d))
+                    })
                     .take(limit)
                     .collect()
             } else {
@@ -611,8 +707,14 @@ async fn handle_connection(
         }
         ("GET", "/api/app_log") => {
             // Issue #15: everything one app looked up, merged per domain with counts.
-            let Some(uid) = parse_query_str(query, "uid").and_then(|u| u.parse::<u32>().ok()) else {
-                write_json(&mut stream, 400, &json!({ "ok": false, "error": "uid required" })).await?;
+            let Some(uid) = parse_query_str(query, "uid").and_then(|u| u.parse::<u32>().ok())
+            else {
+                write_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": "uid required" }),
+                )
+                .await?;
                 return Ok(());
             };
             let domains = stats.app_domains(uid);
@@ -623,9 +725,18 @@ async fn handle_connection(
                 .take(200)
                 .collect();
             let labels = app_labels(&[uid]).await;
-            let (total, blocked) = stats.top_apps(usize::MAX).into_iter().find(|a| a.uid == uid).map(|a| (a.total, a.blocked)).unwrap_or((0, 0));
+            let (total, blocked) = stats
+                .top_apps(usize::MAX)
+                .into_iter()
+                .find(|a| a.uid == uid)
+                .map(|a| (a.total, a.blocked))
+                .unwrap_or((0, 0));
             let cfg = config.read().await;
-            let app_rules: Vec<&crate::config::AppRule> = cfg.app_rules.iter().filter(|r| r.uid % 100_000 == uid % 100_000).collect();
+            let app_rules: Vec<&crate::config::AppRule> = cfg
+                .app_rules
+                .iter()
+                .filter(|r| r.uid % 100_000 == uid % 100_000)
+                .collect();
             let fw = cfg.firewall_rules.iter().find(|r| r.uid == uid);
             let payload = json!({
                 "uid": uid,
@@ -646,9 +757,21 @@ async fn handle_connection(
         }
         ("GET", "/api/domain_info") => {
             // Issue #15: rule state of one domain + which apps looked it up.
-            let domain = parse_query_str(query, "domain").map(|d| url_decode(&d).trim().trim_end_matches('.').to_ascii_lowercase()).unwrap_or_default();
+            let domain = parse_query_str(query, "domain")
+                .map(|d| {
+                    url_decode(&d)
+                        .trim()
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase()
+                })
+                .unwrap_or_default();
             if domain.is_empty() || domain.len() > 253 {
-                write_json(&mut stream, 400, &json!({ "ok": false, "error": "domain required" })).await?;
+                write_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": "domain required" }),
+                )
+                .await?;
                 return Ok(());
             }
             let decision = filter.check_domain(&domain);
@@ -666,9 +789,19 @@ async fn handle_connection(
                 .take(100)
                 .collect();
             let cfg = config.read().await;
-            let in_block = cfg.custom_block.iter().any(|r| custom_rule_domain(r).as_deref() == Some(domain.as_str()));
-            let in_allow = cfg.custom_allow.iter().any(|r| custom_rule_domain(r).as_deref() == Some(domain.as_str()));
-            let app_rules: Vec<&crate::config::AppRule> = cfg.app_rules.iter().filter(|r| r.domain.eq_ignore_ascii_case(&domain)).collect();
+            let in_block = cfg
+                .custom_block
+                .iter()
+                .any(|r| custom_rule_domain(r).as_deref() == Some(domain.as_str()));
+            let in_allow = cfg
+                .custom_allow
+                .iter()
+                .any(|r| custom_rule_domain(r).as_deref() == Some(domain.as_str()));
+            let app_rules: Vec<&crate::config::AppRule> = cfg
+                .app_rules
+                .iter()
+                .filter(|r| r.domain.eq_ignore_ascii_case(&domain))
+                .collect();
             let payload = json!({
                 "domain": domain,
                 "blocked_now": decision.blocked,
@@ -693,11 +826,27 @@ async fn handle_connection(
                 None => stats.reset_stats(),
             }
             stats.save_to_file(&crate::stats::stats_file());
-            write_json(&mut stream, 200, &json!({ "ok": true, "stats_since": stats.stats_since() })).await?;
+            write_json(
+                &mut stream,
+                200,
+                &json!({ "ok": true, "stats_since": stats.stats_since() }),
+            )
+            .await?;
         }
         ("DELETE", "/api/logs") => {
             stats.clear_logs();
             write_json(&mut stream, 200, &json!({ "ok": true })).await?;
+        }
+        ("GET", "/api/trusted_wifi/current") => {
+            // The Wi-Fi network the phone is on now, for "Trust this network" (and its access
+            // point, saved with it when access point binding is on).
+            let now = crate::trusted_wifi::current(true).await.unwrap_or_default();
+            write_json(
+                &mut stream,
+                200,
+                &json!({ "ssid": now.ssid, "bssid": now.bssid }),
+            )
+            .await?;
         }
         ("GET", "/api/config") => {
             let cfg = config.read().await.clone();
@@ -715,23 +864,25 @@ async fn handle_connection(
                     // as the merge, so two overlapping POSTs can never both miss a flip.
                     // v1.0.129: the previous proxy settings too (they decide how much of the
                     // tunnel a change touches, and what a failed rules refresh rolls back to).
-                    let (prev_ca_trust, prev_user_certs, merge_res): (bool, bool, Result<Config, String>) = {
+                    let (prev_ca_trust, prev_user_certs, merge_res): (
+                        bool,
+                        bool,
+                        Result<Config, String>,
+                    ) = {
                         let mut cfg = config.write().await;
                         prev_snapshot = (cfg.proxy.clone(), cfg.active_proxy_id.clone());
                         let prev_ca_trust = cfg.system_ca_trust;
                         let prev_user_certs = cfg.trust_user_certs;
-                        let res = if let Err(e) = cfg.merge_json(&val) {
-                            Err(e)
-                        } else if let Err(e) = apply_config_ops(&mut cfg, &ops) {
-                            Err(e)
-                        } else {
-                            if val.get("https_uids").is_some()
-                                || val.get("https_mitm_enabled").is_some()
-                            {
-                                cfg.https_uids_customized = true;
+                        // Applied to a copy first: a failing op leaves the live config
+                        // exactly as it was (nothing half-applied for a later save).
+                        let mut next = cfg.clone();
+                        let res = match apply_config_post(&mut next, &val, &ops) {
+                            Err(e) => Err(e),
+                            Ok(()) => {
+                                *cfg = next;
+                                let _ = cfg.save();
+                                Ok(cfg.clone())
                             }
-                            let _ = cfg.save();
-                            Ok(cfg.clone())
                         };
                         (prev_ca_trust, prev_user_certs, res)
                     };
@@ -744,25 +895,32 @@ async fn handle_connection(
                         }
                     };
                     stats.set_logging_enabled(updated.query_logging_enabled);
-                    if val.get("userscripts").is_some() {
+                    // Focus mode on/off now instead of at the next 30 s sync.
+                    if val.get("focus_mode").is_some() {
+                        crate::request_iptables_sync();
+                    }
+                    let us_changed = val.get("userscripts").is_some()
+                        || USERSCRIPT_OP_KEYS.iter().any(|k| ops.contains_key(*k));
+                    if us_changed {
                         crate::userscripts::prune_removed(&updated.userscripts);
                     }
-                    if val.get("userscripts").is_some()
-                        && crate::userscripts::any_missing(&updated.userscripts)
-                    {
+                    if us_changed && crate::userscripts::any_missing(&updated.userscripts) {
                         let us_cfg = config.clone();
                         tokio::spawn(async move {
                             let _ = crate::userscripts::update_remote(&us_cfg).await;
                         });
                     }
-                    let needs_filter_reload = !ops.is_empty()
+                    let needs_filter_reload = ops
+                        .keys()
+                        .any(|k| !USERSCRIPT_OP_KEYS.contains(&k.as_str()))
                         || val.get("filter_lists").is_some()
                         || val.get("custom_block").is_some()
-                        || val.get("custom_allow").is_some();
+                        || val.get("custom_allow").is_some()
+                        || val.get("scam_warning_page").is_some();
                     let fstats = if needs_filter_reload {
                         let flt = filter.clone();
-                        let cfg_c = updated.clone();
-                        tokio::task::spawn_blocking(move || flt.load_from_disk(&cfg_c))
+                        let shared = config.clone();
+                        tokio::task::spawn_blocking(move || flt.load_from_shared(&shared))
                             .await
                             .unwrap_or_else(|_| filter.stats())
                     } else {
@@ -804,6 +962,9 @@ async fn handle_connection(
                     if val.get("tuning").is_some() {
                         crate::config::apply_network_tuning(&updated.tuning);
                     }
+                    if val.get("trusted_wifi").is_some() {
+                        crate::trusted_wifi::request_recheck();
+                    }
                     let mut wg_pending = false;
                     let wg_change = if val.get("proxy").is_some() {
                         crate::proxy::classify_wg_change(
@@ -821,7 +982,12 @@ async fn handle_connection(
                         match apply_wg_rules_bounded().await {
                             Ok(done) => wg_pending = !done,
                             Err(err) => {
-                                let rolled = rollback_wg_rule_fields(&config, &prev_snapshot.0, &updated.proxy).await;
+                                let rolled = rollback_wg_rule_fields(
+                                    &config,
+                                    &prev_snapshot.0,
+                                    &updated.proxy,
+                                )
+                                .await;
                                 tokio::spawn(async {
                                     if let Err(e) = crate::proxy::apply_wireguard_rules().await {
                                         eprintln!("[proxy] WireGuard rules re-apply after rollback failed: {}", e);
@@ -842,17 +1008,15 @@ async fn handle_connection(
                                 && updated.proxy.protocol.eq_ignore_ascii_case("wireguard")
                             {
                                 // Roll back both proxy and active_proxy_id cleanly to previous snapshot
-                                let mut cfg = config.write().await;
-                                cfg.proxy = prev_snapshot.0;
-                                cfg.active_proxy_id = prev_snapshot.1;
-                                cfg.proxy.enabled = false;
-                                let _ = cfg.save();
-                                write_json(
-                                    &mut stream,
-                                    400,
-                                    &json!({ "ok": false, "error": err }),
-                                )
-                                .await?;
+                                {
+                                    let mut cfg = config.write().await;
+                                    cfg.proxy = prev_snapshot.0;
+                                    cfg.active_proxy_id = prev_snapshot.1;
+                                    cfg.proxy.enabled = false;
+                                    let _ = cfg.save();
+                                }
+                                write_json(&mut stream, 400, &json!({ "ok": false, "error": err }))
+                                    .await?;
                                 return Ok(());
                             }
                         }
@@ -907,20 +1071,26 @@ async fn handle_connection(
                 .ok()
                 .and_then(|v| v.get("keep_profiles").and_then(|b| b.as_bool()))
                 .unwrap_or(true);
+            // Browser lookup (cmd package / pm, up to seconds) runs before the config write
+            // lock, so DNS and new HTTPS connections never wait on it.
+            let browsers =
+                tokio::task::spawn_blocking(crate::config::discover_default_browser_uids)
+                    .await
+                    .unwrap_or_default();
             let (prev_ca_trust, updated) = {
                 let mut cfg = config.write().await;
                 let prev_ca_trust = cfg.system_ca_trust;
                 // trust_user_certs survives a reset (reset_to_defaults keeps it).
                 cfg.reset_to_defaults(keep_profiles);
-                let _ = cfg.auto_populate_browser_uids();
+                let _ = cfg.apply_discovered_browser_uids(browsers);
                 let _ = cfg.save();
                 (prev_ca_trust, cfg.clone())
             };
             stats.set_logging_enabled(updated.query_logging_enabled);
             let fstats = {
                 let flt = filter.clone();
-                let cfg_c = updated.clone();
-                tokio::task::spawn_blocking(move || flt.load_from_disk(&cfg_c))
+                let shared = config.clone();
+                tokio::task::spawn_blocking(move || flt.load_from_shared(&shared))
                     .await
                     .unwrap_or_else(|_| filter.stats())
             };
@@ -986,7 +1156,12 @@ async fn handle_connection(
         },
         // Recent userscript errors (in memory), shown in Site Scripts -> script options.
         ("GET", "/api/userscripts/errors") => {
-            write_json(&mut stream, 200, &json!({ "ok": true, "errors": crate::us_errors::snapshot() })).await?;
+            write_json(
+                &mut stream,
+                200,
+                &json!({ "ok": true, "errors": crate::us_errors::snapshot() }),
+            )
+            .await?;
         }
         // Header of each downloaded script (sites, @grant, @connect, version) for the WebUI.
         ("GET", "/api/userscripts/meta") => {
@@ -998,7 +1173,13 @@ async fn handle_connection(
         }
         // Saved values (GM_setValue) of every installed script, for the settings backup.
         ("GET", "/api/userscripts/values") => {
-            let ids: Vec<String> = config.read().await.userscripts.iter().map(|u| u.id.clone()).collect();
+            let ids: Vec<String> = config
+                .read()
+                .await
+                .userscripts
+                .iter()
+                .map(|u| u.id.clone())
+                .collect();
             let mut out = serde_json::Map::new();
             for id in ids {
                 if crate::userscripts::safe_id(&id).is_none() {
@@ -1015,20 +1196,38 @@ async fn handle_connection(
         ("POST", "/api/userscripts/values") => {
             let parsed = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(body);
             match parsed {
-                Err(_) => write_json(&mut stream, 400, &json!({ "ok": false, "error": "invalid JSON body" })).await?,
+                Err(_) => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &json!({ "ok": false, "error": "invalid JSON body" }),
+                    )
+                    .await?
+                }
                 Ok(map) => {
                     let mut restored = 0usize;
                     let mut errors = Vec::new();
                     for (id, v) in map {
-                        let (Some(id), serde_json::Value::Object(set)) = (crate::userscripts::safe_id(&id), v) else {
+                        let (Some(id), serde_json::Value::Object(set)) =
+                            (crate::userscripts::safe_id(&id), v)
+                        else {
                             continue;
                         };
-                        match crate::gm_values::apply(&crate::gm_values::Update { id: id.clone(), set, del: vec![] }) {
+                        match crate::gm_values::apply(&crate::gm_values::Update {
+                            id: id.clone(),
+                            set,
+                            del: vec![],
+                        }) {
                             Ok(()) => restored += 1,
                             Err(e) => errors.push(format!("{}: {}", id, e)),
                         }
                     }
-                    write_json(&mut stream, 200, &json!({ "ok": errors.is_empty(), "restored": restored, "errors": errors })).await?;
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({ "ok": errors.is_empty(), "restored": restored, "errors": errors }),
+                    )
+                    .await?;
                 }
             }
         }
@@ -1049,7 +1248,9 @@ async fn handle_connection(
             };
             write_json(&mut stream, 200, &payload).await?;
         }
-        ("POST", "/api/certs/preview") | ("POST", "/api/certs/install") | ("POST", "/api/certs/remove") => {
+        ("POST", "/api/certs/preview")
+        | ("POST", "/api/certs/install")
+        | ("POST", "/api/certs/remove") => {
             let body_owned = body.to_vec();
             let route = path.to_string();
             let (code, payload) = tokio::task::spawn_blocking(move || match route.as_str() {
@@ -1086,16 +1287,75 @@ async fn handle_connection(
             };
             let (url, name) = (field("url"), field("name"));
             if url.is_empty() {
-                write_json(&mut stream, 400, &json!({ "ok": false, "error": "url is required" })).await?;
+                write_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": "url is required" }),
+                )
+                .await?;
             } else {
                 let preview = crate::filter::preview_list(&url, &name).await;
                 write_json(&mut stream, 200, &preview).await?;
             }
         }
+        ("POST", "/api/rules/check") => {
+            // Custom rules: count the lines neither filter engine understands (nothing saved).
+            let v = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+            let lines = |k: &str| -> Vec<String> {
+                v.get(k)
+                    .and_then(|x| x.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .take(MAX_RULE_CHECK_LINES)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let (block, allow) = (lines("block"), lines("allow"));
+            let result = tokio::task::spawn_blocking(move || {
+                let bad = |list: &[String], allow: bool| -> Vec<String> {
+                    list.iter()
+                        .filter(|l| !crate::filter::custom_rule_recognised(l, allow))
+                        .cloned()
+                        .collect()
+                };
+                (bad(&block, false), bad(&allow, true))
+            })
+            .await;
+            match result {
+                Ok((bad_block, bad_allow)) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "ok": true,
+                            "invalid": bad_block.len() + bad_allow.len(),
+                            "invalid_block": bad_block.iter().take(20).collect::<Vec<_>>(),
+                            "invalid_allow": bad_allow.iter().take(20).collect::<Vec<_>>(),
+                        }),
+                    )
+                    .await?;
+                }
+                Err(_) => {
+                    write_json(
+                        &mut stream,
+                        500,
+                        &json!({ "ok": false, "error": "check failed" }),
+                    )
+                    .await?;
+                }
+            }
+        }
         ("POST", "/api/dns/benchmark") => {
             let requested_mode = serde_json::from_slice::<serde_json::Value>(body)
                 .ok()
-                .and_then(|v| v.get("mode").and_then(|m| m.as_str()).map(|s| s.to_ascii_lowercase()));
+                .and_then(|v| {
+                    v.get("mode")
+                        .and_then(|m| m.as_str())
+                        .map(|s| s.to_ascii_lowercase())
+                });
             let mode = match requested_mode.as_deref() {
                 Some("doh") | Some("dot") | Some("plain") => requested_mode.unwrap(),
                 _ => config.read().await.upstream_mode.to_ascii_lowercase(),
@@ -1107,6 +1367,107 @@ async fn handle_connection(
                 &json!({ "ok": true, "mode": mode, "results": results }),
             )
             .await?;
+        }
+        ("GET", "/api/debug") => {
+            write_json(&mut stream, 200, &crate::debuglog::status_json()).await?;
+        }
+        ("POST", "/api/debug") => {
+            let v = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+            if let Some(on) = v.get("har").and_then(|x| x.as_bool()) {
+                crate::debuglog::set_har(on);
+            }
+            if let Some(on) = v.get("pages").and_then(|x| x.as_bool()) {
+                crate::debuglog::set_pages(on);
+            }
+            if v.get("clear").and_then(|x| x.as_bool()).unwrap_or(false) {
+                crate::debuglog::clear();
+            }
+            write_json(&mut stream, 200, &crate::debuglog::status_json()).await?;
+        }
+        ("GET", "/api/debug/pages") => {
+            write_json(&mut stream, 200, &crate::debuglog::pages_json()).await?;
+        }
+        ("POST", "/api/debug/har/save") => {
+            // Written to the Download folder, where any file manager or share sheet finds it.
+            let har = crate::debuglog::export_har(env!("CARGO_PKG_VERSION"));
+            let n = har["log"]["entries"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let name = format!(
+                "ihateads-{}.har",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            );
+            let res = match serde_json::to_vec_pretty(&har) {
+                Ok(b) => crate::us_download::save_bytes(&name, &b).await,
+                Err(e) => Err(e.to_string()),
+            };
+            match res {
+                Ok(path) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({ "ok": true, "path": path, "entries": n }),
+                    )
+                    .await?
+                }
+                Err(e) => write_json(&mut stream, 200, &json!({ "ok": false, "error": e })).await?,
+            }
+        }
+        ("POST", "/api/report/save") => {
+            // v1.0.147: the WebUI draws the privacy report; it is saved to the Download folder.
+            let res = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("png").and_then(|p| p.as_str()).map(|s| s.to_string()))
+                .ok_or_else(|| "missing picture".to_string())
+                .and_then(|b64| decode_report_png(&b64));
+            let res = match res {
+                Ok(bytes) => {
+                    let name = format!(
+                        "IHateAds-report-{}.png",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0)
+                    );
+                    crate::us_download::save_bytes(&name, &bytes).await
+                }
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(path) => {
+                    write_json(&mut stream, 200, &json!({ "ok": true, "path": path })).await?
+                }
+                Err(e) => write_json(&mut stream, 200, &json!({ "ok": false, "error": e })).await?,
+            }
+        }
+        ("POST", "/api/dns/test") => {
+            let v = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+            let mode = v
+                .get("mode")
+                .and_then(|m| m.as_str())
+                .unwrap_or("doh")
+                .to_ascii_lowercase();
+            let upstream = v
+                .get("upstream")
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let res = if upstream.is_empty() || !matches!(mode.as_str(), "doh" | "dot" | "plain") {
+                Err("choose a DNS server first".to_string())
+            } else {
+                let ctx =
+                    crate::dns::DnsContext::new(config.clone(), filter.clone(), stats.clone(), 16);
+                ctx.test_upstream(&mode, &upstream).await
+            };
+            match res {
+                Ok(ms) => write_json(&mut stream, 200, &json!({ "ok": true, "ms": ms })).await?,
+                Err(e) => write_json(&mut stream, 200, &json!({ "ok": false, "error": e })).await?,
+            }
         }
         ("POST", "/api/dns/leak-test") => {
             let cfg = config.read().await.clone();
@@ -1125,16 +1486,24 @@ async fn handle_connection(
                 .and_then(|v| v.get("enabled").and_then(|b| b.as_bool()));
             next_cfg.enabled = explicit_enabled.unwrap_or(!base_cfg.enabled);
 
-            let active_id_patch = patch
-                .as_ref()
-                .and_then(|v| v.get("active_proxy_id").and_then(|s| s.as_str()).map(|s| s.to_string()));
+            let active_id_patch = patch.as_ref().and_then(|v| {
+                v.get("active_proxy_id")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string())
+            });
 
             // v1.0.129: save first, then bring the tunnel in line. wireguard.sh reads the routing
             // settings (vpn_mode, include list, route_*, kill switch) from config.json, so
             // running it before the save applied the previous ones.
-            let res = persist_then_sync(&config, next_cfg.clone(), active_id_patch, |c| {
-                let _ = c.save();
-            }, |p| async move { crate::proxy::sync_wireguard(&p).await })
+            let res = persist_then_sync(
+                &config,
+                next_cfg.clone(),
+                active_id_patch,
+                |c| {
+                    let _ = c.save();
+                },
+                |p| async move { crate::proxy::sync_wireguard(&p).await },
+            )
             .await;
             let active_proxy_id = match res {
                 Ok(id) => id,
@@ -1167,14 +1536,15 @@ async fn handle_connection(
         }
         ("POST", "/api/proxy/profiles") => {
             let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
-                write_json(&mut stream, 400, &json!({ "ok": false, "error": "invalid JSON" }))
-                    .await?;
+                write_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": "invalid JSON" }),
+                )
+                .await?;
                 return Ok(());
             };
-            let action = val
-                .get("action")
-                .and_then(|a| a.as_str())
-                .unwrap_or("save");
+            let action = val.get("action").and_then(|a| a.as_str()).unwrap_or("save");
             match action {
                 "save" => {
                     let prof_val = val.get("profile").unwrap_or(&val);
@@ -1183,11 +1553,11 @@ async fn handle_connection(
                             Ok(p) => p,
                             Err(e) => {
                                 write_json(
-                                    &mut stream,
-                                    400,
-                                    &json!({ "ok": false, "error": format!("invalid profile: {}", e) }),
-                                )
-                                .await?;
+                                &mut stream,
+                                400,
+                                &json!({ "ok": false, "error": format!("invalid profile: {}", e) }),
+                            )
+                            .await?;
                                 return Ok(());
                             }
                         };
@@ -1196,7 +1566,8 @@ async fn handle_connection(
                     }
                     let (profiles, active_id) = {
                         let mut cfg = config.write().await;
-                        if let Some(existing) = cfg.proxy_profiles.iter_mut().find(|p| p.id == prof.id)
+                        if let Some(existing) =
+                            cfg.proxy_profiles.iter_mut().find(|p| p.id == prof.id)
                         {
                             *existing = prof.clone();
                         } else {
@@ -1294,8 +1665,12 @@ async fn handle_connection(
                     .await?;
                 }
                 _ => {
-                    write_json(&mut stream, 400, &json!({ "ok": false, "error": "unknown action" }))
-                        .await?;
+                    write_json(
+                        &mut stream,
+                        400,
+                        &json!({ "ok": false, "error": "unknown action" }),
+                    )
+                    .await?;
                 }
             }
         }
@@ -1330,7 +1705,9 @@ async fn handle_connection(
                     "token_page": crate::nordvpn::TOKEN_PAGE,
                     "countries": list.iter().map(|c| json!({ "id": c.id, "code": c.code, "name": c.name })).collect::<Vec<_>>(),
                 }),
-                Err(e) => json!({ "ok": false, "error": e, "token_page": crate::nordvpn::TOKEN_PAGE }),
+                Err(e) => {
+                    json!({ "ok": false, "error": e, "token_page": crate::nordvpn::TOKEN_PAGE })
+                }
             };
             write_json(&mut stream, 200, &res).await?;
         }
@@ -1346,7 +1723,12 @@ async fn handle_connection(
         }
         ("POST", "/api/proxy/nordvpn/login") => {
             let val: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
-            let token = val.get("token").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
+            let token = val
+                .get("token")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
             let res = match crate::nordvpn::private_key(&token).await {
                 Err(e) => json!({ "ok": false, "error": e }),
                 Ok(key) => match crate::nordvpn::save_key(&key) {
@@ -1364,22 +1746,35 @@ async fn handle_connection(
             let (was_live, proxy_now, cfg_now) = {
                 let mut cfg = config.write().await;
                 let live = crate::nordvpn::scrub_config(&mut cfg, &key);
-                // Twice: the first save moves the old config (with the key) to the backup,
-                // the second replaces that backup with the clean one.
-                let _ = cfg.save();
                 let _ = cfg.save();
                 (live, cfg.proxy.clone(), cfg.clone())
             };
+            // Twice: the first save moves the old config (with the key) to the backup, the
+            // second replaces that backup with the clean one. Saves run in the background
+            // and coalesce, so wait for the first before queueing the second.
+            crate::config::wait_saves().await;
+            {
+                let cfg = config.read().await;
+                let _ = cfg.save();
+            }
+            crate::config::wait_saves().await;
             if was_live {
                 let _ = crate::proxy::sync_wireguard(&proxy_now).await;
             }
             let wg_file = crate::proxy::wg_config_path();
             let stale = key.is_empty()
-                || std::fs::read_to_string(&wg_file).map(|t| t.contains(&key)).unwrap_or(false);
+                || std::fs::read_to_string(&wg_file)
+                    .map(|t| t.contains(&key))
+                    .unwrap_or(false);
             if stale && !crate::proxy::is_wg_active() {
                 let _ = std::fs::remove_file(&wg_file);
             }
-            write_json(&mut stream, 200, &json!({ "ok": true, "signed_in": false, "config": cfg_now })).await?;
+            write_json(
+                &mut stream,
+                200,
+                &json!({ "ok": true, "signed_in": false, "config": cfg_now }),
+            )
+            .await?;
         }
         ("POST", "/api/proxy/nordvpn/connect") => {
             let val: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
@@ -1445,7 +1840,12 @@ async fn handle_connection(
         ("GET", "/api/apps") => {
             let cfg_snap = config.read().await.clone();
             let apps = list_android_apps(&cfg_snap).await;
-            write_json(&mut stream, 200, &json!({ "apps": apps })).await?;
+            write_json(
+                &mut stream,
+                200,
+                &json!({ "apps": apps, "icon_key": icon_key() }),
+            )
+            .await?;
         }
         ("GET", "/api/app-icon") => {
             let pkg = parse_query_str(query, "pkg").unwrap_or_default();
@@ -1454,11 +1854,21 @@ async fn handle_connection(
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
             {
-                write_json(&mut stream, 400, &json!({ "ok": false, "error": "invalid pkg" })).await?;
+                write_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": "invalid pkg" }),
+                )
+                .await?;
             } else if let Some((bytes, mime)) = get_app_icon_bytes(&pkg).await {
-                write_raw_cached(&mut stream, 200, mime, &bytes, "public, max-age=86400").await?;
+                write_raw_cached(&mut stream, 200, mime, &bytes, "private, max-age=86400").await?;
             } else {
-                write_json(&mut stream, 404, &json!({ "ok": false, "error": "icon not found" })).await?;
+                write_json(
+                    &mut stream,
+                    404,
+                    &json!({ "ok": false, "error": "icon not found" }),
+                )
+                .await?;
             }
         }
         ("GET", "/api/update") => {
@@ -1467,7 +1877,8 @@ async fn handle_connection(
             // at most UPDATE_OPEN_MAX_AGE_SECS old, so a fresh release shows up at once.
             let opened = parse_query_str(query, "open").as_deref() == Some("1");
             let channel = config.read().await.update_channel.clone();
-            let info = check_github_update_max_age(update_cache_max_age(force, opened), &channel).await;
+            let info =
+                check_github_update_max_age(update_cache_max_age(force, opened), &channel).await;
             write_json(&mut stream, 200, &info).await?;
         }
         ("GET", "/api/update/status") => {
@@ -1499,7 +1910,13 @@ async fn handle_connection(
                 } else {
                     // Flush stats to disk before the update restarts the daemon
                     stats.save_to_file(&crate::stats::stats_file());
-                    set_job("downloading", 0, info.asset_size, "Starting download", &info.latest_version);
+                    set_job(
+                        "downloading",
+                        0,
+                        info.asset_size,
+                        "Starting download",
+                        &info.latest_version,
+                    );
                     let job_info = info.clone();
                     tokio::spawn(async move {
                         run_update_job(&job_info).await;
@@ -1526,7 +1943,12 @@ async fn handle_connection(
             serve_static(&mut stream, path, may_inject_token).await?;
         }
         _ => {
-            write_json(&mut stream, 404, &json!({ "ok": false, "error": "not found" })).await?;
+            write_json(
+                &mut stream,
+                404,
+                &json!({ "ok": false, "error": "not found" }),
+            )
+            .await?;
         }
     }
 
@@ -1549,7 +1971,12 @@ const CONFIG_OP_KEYS: &[&str] = &[
     "dns_direct_add",
     "dns_direct_remove",
     "firewall_set",
+    "userscript_set",
+    "userscript_remove",
 ];
+
+/// Ops that only touch userscripts (no filter reload needed).
+const USERSCRIPT_OP_KEYS: &[&str] = &["userscript_set", "userscript_remove"];
 
 fn take_config_ops(val: &mut serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
     let mut ops = serde_json::Map::new();
@@ -1563,11 +1990,29 @@ fn take_config_ops(val: &mut serde_json::Value) -> serde_json::Map<String, serde
     ops
 }
 
+/// `POST /api/config` on `cfg`: the JSON merge, then the ops. On error `cfg` may be partly
+/// changed, so callers apply it to a copy.
+fn apply_config_post(
+    cfg: &mut Config,
+    val: &serde_json::Value,
+    ops: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    cfg.merge_json(val)?;
+    apply_config_ops(cfg, ops)?;
+    if val.get("https_uids").is_some() || val.get("https_mitm_enabled").is_some() {
+        cfg.https_uids_customized = true;
+    }
+    Ok(())
+}
+
 /// Apply incremental edits to the live config:
 /// - `custom_{block,allow}_{add,remove}`: arrays of rule strings;
 /// - `filter_list_set`: `{"url", "enabled"}` toggles the list with that URL;
 /// - `filter_list_remove`: URL string;
-/// - `filter_list_add`: a filter list object (ignored if its URL already exists).
+/// - `filter_list_add`: a filter list object (ignored if its URL already exists);
+/// - `userscript_set`: array of userscript objects, each replacing the one with its id
+///   (or added when the id is new);
+/// - `userscript_remove`: array of userscript ids.
 fn apply_config_ops(
     cfg: &mut Config,
     ops: &serde_json::Map<String, serde_json::Value>,
@@ -1586,9 +2031,32 @@ fn apply_config_ops(
     }
     for (key, v) in ops {
         match key.as_str() {
+            "userscript_set" => {
+                let arr = v.as_array().ok_or("userscript_set must be an array")?;
+                for item in arr {
+                    let us: crate::config::UserScript = serde_json::from_value(item.clone())
+                        .map_err(|e| format!("userscript_set: {}", e))?;
+                    if us.id.trim().is_empty() {
+                        return Err("userscript_set needs an id".to_string());
+                    }
+                    if let Some(x) = cfg.userscripts.iter_mut().find(|u| u.id == us.id) {
+                        *x = us;
+                    } else {
+                        cfg.userscripts.push(us);
+                    }
+                }
+            }
+            "userscript_remove" => {
+                let ids = strings(v, key)?;
+                cfg.userscripts.retain(|u| !ids.contains(&u.id));
+            }
             "custom_block_remove" | "custom_allow_remove" => {
                 let del = strings(v, key)?;
-                let list = if key == "custom_block_remove" { &mut cfg.custom_block } else { &mut cfg.custom_allow };
+                let list = if key == "custom_block_remove" {
+                    &mut cfg.custom_block
+                } else {
+                    &mut cfg.custom_allow
+                };
                 list.retain(|r| !del.iter().any(|d| d == r.trim()));
             }
             _ => {}
@@ -1598,7 +2066,11 @@ fn apply_config_ops(
         match key.as_str() {
             "custom_block_add" | "custom_allow_add" => {
                 let add = strings(v, key)?;
-                let list = if key == "custom_block_add" { &mut cfg.custom_block } else { &mut cfg.custom_allow };
+                let list = if key == "custom_block_add" {
+                    &mut cfg.custom_block
+                } else {
+                    &mut cfg.custom_allow
+                };
                 for r in add {
                     if !list.iter().any(|x| x.trim() == r) {
                         list.push(r);
@@ -1606,14 +2078,24 @@ fn apply_config_ops(
                 }
             }
             "app_rule_add" | "app_rule_remove" => {
-                let uid = v.get("uid").and_then(|u| u.as_u64()).ok_or(format!("{} needs uid", key))? as u32;
+                let uid = v
+                    .get("uid")
+                    .and_then(|u| u.as_u64())
+                    .ok_or(format!("{} needs uid", key))? as u32;
                 let domain = v
                     .get("domain")
                     .and_then(|d| d.as_str())
                     .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
-                    .filter(|d| !d.is_empty() && d.len() <= 253 && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'))
+                    .filter(|d| {
+                        !d.is_empty()
+                            && d.len() <= 253
+                            && d.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'
+                            })
+                    })
                     .ok_or(format!("{} needs a valid domain", key))?;
-                cfg.app_rules.retain(|r| !(r.uid == uid && r.domain.eq_ignore_ascii_case(&domain)));
+                cfg.app_rules
+                    .retain(|r| !(r.uid == uid && r.domain.eq_ignore_ascii_case(&domain)));
                 if key == "app_rule_add" {
                     let action = v.get("action").and_then(|a| a.as_str()).unwrap_or("block");
                     if action != "block" && action != "allow" {
@@ -1622,7 +2104,11 @@ fn apply_config_ops(
                     if cfg.app_rules.len() >= 2000 {
                         return Err("too many per-app rules (2000)".to_string());
                     }
-                    cfg.app_rules.push(crate::config::AppRule { uid, domain, action: action.to_string() });
+                    cfg.app_rules.push(crate::config::AppRule {
+                        uid,
+                        domain,
+                        action: action.to_string(),
+                    });
                 }
             }
             "excluded_add" | "excluded_remove" => {
@@ -1640,16 +2126,34 @@ fn apply_config_ops(
                 }
             }
             "firewall_set" => {
-                let uid = v.get("uid").and_then(|u| u.as_u64()).ok_or("firewall_set needs uid")? as u32;
-                let wifi = v.get("block_wifi").and_then(|b| b.as_bool()).unwrap_or(false);
-                let mobile = v.get("block_mobile").and_then(|b| b.as_bool()).unwrap_or(false);
+                let uid = v
+                    .get("uid")
+                    .and_then(|u| u.as_u64())
+                    .ok_or("firewall_set needs uid")? as u32;
+                let b = |k: &str| v.get(k).and_then(|b| b.as_bool()).unwrap_or(false);
+                let n = |k: &str| v.get(k).and_then(|b| b.as_u64()).unwrap_or(0);
+                let mut rule = crate::config::FirewallRule {
+                    uid,
+                    pkg: crate::fw_newapps::package_of(uid).unwrap_or_default(),
+                    block_wifi: b("block_wifi"),
+                    block_mobile: b("block_mobile"),
+                    block_roaming: b("block_roaming"),
+                    block_lan: b("block_lan"),
+                    sched_days: n("sched_days").min(0x7f) as u8,
+                    sched_start: n("sched_start").min(1439) as u16,
+                    sched_end: n("sched_end").min(1439) as u16,
+                };
+                rule.sanitize();
                 cfg.firewall_rules.retain(|r| r.uid != uid);
-                if (wifi || mobile) && uid >= 10_000 {
-                    cfg.firewall_rules.push(crate::config::FirewallRule { uid, block_wifi: wifi, block_mobile: mobile });
+                if rule.blocks_any() && uid >= 10_000 {
+                    cfg.firewall_rules.push(rule);
                 }
             }
             "filter_list_set" => {
-                let url = v.get("url").and_then(|u| u.as_str()).ok_or("filter_list_set needs url")?;
+                let url = v
+                    .get("url")
+                    .and_then(|u| u.as_str())
+                    .ok_or("filter_list_set needs url")?;
                 let enabled = v
                     .get("enabled")
                     .and_then(|e| e.as_bool())
@@ -1666,8 +2170,8 @@ fn apply_config_ops(
                 cfg.filter_lists.retain(|l| l.url != url);
             }
             "filter_list_add" => {
-                let l: crate::config::FilterList =
-                    serde_json::from_value(v.clone()).map_err(|e| format!("filter_list_add: {}", e))?;
+                let l: crate::config::FilterList = serde_json::from_value(v.clone())
+                    .map_err(|e| format!("filter_list_add: {}", e))?;
                 if l.url.trim().is_empty() || l.name.trim().is_empty() {
                     return Err("filter_list_add needs name and url".to_string());
                 }
@@ -1786,7 +2290,14 @@ pub(crate) fn trigger_iptables_reload() {
         return;
     }
     tokio::spawn(async move {
-        let _ = crate::proc_run::output(crate::proc_run::cmd("sh", ["/data/adb/modules/ihateads/scripts/iptables.sh", "reload"]), crate::proc_run::SCRIPT_TIMEOUT).await;
+        let _ = crate::proc_run::output(
+            crate::proc_run::cmd(
+                "sh",
+                ["/data/adb/modules/ihateads/scripts/iptables.sh", "reload"],
+            ),
+            crate::proc_run::SCRIPT_TIMEOUT,
+        )
+        .await;
     });
 }
 
@@ -1806,7 +2317,10 @@ pub(crate) fn ca_trust_change_steps(enabled: bool) -> [(&'static str, &'static s
     if enabled {
         [(CACERT_SCRIPT, ""), (IPTABLES_SCRIPT_PATH, "reload")]
     } else {
-        [(IPTABLES_SCRIPT_PATH, "reload"), (CACERT_SCRIPT, "--remove")]
+        [
+            (IPTABLES_SCRIPT_PATH, "reload"),
+            (CACERT_SCRIPT, "--remove"),
+        ]
     }
 }
 
@@ -1851,7 +2365,11 @@ pub(crate) fn apply_ca_trust_change(enabled: bool) {
         }
         eprintln!(
             "[ca] system CA trust {} (issue #17)",
-            if enabled { "enabled: IHateAds CA installed" } else { "disabled: IHateAds CA and CT changes removed" }
+            if enabled {
+                "enabled: IHateAds CA installed"
+            } else {
+                "disabled: IHateAds CA and CT changes removed"
+            }
         );
     });
 }
@@ -1880,7 +2398,10 @@ async fn app_labels(uids: &[u32]) -> serde_json::Map<String, serde_json::Value> 
             .and_then(|m| m.get(&uid).or_else(|| m.get(&(uid % 100_000))))
             .cloned()
             .unwrap_or_else(|| (format!("uid.{}", uid), format!("UID {}", uid)));
-        out.insert(uid.to_string(), json!({ "package": package, "label": label }));
+        out.insert(
+            uid.to_string(),
+            json!({ "package": package, "label": label }),
+        );
     }
     out
 }
@@ -1893,7 +2414,11 @@ fn custom_rule_domain(rule: &str) -> Option<String> {
     let r = r.strip_prefix("||").unwrap_or(r);
     let r = r.strip_suffix('^').unwrap_or(r);
     let r = r.trim_end_matches('.');
-    if r.is_empty() || !r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') {
+    if r.is_empty()
+        || !r
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+    {
         return None;
     }
     Some(r.to_ascii_lowercase())
@@ -2056,11 +2581,17 @@ async fn list_android_apps(cfg: &Config) -> Vec<AppInfo> {
     }
 
     apps.sort_by(|a, b| {
-        let a_active = a.mitm || a.excluded || a.block_wifi || a.block_mobile || a.vpn_include || a.gaming;
-        let b_active = b.mitm || b.excluded || b.block_wifi || b.block_mobile || b.vpn_include || b.gaming;
+        let a_active =
+            a.mitm || a.excluded || a.block_wifi || a.block_mobile || a.vpn_include || a.gaming;
+        let b_active =
+            b.mitm || b.excluded || b.block_wifi || b.block_mobile || b.vpn_include || b.gaming;
         b_active
             .cmp(&a_active)
-            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+            .then_with(|| {
+                a.label
+                    .to_ascii_lowercase()
+                    .cmp(&b.label.to_ascii_lowercase())
+            })
             .then_with(|| a.package.cmp(&b.package))
     });
     apps
@@ -2156,12 +2687,19 @@ fn uid_may_receive_token(uid: u32, trusted: &HashSet<u32>) -> bool {
 /// address in host byte order as `%08X`, then `:%04X` port.
 fn proc_net_addr_hex(addr: std::net::SocketAddr) -> String {
     match addr.ip() {
-        IpAddr::V4(v4) => format!("{:08X}:{:04X}", u32::from_ne_bytes(v4.octets()), addr.port()),
+        IpAddr::V4(v4) => format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes(v4.octets()),
+            addr.port()
+        ),
         IpAddr::V6(v6) => {
             let o = v6.octets();
             let mut s = String::with_capacity(37);
             for w in o.as_chunks::<4>().0 {
-                s.push_str(&format!("{:08X}", u32::from_ne_bytes([w[0], w[1], w[2], w[3]])));
+                s.push_str(&format!(
+                    "{:08X}",
+                    u32::from_ne_bytes([w[0], w[1], w[2], w[3]])
+                ));
             }
             s.push_str(&format!(":{:04X}", addr.port()));
             s
@@ -2266,29 +2804,30 @@ async fn serve_static(
             if mime.starts_with("text/html") && !may_inject_token {
                 write_raw(stream, 200, mime, &bytes).await
             } else if mime.starts_with("text/html") {
-                let token = crate::config::webui_token();
-                let inject = format!(
-                    "<script>window.__WEBUI_TOKEN='{}';</script></head>",
-                    token
+                let html = inject_webui_token(
+                    &String::from_utf8_lossy(&bytes),
+                    &crate::config::webui_token(),
                 );
-                let html = String::from_utf8_lossy(&bytes).replacen("</head>", &inject, 1);
-                let html = if html.contains("__WEBUI_TOKEN") {
-                    html
-                } else {
-                    // Fallback for pages without a </head> tag
-                    format!(
-                        "{}\n<script>window.__WEBUI_TOKEN='{}';</script>",
-                        html, token
-                    )
-                };
                 write_raw(stream, 200, mime, html.as_bytes()).await
             } else {
                 write_raw(stream, 200, mime, &bytes).await
             }
         }
-        Err(_) => {
-            write_json(stream, 404, &json!({ "ok": false, "error": "not found" })).await
-        }
+        Err(_) => write_json(stream, 404, &json!({ "ok": false, "error": "not found" })).await,
+    }
+}
+
+/// Puts the WebUI token into the served page as `<meta name="ihateads-token">` (app.js reads
+/// it). A meta tag, not an inline script: the page's Content-Security-Policy allows no inline
+/// script besides its own hashed ones.
+fn inject_webui_token(html: &str, token: &str) -> String {
+    let token: String = token.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let meta = format!("<meta name=\"ihateads-token\" content=\"{token}\">");
+    if html.contains("</head>") {
+        html.replacen("</head>", &format!("{meta}</head>"), 1)
+    } else {
+        // Pages without a </head> tag
+        format!("{html}\n{meta}")
     }
 }
 
@@ -2402,12 +2941,25 @@ async fn write_raw_cached(
         cache_control,
         cors_hdrs
     );
-    stream.inner.write_all(header.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.inner.write_all(body).await?;
+    // A client that stops reading must not hold a connection slot (and the port) forever.
+    let write = async {
+        stream.inner.write_all(header.as_bytes()).await?;
+        if !body.is_empty() {
+            stream.inner.write_all(body).await?;
+        }
+        stream.inner.flush().await
+    };
+    match tokio::time::timeout(API_WRITE_TIMEOUT, write).await {
+        Ok(r) => r,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "response write timed out",
+        )),
     }
-    stream.inner.flush().await
 }
+
+/// Longest time one API response may take to be written to the client.
+const API_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // DNS Benchmark & Leak Test (#56)
@@ -2616,14 +3168,14 @@ async fn run_dns_benchmark(mode: &str) -> Vec<BenchmarkResult> {
 
 async fn bench_doh(connector: TlsConnector, ip: &str, host: &str, path: &str) -> Vec<u32> {
     let addr = format!("{}:443", ip);
-    let tcp = match tokio::time::timeout(Duration::from_millis(2500), TcpStream::connect(&addr)).await
-    {
-        Ok(Ok(s)) => {
-            let _ = s.set_nodelay(true);
-            s
-        }
-        _ => return Vec::new(),
-    };
+    let tcp =
+        match tokio::time::timeout(Duration::from_millis(2500), TcpStream::connect(&addr)).await {
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                s
+            }
+            _ => return Vec::new(),
+        };
     let Ok(sni) = ServerName::try_from(host.to_string()) else {
         return Vec::new();
     };
@@ -2664,7 +3216,9 @@ async fn bench_doh(connector: TlsConnector, ip: &str, host: &str, path: &str) ->
     samples
 }
 
-async fn read_http1_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<bool> {
+async fn read_http1_response<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> std::io::Result<bool> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     let header_end = loop {
@@ -2705,7 +3259,9 @@ async fn read_http1_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) ->
 
     let body_start = header_end + 4;
     if let Some(cl) = content_length {
-        while buf.len() < body_start + cl {
+        // Only the status matters: read at most 64 KiB of body, whatever the length says.
+        let want = body_start.saturating_add(cl).min(65536);
+        while buf.len() < want {
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
                 break;
@@ -2729,14 +3285,14 @@ async fn read_http1_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) ->
 
 async fn bench_dot(connector: TlsConnector, ip: &str, host: &str) -> Vec<u32> {
     let addr = format!("{}:853", ip);
-    let tcp = match tokio::time::timeout(Duration::from_millis(2500), TcpStream::connect(&addr)).await
-    {
-        Ok(Ok(s)) => {
-            let _ = s.set_nodelay(true);
-            s
-        }
-        _ => return Vec::new(),
-    };
+    let tcp =
+        match tokio::time::timeout(Duration::from_millis(2500), TcpStream::connect(&addr)).await {
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                s
+            }
+            _ => return Vec::new(),
+        };
     let Ok(sni) = ServerName::try_from(host.to_string()) else {
         return Vec::new();
     };
@@ -2808,8 +3364,9 @@ async fn run_dns_leak_test(cfg: &Config) -> LeakTestReport {
     let q1 = query_txt_ips(&dns_addr, "o-o.myaddr.l.google.com", 0x6101);
     let q2 = query_txt_ips(&dns_addr, "whoami.ds.akahelp.net", 0x6102);
     let fw = check_firewall_state();
-    let (ips1, ips2, (ipv4_intercept, ipv6_tproxy, dot_blocked, private_dns_mode)) =
-        tokio::join!(q1, q2, fw);
+    let vpn6 = check_vpn_ipv6(cfg);
+    let (ips1, ips2, (ipv4_intercept, ipv6_tproxy, dot_blocked, private_dns_mode), vpn6) =
+        tokio::join!(q1, q2, fw, vpn6);
 
     let mut seen = HashSet::new();
     let mut resolver_ips = Vec::new();
@@ -2827,7 +3384,7 @@ async fn run_dns_leak_test(cfg: &Config) -> LeakTestReport {
         "warning".to_string()
     };
 
-    let checks = vec![
+    let mut checks = vec![
         LeakCheck {
             name: "IPv4 Redirect".to_string(),
             ok: ipv4_intercept,
@@ -2852,7 +3409,10 @@ async fn run_dns_leak_test(cfg: &Config) -> LeakTestReport {
             detail: if dot_blocked {
                 format!("Port 853 blocked (Private DNS: {})", private_dns_mode)
             } else {
-                format!("IHATEADS_DOT not active (Private DNS: {})", private_dns_mode)
+                format!(
+                    "IHATEADS_DOT not active (Private DNS: {})",
+                    private_dns_mode
+                )
             },
         },
         LeakCheck {
@@ -2865,6 +3425,19 @@ async fn run_dns_leak_test(cfg: &Config) -> LeakTestReport {
             },
         },
     ];
+    // v1.0.147: with the WireGuard VPN on, IPv6 must go through the tunnel or be blocked,
+    // otherwise IPv6 sites see the real address.
+    let mut status = status;
+    if let Some((ok, detail)) = vpn6 {
+        if !ok && status == "protected" {
+            status = "warning".to_string();
+        }
+        checks.push(LeakCheck {
+            name: "VPN IPv6".to_string(),
+            ok,
+            detail,
+        });
+    }
 
     LeakTestReport {
         ok: true,
@@ -2980,19 +3553,123 @@ async fn check_firewall_state() -> (bool, bool, bool, String) {
     } else {
         false
     };
-    let pdns = crate::proc_run::output(crate::proc_run::cmd("settings", ["get", "global", "private_dns_mode"]), crate::proc_run::TOOL_TIMEOUT).await
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty() && s != "null")
-        .unwrap_or_else(|| "unknown".to_string());
+    let pdns = crate::proc_run::output(
+        crate::proc_run::cmd("settings", ["get", "global", "private_dns_mode"]),
+        crate::proc_run::TOOL_TIMEOUT,
+    )
+    .await
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .filter(|s| !s.is_empty() && s != "null")
+    .unwrap_or_else(|| "unknown".to_string());
     (ipv4, ipv6, dot, pdns)
 }
 
+/// Decodes the privacy report picture: base64 PNG, at most 3 MB.
+pub(crate) fn decode_report_png(b64: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|_| "picture is not base64".to_string())?;
+    if bytes.len() > 3 * 1024 * 1024 {
+        return Err("picture too large".to_string());
+    }
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("not a PNG picture".to_string());
+    }
+    Ok(bytes)
+}
+
+/// What the VPN IPv6 check concludes from what it saw (`None`: VPN off, no check).
+pub(crate) fn vpn_ipv6_verdict(
+    vpn_on: bool,
+    tunnel_v6: bool,
+    v6_blocked: bool,
+    phone_global_v6: bool,
+) -> Option<(bool, String)> {
+    if !vpn_on {
+        return None;
+    }
+    Some(if tunnel_v6 {
+        (true, "IPv6 goes through the VPN".to_string())
+    } else if v6_blocked {
+        (true, "IPv6 blocked while the VPN is on".to_string())
+    } else if !phone_global_v6 {
+        (true, "No IPv6 on this network".to_string())
+    } else {
+        (
+            false,
+            "IPv6 goes around the VPN: turn on Block IPv6 on IPv4-only VPN".to_string(),
+        )
+    })
+}
+
+/// True when `ip -6 addr` output shows a global address on an interface other than the
+/// VPN tunnel (`wg_ihateads`) or loopback.
+pub(crate) fn has_global_v6_outside_tunnel(ip6_addr: &str) -> bool {
+    let mut iface = String::new();
+    for line in ip6_addr.lines() {
+        let t = line.trim_start();
+        if !line.starts_with(' ') {
+            // "3: wlan0: <...>" -> "wlan0"
+            iface = line
+                .split(':')
+                .nth(1)
+                .map(|s| s.trim().split('@').next().unwrap_or("").to_string())
+                .unwrap_or_default();
+            continue;
+        }
+        if t.starts_with("inet6 ")
+            && t.contains("scope global")
+            && iface != "lo"
+            && iface != "wg_ihateads"
+            && !iface.starts_with("tun")
+            && !iface.starts_with("dummy")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn check_vpn_ipv6(cfg: &Config) -> Option<(bool, String)> {
+    let vpn_on = cfg.proxy.enabled
+        && cfg.proxy.protocol.eq_ignore_ascii_case("wireguard")
+        && crate::proxy::is_wg_active();
+    if !vpn_on || unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    let tunnel = crate::proc_run::output(
+        crate::proc_run::cmd("ip", ["-6", "addr", "show", "dev", "wg_ihateads"]),
+        crate::proc_run::TOOL_TIMEOUT,
+    );
+    let all = crate::proc_run::output(
+        crate::proc_run::cmd("ip", ["-6", "addr", "show", "scope", "global"]),
+        crate::proc_run::TOOL_TIMEOUT,
+    );
+    let blk = cmd_ok("ip6tables", &["-t", "filter", "-S", "IHATEADS_WG6_BLK"]);
+    let (tunnel, all, blk) = tokio::join!(tunnel, all, blk);
+    let text = |r: std::io::Result<std::process::Output>| {
+        r.ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default()
+    };
+    let tunnel_v6 = text(tunnel)
+        .lines()
+        .any(|l| l.trim_start().starts_with("inet6 ") && l.contains("scope global"));
+    let phone_v6 = has_global_v6_outside_tunnel(&text(all));
+    vpn_ipv6_verdict(true, tunnel_v6, blk, phone_v6)
+}
+
 async fn cmd_ok(bin: &str, args: &[&str]) -> bool {
-    crate::proc_run::output(crate::proc_run::cmd(bin, args), crate::proc_run::TOOL_TIMEOUT).await
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    crate::proc_run::output(
+        crate::proc_run::cmd(bin, args),
+        crate::proc_run::TOOL_TIMEOUT,
+    )
+    .await
+    .map(|o| o.status.success())
+    .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -3093,9 +3770,30 @@ fn app_label(pkg: &str) -> String {
 
     // Smart fallback: pick meaningful package segment(s) and Title-Case
     let noise = [
-        "com", "org", "net", "io", "me", "co", "in", "tv", "app", "apps", "android", "mobile",
-        "gp", "google", "sec", "client", "frontpage", "mediaclient", "inc", "ltd", "global",
-        "intl", "user", "lite",
+        "com",
+        "org",
+        "net",
+        "io",
+        "me",
+        "co",
+        "in",
+        "tv",
+        "app",
+        "apps",
+        "android",
+        "mobile",
+        "gp",
+        "google",
+        "sec",
+        "client",
+        "frontpage",
+        "mediaclient",
+        "inc",
+        "ltd",
+        "global",
+        "intl",
+        "user",
+        "lite",
     ];
     let parts: Vec<&str> = pkg.split('.').collect();
     let meaningful: Vec<&str> = parts
@@ -3160,7 +3858,11 @@ async fn get_app_icon_bytes(pkg: &str) -> Option<(Vec<u8>, &'static str)> {
             }
         }
     }
-    if let Ok(out) = crate::proc_run::output(crate::proc_run::cmd("pm", ["path", pkg]), crate::proc_run::TOOL_TIMEOUT).await
+    if let Ok(out) = crate::proc_run::output(
+        crate::proc_run::cmd("pm", ["path", pkg]),
+        crate::proc_run::TOOL_TIMEOUT,
+    )
+    .await
     {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout);
@@ -3243,7 +3945,8 @@ fn extract_apk_icon_scored(apk_path: &Path) -> Option<(u32, Vec<u8>, &'static st
     }
 
     let tail_len = file_len.min(65557) as usize;
-    file.seek(SeekFrom::Start(file_len - tail_len as u64)).ok()?;
+    file.seek(SeekFrom::Start(file_len - tail_len as u64))
+        .ok()?;
     let mut tail = vec![0u8; tail_len];
     file.read_exact(&mut tail).ok()?;
 
@@ -3278,12 +3981,15 @@ fn extract_apk_icon_scored(apk_path: &Path) -> Option<(u32, Vec<u8>, &'static st
             break;
         }
         let method = u16::from_le_bytes([cd[pos + 10], cd[pos + 11]]);
-        let comp_size = u32::from_le_bytes([cd[pos + 20], cd[pos + 21], cd[pos + 22], cd[pos + 23]]);
-        let uncomp_size = u32::from_le_bytes([cd[pos + 24], cd[pos + 25], cd[pos + 26], cd[pos + 27]]);
+        let comp_size =
+            u32::from_le_bytes([cd[pos + 20], cd[pos + 21], cd[pos + 22], cd[pos + 23]]);
+        let uncomp_size =
+            u32::from_le_bytes([cd[pos + 24], cd[pos + 25], cd[pos + 26], cd[pos + 27]]);
         let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
         let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
         let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
-        let local_off = u32::from_le_bytes([cd[pos + 42], cd[pos + 43], cd[pos + 44], cd[pos + 45]]) as u64;
+        let local_off =
+            u32::from_le_bytes([cd[pos + 42], cd[pos + 43], cd[pos + 44], cd[pos + 45]]) as u64;
 
         let name_start = pos + 46;
         let name_end = name_start + name_len;
@@ -3293,7 +3999,10 @@ fn extract_apk_icon_scored(apk_path: &Path) -> Option<(u32, Vec<u8>, &'static st
         let name = String::from_utf8_lossy(&cd[name_start..name_end]);
         pos = name_end + extra_len + comment_len;
 
-        if (method != 0 && method != 8) || uncomp_size == 0 || uncomp_size as usize > MAX_ICON_ENTRY_BYTES {
+        if (method != 0 && method != 8)
+            || uncomp_size == 0
+            || uncomp_size as usize > MAX_ICON_ENTRY_BYTES
+        {
             continue;
         }
         if let Some((score, mime)) = score_icon_entry(&name) {
@@ -3308,7 +4017,14 @@ fn extract_apk_icon_scored(apk_path: &Path) -> Option<(u32, Vec<u8>, &'static st
     }
 
     let (chosen_score, method, comp_size, uncomp_size, local_off, mime) = best?;
-    let bytes = read_zip_entry(&mut file, file_len, method, comp_size, uncomp_size, local_off)?;
+    let bytes = read_zip_entry(
+        &mut file,
+        file_len,
+        method,
+        comp_size,
+        uncomp_size,
+        local_off,
+    )?;
     Some((chosen_score, bytes, mime))
 }
 
@@ -3373,10 +4089,7 @@ fn inflate_bounded(comp: &[u8], declared: usize) -> Option<Vec<u8>> {
 #[cfg(test)] // only the tests still read image sizes (the res/ guess is gone, #25)
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // PNG: 8-byte signature + IHDR chunk (width @ 16..20, height @ 20..24)
-    if bytes.len() >= 24
-        && &bytes[0..8] == b"\x89PNG\r\n\x1a\n"
-        && &bytes[12..16] == b"IHDR"
-    {
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
         return Some((w, h));
@@ -3439,7 +4152,10 @@ fn score_icon_entry(name: &str) -> Option<(u32, &'static str)> {
         Some((120 + density_bonus, mime))
     } else if lower.contains("ic_launcher") {
         Some((110 + density_bonus, mime))
-    } else if lower.contains("app_icon") || lower.contains("icon_launcher") || lower.contains("ic_app") {
+    } else if lower.contains("app_icon")
+        || lower.contains("icon_launcher")
+        || lower.contains("ic_app")
+    {
         Some((95 + density_bonus, mime))
     } else if lower.contains("launcher") {
         Some((80 + density_bonus, mime))
@@ -3475,7 +4191,12 @@ fn parse_semver_tuple(v: &str) -> (u32, u32, u32, u8, u32) {
         None => (clean, None),
     };
     let mut parts = core.split('.');
-    let mut next = || parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let mut next = || {
+        parts
+            .next()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    };
     let (major, minor, patch) = (next(), next(), next());
     match pre {
         None => (major, minor, patch, 1, 0),
@@ -3541,7 +4262,8 @@ async fn check_github_update_max_age(max_age_secs: u64, channel: &str) -> Update
                 if cached_channel == channel && ts.elapsed().as_secs() < max_age_secs {
                     let mut out = cached.clone();
                     out.current_version = current_version.clone();
-                    let (avail, switch) = update_offer(&current_version, &out.latest_version, canary);
+                    let (avail, switch) =
+                        update_offer(&current_version, &out.latest_version, canary);
                     out.update_available = avail;
                     out.channel_switch = switch;
                     return out;
@@ -3663,13 +4385,27 @@ async fn fetch_github_release(canary: bool) -> Result<serde_json::Value, String>
     let releases = list
         .as_array()
         .ok_or_else(|| "unexpected GitHub releases payload".to_string())?;
+    pick_canary_release(releases)
+        .cloned()
+        .ok_or_else(|| "no releases found".to_string())
+}
+
+/// Highest version among the non-draft releases; equal versions go to the newest one.
+fn pick_canary_release(releases: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    let key = |r: &serde_json::Value| {
+        (
+            parse_semver_tuple(r.get("tag_name").and_then(|t| t.as_str()).unwrap_or("")),
+            r.get("published_at")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string(),
+        )
+    };
     releases
         .iter()
         .filter(|r| !r.get("draft").and_then(|d| d.as_bool()).unwrap_or(false))
         .filter(|r| r.get("tag_name").and_then(|t| t.as_str()).is_some())
-        .max_by_key(|r| parse_semver_tuple(r.get("tag_name").and_then(|t| t.as_str()).unwrap_or("")))
-        .cloned()
-        .ok_or_else(|| "no releases found".to_string())
+        .max_by(|a, b| key(a).cmp(&key(b)))
 }
 
 async fn fetch_github_json(api_path: &str) -> Result<serde_json::Value, String> {
@@ -3692,11 +4428,18 @@ fn github_json_from_reply(status: u16, body: &[u8]) -> Result<serde_json::Value,
     if status != 200 {
         let msg = serde_json::from_slice::<serde_json::Value>(body)
             .ok()
-            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(|m| m.to_string()))
+            .and_then(|v| {
+                v.get("message")
+                    .and_then(|m| m.as_str())
+                    .map(|m| m.to_string())
+            })
             .unwrap_or_default();
         let msg: String = msg.chars().take(160).collect();
         return Err(if msg.to_ascii_lowercase().contains("rate limit") {
-            format!("GitHub rate limit reached (HTTP {}); try again later", status)
+            format!(
+                "GitHub rate limit reached (HTTP {}); try again later",
+                status
+            )
         } else if msg.is_empty() {
             format!("GitHub API error (HTTP {})", status)
         } else {
@@ -3757,24 +4500,29 @@ fn set_job(state: &str, downloaded: u64, total: u64, message: &str, target: &str
 }
 
 fn update_status_path() -> String {
-    let data_dir = std::env::var("IHATEADS_DATA_DIR")
-        .unwrap_or_else(|_| "/data/adb/ihateads".to_string());
+    let data_dir =
+        std::env::var("IHATEADS_DATA_DIR").unwrap_or_else(|_| "/data/adb/ihateads".to_string());
     format!("{}/update.status", data_dir)
 }
 
 /// What a persisted update.status means to a daemon that has just started: no job
 /// can be running yet, so a busy state is either a finished install (the installer
 /// restarted us) or an interrupted one.
-fn reconcile_update_status(job: &serde_json::Value, installed: &str, age_secs: u64) -> serde_json::Value {
+fn reconcile_update_status(
+    job: &serde_json::Value,
+    installed: &str,
+    age_secs: u64,
+) -> serde_json::Value {
     let state = job.get("state").and_then(|v| v.as_str()).unwrap_or("idle");
-    let target = job.get("target_version").and_then(|v| v.as_str()).unwrap_or("");
+    let target = job
+        .get("target_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let norm = |v: &str| v.trim().trim_start_matches(['v', 'V']).to_string();
     let reached = !target.is_empty() && norm(target) == norm(installed);
-    let mk = |state: &str, msg: &str| {
-        json!({ "state": state, "downloaded": 0, "total": 0, "message": msg, "target_version": target })
-    };
+    let mk = |state: &str, msg: &str| json!({ "state": state, "downloaded": 0, "total": 0, "message": msg, "target_version": target });
     match state {
-        "installing" if reached => mk("done", "Module updated"),
+        "installing" | "failed" if reached => mk("done", "Module updated"),
         "installing" => mk("failed", "Install was interrupted; please try again"),
         "checking" | "downloading" => mk("idle", ""),
         // Finished states stay visible for a while after the restart, then expire.
@@ -3785,7 +4533,9 @@ fn reconcile_update_status(job: &serde_json::Value, installed: &str, age_secs: u
 
 fn clear_stale_update_status() {
     let path = update_status_path();
-    let Ok(bytes) = std::fs::read(&path) else { return };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
     let age = std::fs::metadata(&path)
         .ok()
         .and_then(|m| m.modified().ok())
@@ -3817,8 +4567,8 @@ async fn read_update_job() -> serde_json::Value {
 
 async fn run_update_job(info: &UpdateInfo) {
     let ver = info.latest_version.as_str();
-    let data_dir = std::env::var("IHATEADS_DATA_DIR")
-        .unwrap_or_else(|_| "/data/adb/ihateads".to_string());
+    let data_dir =
+        std::env::var("IHATEADS_DATA_DIR").unwrap_or_else(|_| "/data/adb/ihateads".to_string());
     let dest = format!("{}/update.zip", data_dir);
     let part = format!("{}.part", dest);
     let _ = tokio::fs::remove_file(&dest).await;
@@ -3836,20 +4586,53 @@ async fn run_update_job(info: &UpdateInfo) {
                 "Installing module (daemon restarts automatically)...",
                 ver,
             );
+            // Settings as they were before the update, in case it is rolled back by hand.
+            if let Some(code) = read_installed_version_code() {
+                let cfg_path = crate::config::config_path();
+                // Only the newest copy is kept.
+                if let Some(dir) = cfg_path.parent() {
+                    if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
+                        while let Ok(Some(e)) = rd.next_entry().await {
+                            if e.file_name()
+                                .to_string_lossy()
+                                .starts_with("config.json.pre-")
+                            {
+                                let _ = tokio::fs::remove_file(e.path()).await;
+                            }
+                        }
+                    }
+                }
+                let _ = tokio::fs::copy(
+                    &cfg_path,
+                    cfg_path.with_file_name(format!("config.json.pre-{}", code)),
+                )
+                .await;
+            }
             let res = install_module_zip(&dest).await;
             let _ = tokio::fs::remove_file(&dest).await;
             match res {
                 Ok(msg) => {
-                    // Clear KernelSU/Magisk pending-reboot markers when live module is already synced
-                    if tokio::fs::metadata("/data/adb/modules/ihateads/module.prop")
+                    // The installer exits 0 even when the live copy failed (e.g. storage full):
+                    // it then keeps modules_update + the marker so a reboot finishes the
+                    // install. Clear them only when the live module really is the new version.
+                    let live = tokio::fs::read_to_string(module_prop_path())
                         .await
-                        .is_ok()
-                    {
+                        .unwrap_or_default();
+                    if live_module_is(&live, &info.latest_version) {
                         let _ = tokio::fs::remove_file("/data/adb/modules/ihateads/update").await;
                         let _ = tokio::fs::remove_file("/data/adb/modules/ihateads/remove").await;
-                        let _ = tokio::fs::remove_dir_all("/data/adb/modules_update/ihateads").await;
+                        let _ =
+                            tokio::fs::remove_dir_all("/data/adb/modules_update/ihateads").await;
+                        set_job("done", 0, 0, &msg, ver);
+                    } else {
+                        set_job(
+                            "failed",
+                            0,
+                            0,
+                            "installed for the next boot only (the live copy failed, e.g. storage full); reboot to finish the update",
+                            ver,
+                        );
                     }
-                    set_job("done", 0, 0, &msg, ver);
                 }
                 Err(e) => set_job("failed", 0, 0, &e, ver),
             }
@@ -3873,22 +4656,18 @@ const RELEASE_SIGNING_PUBKEY: [u8; 32] = [
 /// True when `sig` is a valid Ed25519 signature of `data` by the release key.
 fn release_signature_ok(data: &[u8], sig: &[u8]) -> bool {
     use ring::signature::{UnparsedPublicKey, ED25519};
-    sig.len() == 64 && UnparsedPublicKey::new(&ED25519, &RELEASE_SIGNING_PUBKEY[..]).verify(data, sig).is_ok()
+    sig.len() == 64
+        && UnparsedPublicKey::new(&ED25519, &RELEASE_SIGNING_PUBKEY[..])
+            .verify(data, sig)
+            .is_ok()
 }
 
-/// Releases after v1.0.108 must carry a valid `SHA256SUMS.txt.sig` (review api #4 /
-/// module #11). Older releases were never signed, so a move back to them only needs
-/// the hash check (the sums file still comes from the same GitHub release).
-fn signature_required(target_version: &str) -> bool {
-    is_newer_version("v1.0.108", target_version)
-}
-
+/// Every update must carry a valid `SHA256SUMS.txt.sig` (review api #4 / module #11), whatever
+/// its tag: the tag comes from the GitHub API and is not covered by the signature, so it
+/// must never decide whether the signature is checked.
 async fn verify_sums_signature(info: &UpdateInfo, sums: &[u8]) -> Result<(), String> {
     if info.sig_url.is_empty() {
-        if signature_required(&info.latest_version) {
-            return Err("release has no SHA256SUMS.txt.sig; refusing an unsigned update".to_string());
-        }
-        return Ok(());
+        return Err("release has no SHA256SUMS.txt.sig; refusing an unsigned update".to_string());
     }
     let (st, sig) = https_get(
         &info.sig_url,
@@ -3915,7 +4694,9 @@ async fn download_verified_zip(info: &UpdateInfo, part: &str) -> Result<u64, Str
     let ver = info.latest_version.as_str();
     let url = info.download_url.as_str();
     if info.sha256_url.is_empty() {
-        return Err("release has no SHA256SUMS.txt; refusing to install an unverified ZIP".to_string());
+        return Err(
+            "release has no SHA256SUMS.txt; refusing to install an unverified ZIP".to_string(),
+        );
     }
     let zip_name = url.rsplit('/').next().unwrap_or("").to_string();
     let (st, sums) = https_get(
@@ -3935,7 +4716,13 @@ async fn download_verified_zip(info: &UpdateInfo, part: &str) -> Result<u64, Str
     let expected = expected_sha256_for(&String::from_utf8_lossy(&sums), &zip_name)
         .ok_or_else(|| format!("SHA256SUMS.txt has no entry for {}", zip_name))?;
 
-    set_job("downloading", 0, info.asset_size, "Downloading module ZIP...", ver);
+    set_job(
+        "downloading",
+        0,
+        info.asset_size,
+        "Downloading module ZIP...",
+        ver,
+    );
     let mut last = Instant::now();
     let (st, data) = https_get(
         url,
@@ -3968,11 +4755,146 @@ async fn download_verified_zip(info: &UpdateInfo, part: &str) -> Result<u64, Str
     if !got.eq_ignore_ascii_case(&expected) {
         return Err("SHA-256 mismatch: download corrupted or tampered with".to_string());
     }
+    // The signature covers the sums file only, not the tag: tie the ZIP to the release it
+    // was offered as, and never install an older build than the one running (except the
+    // move back to stable the user asked for by switching channel).
+    let prop = zip_module_prop(&data).ok_or("the ZIP has no readable module.prop")?;
+    check_update_identity(
+        &prop,
+        &info.latest_version,
+        read_installed_version_code(),
+        Some(read_installed_module_version().as_str()),
+        info.channel_switch,
+    )?;
     set_job_progress(data.len() as u64, data.len() as u64, ver);
     tokio::fs::write(part, &data)
         .await
         .map_err(|e| format!("write {}: {}", part, e))?;
     Ok(data.len() as u64)
+}
+
+/// `versionCode=` of the installed module.prop, if readable.
+fn read_installed_version_code() -> Option<u64> {
+    let raw = std::fs::read_to_string(module_prop_path()).ok()?;
+    prop_value(&raw, "versionCode")?.parse().ok()
+}
+
+/// The live module.prop text is the release `tag` (leading `v` ignored).
+fn live_module_is(prop: &str, tag: &str) -> bool {
+    let norm = |v: &str| v.trim().trim_start_matches(['v', 'V']).to_string();
+    prop_value(prop, "version").is_some_and(|v| !norm(v).is_empty() && norm(v) == norm(tag))
+}
+
+/// Value of `key=` in a module.prop text.
+fn prop_value<'a>(prop: &'a str, key: &str) -> Option<&'a str> {
+    prop.lines().find_map(|l| {
+        let (k, v) = l.trim().split_once('=')?;
+        (k.trim() == key).then(|| v.trim())
+    })
+}
+
+/// The downloaded module must be the release it was offered as: module.prop `version` equals
+/// the release tag, and its `versionCode` is above the installed one. An equal code is accepted
+/// when the tag is a newer version than the installed one: a canary ships the code of the
+/// previous stable, so canary.1 -> canary.2 and stable -> next canary keep the same code.
+/// A lower code is accepted only for a channel switch (a canary build moving back to the stable
+/// line the user chose), and then only to a stable version.
+fn check_update_identity(
+    prop: &str,
+    tag: &str,
+    installed_code: Option<u64>,
+    installed_version: Option<&str>,
+    channel_switch: bool,
+) -> Result<(), String> {
+    let norm = |v: &str| v.trim().trim_start_matches(['v', 'V']).to_string();
+    let version = prop_value(prop, "version").ok_or("module.prop in the ZIP has no version")?;
+    if norm(version).is_empty() || norm(version) != norm(tag) {
+        return Err(format!(
+            "the ZIP is version {} but the release is {}; refusing the update",
+            version, tag
+        ));
+    }
+    let code: u64 = prop_value(prop, "versionCode")
+        .and_then(|c| c.parse().ok())
+        .ok_or("module.prop in the ZIP has no valid versionCode")?;
+    let Some(installed) = installed_code else {
+        return Ok(());
+    };
+    if code > installed {
+        return Ok(());
+    }
+    if code == installed
+        && installed_version.is_some_and(|v| !norm(v).is_empty() && is_newer_version(v, tag))
+    {
+        return Ok(());
+    }
+    // Channel switch back to stable: only to the stable line next to the canary (at most one
+    // code below), never to an arbitrary older signed release.
+    if channel_switch && !is_prerelease(tag) && code + 1 >= installed {
+        return Ok(());
+    }
+    Err(format!(
+        "the ZIP (versionCode {}) is not newer than the installed module ({}); refusing a downgrade",
+        code, installed
+    ))
+}
+
+/// Read `module.prop` from a module ZIP held in memory (stored or deflated entry).
+fn zip_module_prop(zip: &[u8]) -> Option<String> {
+    const MAX_PROP: usize = 64 * 1024;
+    let le16 = |b: &[u8], i: usize| -> Option<usize> {
+        Some(u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]) as usize)
+    };
+    let le32 = |b: &[u8], i: usize| -> Option<usize> {
+        Some(
+            u32::from_le_bytes([*b.get(i)?, *b.get(i + 1)?, *b.get(i + 2)?, *b.get(i + 3)?])
+                as usize,
+        )
+    };
+    if zip.len() < 22 {
+        return None;
+    }
+    let lowest = zip.len().saturating_sub(65557);
+    let eocd = (lowest..=zip.len() - 22)
+        .rev()
+        .find(|&i| &zip[i..i + 4] == b"PK\x05\x06")?;
+    let cd_size = le32(zip, eocd + 12)?;
+    let cd_off = le32(zip, eocd + 16)?;
+    let cd = zip.get(cd_off..cd_off.checked_add(cd_size)?)?;
+    let mut pos = 0usize;
+    while pos + 46 <= cd.len() {
+        if &cd[pos..pos + 4] != b"PK\x01\x02" {
+            return None;
+        }
+        let method = le16(cd, pos + 10)?;
+        let comp_size = le32(cd, pos + 20)?;
+        let uncomp_size = le32(cd, pos + 24)?;
+        let name_len = le16(cd, pos + 28)?;
+        let extra_len = le16(cd, pos + 30)?;
+        let comment_len = le16(cd, pos + 32)?;
+        let local_off = le32(cd, pos + 42)?;
+        let name = cd.get(pos + 46..pos + 46 + name_len)?;
+        pos += 46 + name_len + extra_len + comment_len;
+        if name != b"module.prop" {
+            continue;
+        }
+        if uncomp_size > MAX_PROP || comp_size > MAX_PROP {
+            return None;
+        }
+        let lhdr = zip.get(local_off..local_off.checked_add(30)?)?;
+        if &lhdr[0..4] != b"PK\x03\x04" {
+            return None;
+        }
+        let data_off = local_off + 30 + le16(lhdr, 26)? + le16(lhdr, 28)?;
+        let comp = zip.get(data_off..data_off.checked_add(comp_size)?)?;
+        let raw = match method {
+            0 if comp_size == uncomp_size => comp.to_vec(),
+            8 => inflate_bounded(comp, uncomp_size)?,
+            _ => return None,
+        };
+        return String::from_utf8(raw).ok();
+    }
+    None
 }
 
 /// Find `<64 hex>  <name>` (sha256sum format, optional `*` binary marker) in a
@@ -3983,7 +4905,9 @@ fn expected_sha256_for(sums: &str, file_name: &str) -> Option<String> {
     }
     for line in sums.lines() {
         let mut it = line.split_whitespace();
-        let (Some(hash), Some(name)) = (it.next(), it.next()) else { continue };
+        let (Some(hash), Some(name)) = (it.next(), it.next()) else {
+            continue;
+        };
         let name = name.trim_start_matches('*');
         let name = name.rsplit('/').next().unwrap_or(name);
         if name == file_name && hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -4006,17 +4930,26 @@ fn set_job_progress(downloaded: u64, total: u64, target: &str) {
     }
 }
 
+/// Deadline of the root manager's module install.
+const MODULE_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+
 async fn install_module_zip(zip_path: &str) -> Result<String, String> {
     // The manager binary is not always on the daemon's PATH. Magisk lives at
     // /data/adb/magisk/magisk, KernelSU at /data/adb/ksu/bin/ksud and APatch at
     // /data/adb/ap/bin/apd, so check PATH first, then those well-known paths.
-    const MANAGERS: &[(&str, &str, &[&str])] = &[
+    const MANAGERS: &[ManagerEntry] = &[
         ("magisk", "/data/adb/magisk/magisk", &["--install-module"]),
         ("ksud", "/data/adb/ksu/bin/ksud", &["module", "install"]),
         ("apd", "/data/adb/ap/bin/apd", &["module", "install"]),
     ];
     let is_root = unsafe { libc::geteuid() } == 0;
-    for &(name, abs_path, args) in MANAGERS {
+    // The manager that owns this root goes first (a Magisk binary left over after moving to
+    // KernelSU / APatch fails without magiskd); a manager that exits non-zero falls through
+    // to the next one instead of failing the update.
+    let ksu = executable_at("/data/adb/ksu/bin/ksud").await;
+    let ap = executable_at("/data/adb/ap/bin/apd").await;
+    let mut first_err: Option<String> = None;
+    for &(name, abs_path, args) in manager_order(MANAGERS, ksu, ap).iter() {
         let prog = if command_exists(name).await {
             name.to_string()
         } else if executable_at(abs_path).await {
@@ -4025,39 +4958,74 @@ async fn install_module_zip(zip_path: &str) -> Result<String, String> {
             continue;
         };
         let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        // Bounded (stability #12): a manager that hangs (binder wait, a prompt) is killed with
+        // its whole process group and the job is marked failed instead of "installing" forever.
         let out = if is_root {
-            tokio::process::Command::new(&prog)
-                .args(&argv)
-                .arg(zip_path)
-                .output()
+            let mut c = crate::proc_run::cmd(&prog, &argv);
+            c.arg(zip_path);
+            crate::proc_run::output(c, MODULE_INSTALL_TIMEOUT)
                 .await
-                .map_err(|e| format!("spawn {}: {}", name, e))?
+                .map_err(|e| {
+                    format!(
+                        "{} {}: {}",
+                        name,
+                        if e.kind() == std::io::ErrorKind::TimedOut {
+                            "timed out"
+                        } else {
+                            "spawn"
+                        },
+                        e
+                    )
+                })?
         } else {
             // Daemon runs without root: elevate through su instead of failing.
             let cmdline = format!("{} {} \"{}\"", prog, argv.join(" "), zip_path);
-            tokio::process::Command::new("su")
-                .arg("-c")
-                .arg(&cmdline)
-                .output()
-                .await
-                .map_err(|e| format!("spawn su ({}): {}", name, e))?
+            crate::proc_run::output(
+                crate::proc_run::cmd("su", ["-c".to_string(), cmdline]),
+                MODULE_INSTALL_TIMEOUT,
+            )
+            .await
+            .map_err(|e| format!("su ({}): {}", name, e))?
         };
-        let stdout: String = String::from_utf8_lossy(&out.stdout).chars().take(500).collect();
-        let stderr: String = String::from_utf8_lossy(&out.stderr).chars().take(500).collect();
+        let stdout: String = String::from_utf8_lossy(&out.stdout)
+            .chars()
+            .take(500)
+            .collect();
+        let stderr: String = String::from_utf8_lossy(&out.stderr)
+            .chars()
+            .take(500)
+            .collect();
         if out.status.success() {
             return Ok(format!("installed via {} (daemon restarting...)", name));
         }
-        return Err(format!(
+        first_err.get_or_insert(format!(
             "{} failed: {} {}",
             name,
             stderr.trim(),
             stdout.trim()
         ));
     }
-    Err(
+    Err(first_err.unwrap_or_else(|| {
         "no module manager found (magisk/ksud/apd). Use Download ZIP and flash it from your root manager app instead"
-            .to_string(),
-    )
+            .to_string()
+    }))
+}
+
+type ManagerEntry = (&'static str, &'static str, &'static [&'static str]);
+
+/// Managers in the order to try: KernelSU's ksud first when present, else APatch's apd, then
+/// the rest in their listed order.
+fn manager_order(all: &[ManagerEntry], ksu: bool, ap: bool) -> Vec<ManagerEntry> {
+    let lead = if ksu {
+        Some("ksud")
+    } else if ap {
+        Some("apd")
+    } else {
+        None
+    };
+    let mut out: Vec<ManagerEntry> = all.iter().filter(|m| Some(m.0) == lead).copied().collect();
+    out.extend(all.iter().filter(|m| Some(m.0) != lead).copied());
+    out
 }
 
 async fn executable_at(path: &str) -> bool {
@@ -4070,12 +5038,18 @@ async fn executable_at(path: &str) -> bool {
 
 async fn command_exists(bin: &str) -> bool {
     crate::proc_run::status(
-        crate::proc_run::cmd("sh", ["-c".to_string(), format!("command -v {} >/dev/null 2>&1", bin)]),
+        crate::proc_run::cmd(
+            "sh",
+            [
+                "-c".to_string(),
+                format!("command -v {} >/dev/null 2>&1", bin),
+            ],
+        ),
         crate::proc_run::TOOL_TIMEOUT,
     )
     .await
-        .map(|s| s.success())
-        .unwrap_or(false)
+    .map(|s| s.success())
+    .unwrap_or(false)
 }
 
 fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
@@ -4087,7 +5061,10 @@ fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
         None => (rest, "/"),
     };
     let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().map_err(|_| "bad port".to_string())?),
+        Some((h, p)) => (
+            h.to_string(),
+            p.parse().map_err(|_| "bad port".to_string())?,
+        ),
         None => (authority.to_string(), 443),
     };
     Ok((host, port, path.to_string()))
@@ -4131,8 +5108,7 @@ async fn https_get<F: FnMut(u64, Option<u64>)>(
                 .await
                 .map_err(|e| format!("connect {}: {}", host, e))?;
             let connector = make_tls_connector();
-            let sni = ServerName::try_from(host.clone())
-                .map_err(|_| "invalid SNI".to_string())?;
+            let sni = ServerName::try_from(host.clone()).map_err(|_| "invalid SNI".to_string())?;
             connector
                 .connect(sni, tcp)
                 .await
@@ -4203,7 +5179,11 @@ async fn https_get<F: FnMut(u64, Option<u64>)>(
             decode_http_chunked(&body)?
         } else if let Some(cl) = head.content_len {
             if (body.len() as u64) < cl {
-                return Err(format!("download truncated: got {} of {} bytes", body.len(), cl));
+                return Err(format!(
+                    "download truncated: got {} of {} bytes",
+                    body.len(),
+                    cl
+                ));
             }
             body.truncate(cl as usize);
             body
@@ -4232,7 +5212,11 @@ async fn read_with_idle<S: tokio::io::AsyncRead + Unpin>(
         return Err(format!("download from {} took too long", host));
     }
     match tokio::time::timeout(idle.min(left), s.read(tmp)).await {
-        Err(_) => Err(format!("no data from {} for {}s", host, idle.min(left).as_secs())),
+        Err(_) => Err(format!(
+            "no data from {} for {}s",
+            host,
+            idle.min(left).as_secs()
+        )),
         Ok(Ok(n)) => Ok(n),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
         Ok(Err(e)) => Err(format!("read error: {}", e)),
@@ -4253,17 +5237,27 @@ fn parse_http_head(hdr_str: &str) -> Result<HttpHead, String> {
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse().ok())
         .ok_or_else(|| "bad status line".to_string())?;
-    let mut head = HttpHead { status, location: None, chunked: false, content_len: None };
+    let mut head = HttpHead {
+        status,
+        location: None,
+        chunked: false,
+        content_len: None,
+    };
     for line in hdr_str.lines().skip(1) {
-        let Some((k, v)) = line.split_once(':') else { continue };
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
         let k = k.trim();
         if k.eq_ignore_ascii_case("location") {
             head.location = Some(v.trim().to_string());
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
             head.chunked = v.to_ascii_lowercase().contains("chunked");
         } else if k.eq_ignore_ascii_case("content-length") {
-            head.content_len =
-                Some(v.trim().parse().map_err(|_| "bad Content-Length".to_string())?);
+            head.content_len = Some(
+                v.trim()
+                    .parse()
+                    .map_err(|_| "bad Content-Length".to_string())?,
+            );
         }
     }
     Ok(head)
@@ -4273,10 +5267,16 @@ fn resolve_redirect(current: &str, loc: &str) -> Result<String, String> {
     if loc.starts_with("http") {
         return Ok(loc.to_string());
     }
-    let idx = current.find("://").ok_or_else(|| "bad redirect location".to_string())?;
+    let idx = current
+        .find("://")
+        .ok_or_else(|| "bad redirect location".to_string())?;
     let rest = &current[idx + 3..];
     let origin_end = rest.find('/').map(|p| idx + 3 + p).unwrap_or(current.len());
-    Ok(format!("{}/{}", &current[..origin_end], loc.trim_start_matches('/')))
+    Ok(format!(
+        "{}/{}",
+        &current[..origin_end],
+        loc.trim_start_matches('/')
+    ))
 }
 
 /// Strict chunked-transfer decoder: a malformed size line, a short chunk or a
@@ -4297,9 +5297,14 @@ fn decode_http_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
         if len == 0 {
             return Ok(out);
         }
-        let end = i.checked_add(len).ok_or_else(|| "malformed chunk size".to_string())?;
+        let end = i
+            .checked_add(len)
+            .ok_or_else(|| "malformed chunk size".to_string())?;
         // `get` instead of `end + 2`: a 16-digit chunk size must not overflow (fuzz smoke suite).
-        if data.get(end..).is_none_or(|rest| !rest.starts_with(b"\r\n")) {
+        if data
+            .get(end..)
+            .is_none_or(|rest| !rest.starts_with(b"\r\n"))
+        {
             return Err("chunked body truncated".to_string());
         }
         out.extend_from_slice(&data[i..end]);
@@ -4311,17 +5316,20 @@ fn decode_http_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
 /// new crate dependency.
 fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut tail = Vec::with_capacity(128);
@@ -4332,21 +5340,38 @@ fn sha256_hex(data: &[u8]) -> String {
         tail.push(0);
     }
     tail.extend_from_slice(&bit_len.to_be_bytes());
-    for block in data[..full].as_chunks::<64>().0.iter().chain(tail.as_chunks::<64>().0.iter()) {
+    for block in data[..full]
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .chain(tail.as_chunks::<64>().0.iter())
+    {
         let mut w = [0u32; 64];
         for t in 0..16 {
-            w[t] = u32::from_be_bytes([block[4 * t], block[4 * t + 1], block[4 * t + 2], block[4 * t + 3]]);
+            w[t] = u32::from_be_bytes([
+                block[4 * t],
+                block[4 * t + 1],
+                block[4 * t + 2],
+                block[4 * t + 3],
+            ]);
         }
         for t in 16..64 {
             let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
             let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
-            w[t] = w[t - 16].wrapping_add(s0).wrapping_add(w[t - 7]).wrapping_add(s1);
+            w[t] = w[t - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[t - 7])
+                .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
         for t in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ (!e & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[t]).wrapping_add(w[t]);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[t])
+                .wrapping_add(w[t]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -4376,7 +5401,9 @@ pub(crate) mod fuzz_hooks {
     }
 
     /// `(status, location, chunked, content_length)` of a response head.
-    pub(crate) fn parse_http_head(hdr: &str) -> Result<(u16, Option<String>, bool, Option<u64>), String> {
+    pub(crate) fn parse_http_head(
+        hdr: &str,
+    ) -> Result<(u16, Option<String>, bool, Option<u64>), String> {
         super::parse_http_head(hdr).map(|h| (h.status, h.location, h.chunked, h.content_len))
     }
 
@@ -4425,7 +5452,10 @@ pub(crate) mod fuzz_hooks {
     }
 
     /// The `POST /api/config` op handling: ops are taken out of `patch` and applied to `cfg`.
-    pub(crate) fn apply_config_ops(cfg: &mut Config, patch: &mut serde_json::Value) -> Result<(), String> {
+    pub(crate) fn apply_config_ops(
+        cfg: &mut Config,
+        patch: &mut serde_json::Value,
+    ) -> Result<(), String> {
         let ops = super::take_config_ops(patch);
         super::apply_config_ops(cfg, &ops)
     }
@@ -4437,6 +5467,59 @@ pub(crate) mod fuzz_hooks {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn webui_token_is_a_meta_tag_not_a_script() {
+        let tok = "0123456789abcdef0123456789abcdef";
+        let out = inject_webui_token(
+            "<html><head><title>x</title></head><body></body></html>",
+            tok,
+        );
+        assert_eq!(
+            out,
+            "<html><head><title>x</title><meta name=\"ihateads-token\" content=\"0123456789abcdef0123456789abcdef\"></head><body></body></html>"
+        );
+        assert!(!out.contains("<script"));
+        // Only the first </head> is used; a page without one gets the tag at the end.
+        assert_eq!(
+            inject_webui_token("a</head></head>", tok)
+                .matches("ihateads-token")
+                .count(),
+            1
+        );
+        assert!(inject_webui_token("<p>x</p>", tok)
+            .ends_with("content=\"0123456789abcdef0123456789abcdef\">"));
+        // Anything but hex is dropped, so the value can never leave the attribute.
+        assert!(inject_webui_token("</head>", "ab\"><svg>").contains("content=\"ab\">"));
+    }
+
+    #[test]
+    fn v147_report_png_checked() {
+        use base64::Engine as _;
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        let ok = base64::engine::general_purpose::STANDARD.encode(png);
+        assert_eq!(decode_report_png(&ok).unwrap(), png.to_vec());
+        let gif = base64::engine::general_purpose::STANDARD.encode(b"GIF89a....");
+        assert!(decode_report_png(&gif).is_err());
+        assert!(decode_report_png("%%%").is_err());
+        assert_eq!(max_body_for("POST", "/api/report/save"), 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn v147_vpn_ipv6_leak_check() {
+        assert!(vpn_ipv6_verdict(false, false, false, true).is_none());
+        assert!(vpn_ipv6_verdict(true, true, false, true).unwrap().0);
+        assert!(vpn_ipv6_verdict(true, false, true, true).unwrap().0);
+        assert!(vpn_ipv6_verdict(true, false, false, false).unwrap().0);
+        assert!(!vpn_ipv6_verdict(true, false, false, true).unwrap().0);
+        let out = "1: lo: <LOOPBACK,UP>\n    inet6 ::1/128 scope host\n\
+3: rmnet_data0: <UP>\n    inet6 2a00:1:2::5/64 scope global dynamic\n";
+        assert!(has_global_v6_outside_tunnel(out));
+        let only_wg = "9: wg_ihateads: <POINTOPOINT>\n    inet6 fd00::2/128 scope global\n\
+4: wlan0: <UP>\n    inet6 fe80::1/64 scope link\n";
+        assert!(!has_global_v6_outside_tunnel(only_wg));
+        assert!(!has_global_v6_outside_tunnel(""));
+    }
+
     use super::*;
 
     // ---- v1.0.129: config before WireGuard ----
@@ -4455,7 +5538,7 @@ mod tests {
     #[tokio::test]
     async fn v129_toggle_saves_config_before_wireguard_runs() {
         let shared: crate::config::SharedConfig =
-            std::sync::Arc::new(tokio::sync::RwLock::new(Config::default()));
+            std::sync::Arc::new(crate::config::ConfigLock::new(Config::default()));
         let next = v129_next_proxy(&Config::default());
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let (l1, l2, sh) = (log.clone(), log.clone(), shared.clone());
@@ -4463,7 +5546,11 @@ mod tests {
             &shared,
             next,
             Some("prof-1".to_string()),
-            move |c| l1.lock().unwrap().push(format!("save {} {}", c.proxy.vpn_mode, c.proxy.enabled)),
+            move |c| {
+                l1.lock()
+                    .unwrap()
+                    .push(format!("save {} {}", c.proxy.vpn_mode, c.proxy.enabled))
+            },
             move |p| async move {
                 let saved = sh.read().await.proxy.clone();
                 l2.lock().unwrap().push(format!(
@@ -4477,7 +5564,10 @@ mod tests {
         assert_eq!(r, Ok("prof-1".to_string()));
         assert_eq!(
             *log.lock().unwrap(),
-            vec!["save include true".to_string(), "sync include sees saved include [10189]".to_string()]
+            vec![
+                "save include true".to_string(),
+                "sync include sees saved include [10189]".to_string()
+            ]
         );
         let cfg = shared.read().await;
         assert!(cfg.proxy.enabled);
@@ -4488,7 +5578,7 @@ mod tests {
     #[tokio::test]
     async fn v129_toggle_failure_keeps_settings_switched_off() {
         let shared: crate::config::SharedConfig =
-            std::sync::Arc::new(tokio::sync::RwLock::new(Config::default()));
+            std::sync::Arc::new(crate::config::ConfigLock::new(Config::default()));
         let next = v129_next_proxy(&Config::default());
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let (l1, l2) = (log.clone(), log.clone());
@@ -4496,7 +5586,11 @@ mod tests {
             &shared,
             next,
             None,
-            move |c| l1.lock().unwrap().push(format!("save {} {}", c.proxy.vpn_mode, c.proxy.enabled)),
+            move |c| {
+                l1.lock()
+                    .unwrap()
+                    .push(format!("save {} {}", c.proxy.vpn_mode, c.proxy.enabled))
+            },
             move |_p| async move {
                 l2.lock().unwrap().push("sync".to_string());
                 Err("no handshake".to_string())
@@ -4506,7 +5600,11 @@ mod tests {
         assert_eq!(r, Err("no handshake".to_string()));
         assert_eq!(
             *log.lock().unwrap(),
-            vec!["save include true".to_string(), "sync".to_string(), "save include false".to_string()]
+            vec![
+                "save include true".to_string(),
+                "sync".to_string(),
+                "save include false".to_string()
+            ]
         );
         let cfg = shared.read().await;
         assert!(!cfg.proxy.enabled);
@@ -4518,10 +5616,17 @@ mod tests {
     #[tokio::test]
     async fn v129_toggle_off_ignores_stop_errors() {
         let shared: crate::config::SharedConfig =
-            std::sync::Arc::new(tokio::sync::RwLock::new(Config::default()));
+            std::sync::Arc::new(crate::config::ConfigLock::new(Config::default()));
         let mut next = v129_next_proxy(&Config::default());
         next.enabled = false;
-        let r = persist_then_sync(&shared, next, None, |_c| {}, |_p| async { Err("x".to_string()) }).await;
+        let r = persist_then_sync(
+            &shared,
+            next,
+            None,
+            |_c| {},
+            |_p| async { Err("x".to_string()) },
+        )
+        .await;
         assert!(r.is_ok());
         assert_eq!(shared.read().await.proxy.vpn_mode, "include");
     }
@@ -4539,7 +5644,8 @@ mod tests {
         attempted.vpn_mode = "include".to_string();
         let mut saved = base.clone();
         saved.proxy = attempted.clone();
-        let shared: crate::config::SharedConfig = std::sync::Arc::new(tokio::sync::RwLock::new(saved));
+        let shared: crate::config::SharedConfig =
+            std::sync::Arc::new(crate::config::ConfigLock::new(saved));
         let now = rollback_wg_rule_fields(&shared, &prev, &attempted).await;
         assert_eq!(now.proxy.vpn_mode, "exclude");
         assert_eq!(now.proxy.vpn_include_uids, vec![10189]);
@@ -4565,16 +5671,15 @@ mod tests {
         bad[5] ^= 1;
         assert!(!release_signature_ok(data, &bad));
         assert!(!release_signature_ok(data, &sig[..63]));
-        assert!(signature_required("v1.0.109"));
-        assert!(signature_required("v1.0.109-canary.2"));
-        assert!(!signature_required("v1.0.108"));
-        assert!(!signature_required("v1.0.107"));
     }
 
     const SIG_HEX: &str = "5ba15f652eef6c294eaddbff19323bc17ef1b475b2074af5b566477c8c723b4604d39a08c8cf316ac377a9e0b92fa06e107ed7d9741b9eb5f2e12408bf4d7f06";
 
     fn hex_decode(h: &str) -> Vec<u8> {
-        (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     /// Network test (run with --ignored): downloads the real latest release ZIP,
@@ -4589,14 +5694,20 @@ mod tests {
         assert!(info.ok, "{}", info.notes);
         assert!(!info.sha256_url.is_empty() && info.asset_size > 0);
         let part = tmp.join("u.zip.part");
-        let n = download_verified_zip(&info, part.to_str().unwrap()).await.unwrap();
+        let n = download_verified_zip(&info, part.to_str().unwrap())
+            .await
+            .unwrap();
         assert_eq!(n, info.asset_size);
         let mut bad = info.clone();
         bad.asset_size += 1;
-        assert!(download_verified_zip(&bad, part.to_str().unwrap()).await.is_err());
+        assert!(download_verified_zip(&bad, part.to_str().unwrap())
+            .await
+            .is_err());
         let mut nosum = info.clone();
         nosum.sha256_url.clear();
-        assert!(download_verified_zip(&nosum, part.to_str().unwrap()).await.is_err());
+        assert!(download_verified_zip(&nosum, part.to_str().unwrap())
+            .await
+            .is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4629,20 +5740,31 @@ mod tests {
         let mk = |ip: [u8; 4], port: u16| libc::sockaddr_in {
             sin_family: libc::AF_INET as libc::sa_family_t,
             sin_port: port.to_be(),
-            sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(ip) },
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(ip),
+            },
             sin_zero: [0; 8],
         };
         let one: libc::c_int = 1;
         let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
         unsafe {
-            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one as *const _ as *const libc::c_void, 4);
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                &one as *const _ as *const libc::c_void,
+                4,
+            );
             let b = mk([127, 0, 0, 2], srv.port());
             if libc::bind(fd, &b as *const _ as *const libc::sockaddr, len) != 0 {
                 libc::close(fd);
                 return; // 127.0.0.2 not routable here
             }
             let d = mk([127, 0, 0, 1], srv.port());
-            assert_eq!(libc::connect(fd, &d as *const _ as *const libc::sockaddr, len), 0);
+            assert_eq!(
+                libc::connect(fd, &d as *const _ as *const libc::sockaddr, len),
+                0
+            );
         }
         let _c2 = unsafe { std::net::TcpStream::from_raw_fd(fd) };
         let (_s2, peer2) = listener.accept().unwrap();
@@ -4664,7 +5786,10 @@ mod tests {
             let b: std::net::SocketAddr = "127.0.0.2:15380".parse().unwrap();
             assert_eq!(proc_net_addr_hex(b), "0200007F:3C14");
             let v6: std::net::SocketAddr = "[::1]:80".parse().unwrap();
-            assert_eq!(proc_net_addr_hex(v6), "00000000000000000000000001000000:0050");
+            assert_eq!(
+                proc_net_addr_hex(v6),
+                "00000000000000000000000001000000:0050"
+            );
         }
     }
 
@@ -4676,7 +5801,10 @@ mod tests {
             "   1: 0100007F:9C40 0100007F:3C14 05 00000000:00000000 00:00000000 00000000 10123        0 201 1\n");
         let t = format!("{}{}", t,
             "   2: 0100007F:3C14 0100007F:9C40 08 00000000:00000000 00:00000000 00000000     0        0 202 1\n");
-        assert_eq!(parse_proc_net_exact_uid(&t, "0100007F:9C40", "0100007F:3C14"), Some(10123));
+        assert_eq!(
+            parse_proc_net_exact_uid(&t, "0100007F:9C40", "0100007F:3C14"),
+            Some(10123)
+        );
         assert!(!uid_may_receive_token(10123, &HashSet::new()));
     }
 
@@ -4688,9 +5816,15 @@ mod tests {
             "   0: 0100007F:3C14 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 100 1\n",
             "   1: 0100007F:3C14 0200007F:3C14 01 00000000:00000000 00:00000000 00000000     0        0 301 1\n",
             "   2: 0200007F:3C14 0100007F:3C14 01 00000000:00000000 00:00000000 00000000 10456        0 302 1\n");
-        assert_eq!(parse_proc_net_exact_uid(&t, "0200007F:3C14", "0100007F:3C14"), Some(10456));
+        assert_eq!(
+            parse_proc_net_exact_uid(&t, "0200007F:3C14", "0100007F:3C14"),
+            Some(10456)
+        );
         // Unknown tuple -> None (token withheld).
-        assert_eq!(parse_proc_net_exact_uid(&t, "0300007F:3C14", "0100007F:3C14"), None);
+        assert_eq!(
+            parse_proc_net_exact_uid(&t, "0300007F:3C14", "0100007F:3C14"),
+            None
+        );
     }
 
     #[test]
@@ -4699,11 +5833,17 @@ mod tests {
         let t = format!("{}{}{}", PROC_HDR,
             "   0: 0100007F:9C40 0100007F:3C14 05 00000000:00000000 00:00000000 00000000     0        0 0 1\n",
             "   1: 0100007F:9C40 0100007F:3C14 06 00000000:00000000 00:00000000 00000000     0        0 0 1\n");
-        assert_eq!(parse_proc_net_exact_uid(&t, "0100007F:9C40", "0100007F:3C14"), None);
+        assert_eq!(
+            parse_proc_net_exact_uid(&t, "0100007F:9C40", "0100007F:3C14"),
+            None
+        );
         let c = format!("{}{}{}", PROC_HDR,
             "   0: 0100007F:9C40 0100007F:3C14 01 00000000:00000000 00:00000000 00000000 10001        0 5 1\n",
             "   1: 0100007F:9C40 0100007F:3C14 01 00000000:00000000 00:00000000 00000000     0        0 6 1\n");
-        assert_eq!(parse_proc_net_exact_uid(&c, "0100007F:9C40", "0100007F:3C14"), None);
+        assert_eq!(
+            parse_proc_net_exact_uid(&c, "0100007F:9C40", "0100007F:3C14"),
+            None
+        );
     }
 
     #[test]
@@ -4730,6 +5870,19 @@ mod tests {
         assert!(query_token_route("GET", "/api/app-icon"));
         assert!(!query_token_route("POST", "/api/toggle"));
         assert!(!query_token_route("GET", "/api/config"));
+        let k = format!("pkg=com.x&iv=2&k={}", icon_key());
+        assert_eq!(icon_key().len(), 32);
+        assert!(icon_key_ok("GET", "/api/app-icon", Some(&k)));
+        assert!(!icon_key_ok("GET", "/api/apps", Some(&k)));
+        assert!(!icon_key_ok("GET", "/api/config", Some(&k)));
+        assert!(!icon_key_ok("POST", "/api/app-icon", Some(&k)));
+        assert!(!icon_key_ok("GET", "/api/app-icon", Some("pkg=com.x&k=")));
+        assert!(!icon_key_ok(
+            "GET",
+            "/api/app-icon",
+            Some("pkg=com.x&k=00000000000000000000000000000000")
+        ));
+        assert!(!icon_key_ok("GET", "/api/app-icon", None));
         assert_eq!(max_body_for("POST", "/api/config"), MAX_REQUEST_BYTES);
         assert_eq!(max_body_for("POST", "/api/toggle"), MAX_SMALL_BODY_BYTES);
     }
@@ -4764,8 +5917,14 @@ mod tests {
 
     #[test]
     fn fix_chunked_decoder_is_strict() {
-        assert_eq!(decode_http_chunked(b"4\r\nPK\x03\x04\r\n0\r\n\r\n").unwrap(), b"PK\x03\x04");
-        assert_eq!(decode_http_chunked(b"2;x=y\r\nab\r\n1\r\nc\r\n0\r\n\r\n").unwrap(), b"abc");
+        assert_eq!(
+            decode_http_chunked(b"4\r\nPK\x03\x04\r\n0\r\n\r\n").unwrap(),
+            b"PK\x03\x04"
+        );
+        assert_eq!(
+            decode_http_chunked(b"2;x=y\r\nab\r\n1\r\nc\r\n0\r\n\r\n").unwrap(),
+            b"abc"
+        );
         // Truncated: no terminating chunk / short chunk / garbage size.
         assert!(decode_http_chunked(b"4\r\nPK\x03\x04\r\n").is_err());
         assert!(decode_http_chunked(b"10\r\nPK\x03\x04\r\n0\r\n\r\n").is_err());
@@ -4775,8 +5934,14 @@ mod tests {
 
     #[test]
     fn fix_sha256_known_vectors() {
-        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
         assert_eq!(
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
@@ -4831,6 +5996,14 @@ mod tests {
         client.send_to(b"wake", dir.join("srv")).await.unwrap();
         let r = server.recv_from(&mut buf).await;
         assert!(!answer_ping(&server, &buf, r).await, "wake is not a ping");
+        client.send_to(b"dnsq", dir.join("srv")).await.unwrap();
+        let r = server.recv_from(&mut buf).await;
+        assert!(
+            answer_ping(&server, &buf, r).await,
+            "dnsq is a probe, not a wake"
+        );
+        let n = client.recv(&mut got).await.unwrap();
+        assert_eq!(&got[..n], b"ok");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4853,13 +6026,17 @@ mod tests {
 
     #[test]
     fn fix_http_head_parsing() {
-        let h = parse_http_head("HTTP/1.1 302 Found\r\nLocation: https://x/y\r\nContent-Length: 0").unwrap();
+        let h = parse_http_head("HTTP/1.1 302 Found\r\nLocation: https://x/y\r\nContent-Length: 0")
+            .unwrap();
         assert_eq!(h.status, 302);
         assert_eq!(h.location.as_deref(), Some("https://x/y"));
         let h = parse_http_head("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked").unwrap();
         assert!(h.chunked);
         assert!(parse_http_head("HTTP/1.1 200 OK\r\nContent-Length: nope").is_err());
-        assert_eq!(resolve_redirect("https://a.b/c/d", "/e").unwrap(), "https://a.b/e");
+        assert_eq!(
+            resolve_redirect("https://a.b/c/d", "/e").unwrap(),
+            "https://a.b/e"
+        );
     }
 
     #[test]
@@ -4874,12 +6051,21 @@ mod tests {
     fn fix_stale_update_status_reconciled() {
         let job = json!({"state":"installing","target_version":"v1.0.103","downloaded":0,"total":0,"message":""});
         assert_eq!(reconcile_update_status(&job, "1.0.103", 5)["state"], "done");
-        assert_eq!(reconcile_update_status(&job, "v1.0.102", 5)["state"], "failed");
+        assert_eq!(
+            reconcile_update_status(&job, "v1.0.102", 5)["state"],
+            "failed"
+        );
         let dl = json!({"state":"downloading","target_version":"v1.0.103"});
         assert_eq!(reconcile_update_status(&dl, "v1.0.102", 5)["state"], "idle");
         let done = json!({"state":"done","target_version":"v1.0.103"});
-        assert_eq!(reconcile_update_status(&done, "v1.0.103", 5)["state"], "done");
-        assert_eq!(reconcile_update_status(&done, "v1.0.103", 4000)["state"], "idle");
+        assert_eq!(
+            reconcile_update_status(&done, "v1.0.103", 5)["state"],
+            "done"
+        );
+        assert_eq!(
+            reconcile_update_status(&done, "v1.0.103", 4000)["state"],
+            "idle"
+        );
     }
 
     #[test]
@@ -4891,8 +6077,12 @@ mod tests {
         };
         let n0 = cfg.filter_lists.len();
         cfg.filter_lists.push(crate::config::FilterList {
-            name: "A".into(), url: "https://a.example/list.txt".into(), enabled: true,
-            category: "custom".into(), last_updated: 7, rule_count: 42,
+            name: "A".into(),
+            url: "https://a.example/list.txt".into(),
+            enabled: true,
+            category: "custom".into(),
+            last_updated: 7,
+            rule_count: 42,
         });
         let mut patch = json!({
             "custom_block_add": ["new.example"],
@@ -4905,9 +6095,16 @@ mod tests {
         assert_eq!(ops.len(), 4);
         assert!(patch.get("custom_block_add").is_none() && patch.get("enabled").is_some());
         apply_config_ops(&mut cfg, &ops).unwrap();
-        assert_eq!(cfg.custom_block, vec!["picker.example##.ad".to_string(), "new.example".to_string()]);
+        assert_eq!(
+            cfg.custom_block,
+            vec!["picker.example##.ad".to_string(), "new.example".to_string()]
+        );
         assert_eq!(cfg.custom_allow, vec!["ok.example".to_string()]);
-        let a = cfg.filter_lists.iter().find(|l| l.url == "https://a.example/list.txt").unwrap();
+        let a = cfg
+            .filter_lists
+            .iter()
+            .find(|l| l.url == "https://a.example/list.txt")
+            .unwrap();
         assert!(!a.enabled);
         assert_eq!(a.rule_count, 42); // download results kept
         let mut p2 = json!({"filter_list_remove": "https://a.example/list.txt",
@@ -4915,9 +6112,129 @@ mod tests {
         let ops2 = take_config_ops(&mut p2);
         apply_config_ops(&mut cfg, &ops2).unwrap();
         assert_eq!(cfg.filter_lists.len(), n0 + 1);
-        assert!(cfg.filter_lists.iter().any(|l| l.url == "https://b.example/l.txt" && l.enabled));
+        assert!(cfg
+            .filter_lists
+            .iter()
+            .any(|l| l.url == "https://b.example/l.txt" && l.enabled));
         let mut bad = json!({"filter_list_set": {"url": "https://nope", "enabled": true}});
         assert!(apply_config_ops(&mut cfg, &take_config_ops(&mut bad)).is_err());
+    }
+
+    #[test]
+    fn userscript_ops_touch_only_their_script() {
+        let mut cfg = Config {
+            userscripts: vec![
+                crate::config::UserScript {
+                    id: "a".into(),
+                    name: "A".into(),
+                    ..Default::default()
+                },
+                crate::config::UserScript {
+                    id: "b".into(),
+                    name: "B".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut p = json!({"userscript_set": [{"id": "a", "name": "A2", "enabled": true},
+            {"id": "c", "name": "C"}], "userscript_remove": ["b"]});
+        apply_config_ops(&mut cfg, &take_config_ops(&mut p)).unwrap();
+        let names: Vec<_> = cfg
+            .userscripts
+            .iter()
+            .map(|u| (u.id.as_str(), u.name.as_str(), u.enabled))
+            .collect();
+        assert_eq!(names, vec![("a", "A2", true), ("c", "C", false)]);
+        let mut bad = json!({"userscript_set": [{"name": "no id"}]});
+        assert!(apply_config_ops(&mut cfg, &take_config_ops(&mut bad)).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn api_write_gives_up_on_a_stalled_reader() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (srv, _) = l.accept().await.unwrap();
+        let mut st = ApiStream {
+            inner: srv,
+            cors_origin: None,
+        };
+        let body = vec![b'x'; 64 << 20];
+        let e = write_raw(&mut st, 200, "text/plain", &body)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn canary_pick_prefers_newest_of_equal_versions() {
+        let list = vec![
+            json!({"tag_name": "v1.0.5", "published_at": "2026-12-20T10:00:00Z", "id": 3}),
+            json!({"tag_name": "v1.0.6", "published_at": "2026-12-21T10:00:00Z", "id": 2}),
+            json!({"tag_name": "v1.0.6", "published_at": "2026-12-19T10:00:00Z", "id": 1}),
+            json!({"tag_name": "v1.0.9", "draft": true, "id": 0}),
+        ];
+        assert_eq!(pick_canary_release(&list).unwrap()["id"], 2);
+        assert!(pick_canary_release(&[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn bench_reader_caps_body_and_survives_huge_length() {
+        let mut huge: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\nabc";
+        assert!(read_http1_response(&mut huge).await.unwrap());
+        // A long body stops being read at 64 KiB.
+        let mut long = b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n".to_vec();
+        long.extend(std::iter::repeat_n(b'x', 200_000));
+        let mut r: &[u8] = &long;
+        assert!(read_http1_response(&mut r).await.unwrap());
+        assert!(r.len() > 100_000, "the rest of the body is left unread");
+    }
+
+    #[test]
+    fn config_post_error_leaves_live_config_untouched() {
+        let live = Config::default();
+        let mut val = json!({"query_logging_enabled": !live.query_logging_enabled,
+            "excluded_add": 10200, "userscript_set": [{"name": "no id"}]});
+        let ops = take_config_ops(&mut val);
+        let mut next = live.clone();
+        assert!(apply_config_post(&mut next, &val, &ops).is_err());
+        // The copy got the merge and the first op; the live config (what is kept) did not.
+        assert_ne!(next.query_logging_enabled, live.query_logging_enabled);
+        assert!(!live.excluded_uids.contains(&10200));
+        let mut val = json!({"https_uids": [10100]});
+        let ops = take_config_ops(&mut val);
+        let mut next = live.clone();
+        apply_config_post(&mut next, &val, &ops).unwrap();
+        assert!(next.https_uids_customized && next.https_uids == vec![10100]);
+    }
+
+    #[test]
+    fn firewall_set_keeps_roaming_lan_and_schedule() {
+        let mut cfg = Config::default();
+        let mut p = json!({"firewall_set": {"uid": 10300, "block_roaming": true, "block_lan": true,
+            "sched_days": 255, "sched_start": 540, "sched_end": 9999}});
+        apply_config_ops(&mut cfg, &take_config_ops(&mut p)).unwrap();
+        let r = cfg.firewall_rules.iter().find(|r| r.uid == 10300).unwrap();
+        assert!(r.block_roaming && r.block_lan && !r.block_wifi && !r.block_mobile);
+        assert_eq!((r.sched_days, r.sched_start, r.sched_end), (127, 540, 1439));
+        assert!(r.blocks_any());
+        // Old configs and rules without the new fields stay compact and load as before.
+        let plain = crate::config::FirewallRule {
+            uid: 10400,
+            block_wifi: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"uid":10400,"block_wifi":true,"block_mobile":false}"#
+        );
+        let old: crate::config::FirewallRule =
+            serde_json::from_str(r#"{"uid":10400,"block_mobile":true}"#).unwrap();
+        assert!(old.block_mobile && old.sched_days == 0 && !old.block_lan);
+        // A schedule alone blocks nothing: the rule is dropped.
+        let mut p = json!({"firewall_set": {"uid": 10300, "sched_days": 31}});
+        apply_config_ops(&mut cfg, &take_config_ops(&mut p)).unwrap();
+        assert!(!cfg.firewall_rules.iter().any(|r| r.uid == 10300));
     }
 
     #[test]
@@ -4931,9 +6248,19 @@ mod tests {
         let ops = take_config_ops(&mut p);
         assert_eq!(ops.len(), 3);
         apply_config_ops(&mut cfg, &ops).unwrap();
-        assert_eq!(cfg.app_rules, vec![crate::config::AppRule { uid: 10123, domain: "ads.example.com".into(), action: "block".into() }]);
+        assert_eq!(
+            cfg.app_rules,
+            vec![crate::config::AppRule {
+                uid: 10123,
+                domain: "ads.example.com".into(),
+                action: "block".into()
+            }]
+        );
         assert!(cfg.excluded_uids.contains(&10200));
-        assert!(cfg.firewall_rules.iter().any(|r| r.uid == 10300 && r.block_wifi && !r.block_mobile));
+        assert!(cfg
+            .firewall_rules
+            .iter()
+            .any(|r| r.uid == 10300 && r.block_wifi && !r.block_mobile));
         // same app + domain: replaced, not duplicated
         let mut p = json!({"app_rule_add": {"uid": 10123, "domain": "ads.example.com", "action": "allow"}, "excluded_add": 10200});
         apply_config_ops(&mut cfg, &take_config_ops(&mut p)).unwrap();
@@ -4946,14 +6273,22 @@ mod tests {
         assert!(cfg.app_rules.is_empty() && !cfg.excluded_uids.contains(&10200));
         assert!(!cfg.firewall_rules.iter().any(|r| r.uid == 10300));
         // bad input refused
-        for bad in [json!({"app_rule_add": {"uid": 10123, "domain": "a b", "action": "block"}}),
-                    json!({"app_rule_add": {"uid": 10123, "domain": "x.example", "action": "maybe"}}),
-                    json!({"app_rule_add": {"domain": "x.example"}})] {
+        for bad in [
+            json!({"app_rule_add": {"uid": 10123, "domain": "a b", "action": "block"}}),
+            json!({"app_rule_add": {"uid": 10123, "domain": "x.example", "action": "maybe"}}),
+            json!({"app_rule_add": {"domain": "x.example"}}),
+        ] {
             let mut b = bad;
             assert!(apply_config_ops(&mut cfg, &take_config_ops(&mut b)).is_err());
         }
-        assert_eq!(custom_rule_domain("||Ads.Example.com^").as_deref(), Some("ads.example.com"));
-        assert_eq!(custom_rule_domain("@@||ok.example^").as_deref(), Some("ok.example"));
+        assert_eq!(
+            custom_rule_domain("||Ads.Example.com^").as_deref(),
+            Some("ads.example.com")
+        );
+        assert_eq!(
+            custom_rule_domain("@@||ok.example^").as_deref(),
+            Some("ok.example")
+        );
         assert_eq!(custom_rule_domain("example.com##.ad"), None);
         assert_eq!(url_decode("a%2Eb.c%zz%"), "a.b.c%zz%");
         assert_eq!(url_decode("%E4%B8%AD"), "中");
@@ -4977,11 +6312,20 @@ mod tests {
         assert!(!is_newer_version("v1.0.92", "v1.0.92-canary.3"));
         assert!(!is_newer_version("v1.0.92-canary.2", "v1.0.92-canary.2"));
         // Release channel: a canary device is offered stable even if lower.
-        assert_eq!(update_offer("v1.0.93-canary.7", "v1.0.92", false), (true, true));
-        assert_eq!(update_offer("v1.0.93-canary.7", "v1.0.93", false), (true, false));
+        assert_eq!(
+            update_offer("v1.0.93-canary.7", "v1.0.92", false),
+            (true, true)
+        );
+        assert_eq!(
+            update_offer("v1.0.93-canary.7", "v1.0.93", false),
+            (true, false)
+        );
         assert_eq!(update_offer("v1.0.92", "v1.0.92", false), (false, false));
         // Canary channel keeps normal ordering.
-        assert_eq!(update_offer("v1.0.93-canary.7", "v1.0.92", true), (false, false));
+        assert_eq!(
+            update_offer("v1.0.93-canary.7", "v1.0.92", true),
+            (false, false)
+        );
         assert!(is_newer_version("v1.0.92-canary.10", "v1.0.93-canary.1"));
     }
 
@@ -5066,7 +6410,7 @@ mod tests {
         pkt[2] = 0x81;
         pkt[3] = 0x80;
         pkt[7] = 1; // ANCOUNT=1
-        // Name pointer to offset 12
+                    // Name pointer to offset 12
         pkt.extend_from_slice(&[0xC0, 0x0C]);
         pkt.extend_from_slice(&16u16.to_be_bytes()); // TXT
         pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
@@ -5112,6 +6456,168 @@ mod tests {
         set_job("idle", 0, 0, "", "");
         assert!(try_begin_update_check());
         set_job("idle", 0, 0, "", "");
+    }
+
+    #[test]
+    fn update_zip_must_match_tag_and_be_newer() {
+        let prop = b"id=ihateads\nversion=v1.0.151\nversionCode=251\n";
+        let zip = mock_stored_zip(&[("META-INF/x", b"y"), ("module.prop", prop)]);
+        let got = zip_module_prop(&zip).unwrap();
+        assert!(check_update_identity(&got, "v1.0.151", Some(250), None, false).is_ok());
+        assert!(check_update_identity(&got, "1.0.151", None, None, false).is_ok());
+        // Replayed under another tag.
+        assert!(check_update_identity(&got, "v1.0.152", Some(250), None, false).is_err());
+        // Not newer than installed.
+        assert!(check_update_identity(&got, "v1.0.151", Some(251), None, false).is_err());
+        assert!(check_update_identity(&got, "v1.0.151", Some(300), None, false).is_err());
+        // Channel switch back to stable may go to a lower code, never to a canary.
+        assert!(check_update_identity(&got, "v1.0.151", Some(252), None, true).is_ok());
+        let canary = "version=v1.0.151-canary.2\nversionCode=250\n";
+        assert!(check_update_identity(canary, "v1.0.151-canary.2", Some(251), None, true).is_err());
+        assert!(check_update_identity(canary, "v1.0.151-canary.2", Some(249), None, false).is_ok());
+        // Missing / bad fields.
+        assert!(
+            check_update_identity("versionCode=300\n", "v1.0.151", Some(1), None, false).is_err()
+        );
+        assert!(check_update_identity(
+            "version=v1.0.151\nversionCode=abc\n",
+            "v1.0.151",
+            Some(1),
+            None,
+            false
+        )
+        .is_err());
+        assert!(zip_module_prop(&mock_stored_zip(&[("sub/module.prop", prop)])).is_none());
+        assert!(zip_module_prop(b"PK").is_none());
+        assert!(zip_module_prop(&zip[..zip.len() - 3]).is_none());
+    }
+
+    #[test]
+    fn active_root_manager_is_tried_first() {
+        const M: &[ManagerEntry] = &[("magisk", "a", &[]), ("ksud", "b", &[]), ("apd", "c", &[])];
+        let names = |v: Vec<ManagerEntry>| v.iter().map(|m| m.0).collect::<Vec<_>>();
+        assert_eq!(
+            names(manager_order(M, true, false)),
+            ["ksud", "magisk", "apd"]
+        );
+        assert_eq!(
+            names(manager_order(M, false, true)),
+            ["apd", "magisk", "ksud"]
+        );
+        assert_eq!(
+            names(manager_order(M, true, true)),
+            ["ksud", "magisk", "apd"]
+        );
+        assert_eq!(
+            names(manager_order(M, false, false)),
+            ["magisk", "ksud", "apd"]
+        );
+    }
+
+    #[test]
+    fn markers_cleared_only_when_live_module_is_the_new_version() {
+        assert!(live_module_is(
+            "id=ihateads\nversion=v1.0.152\nversionCode=252\n",
+            "v1.0.152"
+        ));
+        assert!(live_module_is(
+            "version=v1.0.152-canary.1\n",
+            "1.0.152-canary.1"
+        ));
+        assert!(!live_module_is("version=v1.0.151\n", "v1.0.152"));
+        assert!(!live_module_is("", "v1.0.152"));
+        assert!(!live_module_is("version=\n", "v"));
+    }
+
+    #[test]
+    fn canary_updates_with_shared_version_code_are_accepted() {
+        // Real pairs: every canary ships the code of the previous stable.
+        let c2 = "version=v1.0.151-canary.2\nversionCode=250\n";
+        assert!(check_update_identity(
+            c2,
+            "v1.0.151-canary.2",
+            Some(250),
+            Some("v1.0.151-canary.1"),
+            false
+        )
+        .is_ok());
+        let n1 = "version=v1.0.152-canary.1\nversionCode=251\n";
+        assert!(
+            check_update_identity(n1, "v1.0.152-canary.1", Some(251), Some("v1.0.151"), false)
+                .is_ok()
+        );
+        let n2 = "version=v1.0.152-canary.2\nversionCode=251\n";
+        assert!(check_update_identity(
+            n2,
+            "v1.0.152-canary.2",
+            Some(251),
+            Some("v1.0.152-canary.1"),
+            false
+        )
+        .is_ok());
+        let st = "version=v1.0.151\nversionCode=251\n";
+        assert!(
+            check_update_identity(st, "v1.0.151", Some(250), Some("v1.0.151-canary.2"), false)
+                .is_ok()
+        );
+        // Same code but not a newer version: reinstall, replay of an older canary, or unknown installed version.
+        assert!(check_update_identity(
+            c2,
+            "v1.0.151-canary.2",
+            Some(250),
+            Some("v1.0.151-canary.2"),
+            false
+        )
+        .is_err());
+        let c1 = "version=v1.0.151-canary.1\nversionCode=250\n";
+        assert!(check_update_identity(
+            c1,
+            "v1.0.151-canary.1",
+            Some(250),
+            Some("v1.0.151-canary.2"),
+            false
+        )
+        .is_err());
+        assert!(
+            check_update_identity(n1, "v1.0.152-canary.1", Some(251), Some("v1.0.152"), false)
+                .is_err()
+        );
+        assert!(check_update_identity(c2, "v1.0.151-canary.2", Some(250), None, false).is_err());
+        assert!(
+            check_update_identity(c2, "v1.0.151-canary.2", Some(250), Some(""), false).is_err()
+        );
+        // A channel switch goes back at most one code (the stable line next to the canary).
+        assert!(
+            check_update_identity(st, "v1.0.151", Some(252), Some("v1.0.153-canary.1"), true)
+                .is_ok()
+        );
+        assert!(
+            check_update_identity(st, "v1.0.151", Some(255), Some("v1.0.156-canary.1"), true)
+                .is_err()
+        );
+        // A newer version never makes a lower code acceptable.
+        assert!(
+            check_update_identity(n1, "v1.0.152-canary.1", Some(252), Some("v1.0.151"), false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn update_zip_reads_deflated_module_prop() {
+        use std::io::Write;
+        let prop = b"version=v2.0.0\nversionCode=300\n";
+        let mut enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(prop).unwrap();
+        let comp = enc.finish().unwrap();
+        let mut zip = mock_stored_zip(&[("module.prop", &comp)]);
+        // Patch method (8) and uncompressed size in the local and central headers.
+        zip[8] = 8;
+        zip[22..26].copy_from_slice(&(prop.len() as u32).to_le_bytes());
+        let cd = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        zip[cd + 10] = 8;
+        zip[cd + 24..cd + 28].copy_from_slice(&(prop.len() as u32).to_le_bytes());
+        assert_eq!(zip_module_prop(&zip).unwrap().as_bytes(), prop);
     }
 
     fn mock_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -5160,9 +6666,16 @@ mod tests {
     #[test]
     fn issue25_apk_scan_never_guesses_and_prefers_full_icon_over_layers() {
         // Layers: foreground ranks below every real launcher icon, monochrome/background never.
-        let full = score_icon_entry("res/mipmap-mdpi/ic_launcher.png").unwrap().0;
-        let fg = score_icon_entry("res/mipmap-xxxhdpi/ic_launcher_foreground.png").unwrap().0;
-        assert!(fg < full, "foreground {fg} must rank below ic_launcher {full}");
+        let full = score_icon_entry("res/mipmap-mdpi/ic_launcher.png")
+            .unwrap()
+            .0;
+        let fg = score_icon_entry("res/mipmap-xxxhdpi/ic_launcher_foreground.png")
+            .unwrap()
+            .0;
+        assert!(
+            fg < full,
+            "foreground {fg} must rank below ic_launcher {full}"
+        );
         assert!(score_icon_entry("res/mipmap-xxxhdpi/ic_launcher_monochrome.png").is_none());
         assert!(score_icon_entry("res/mipmap-xxxhdpi/ic_launcher_background.png").is_none());
         // Obfuscated names are not guessed.
@@ -5190,7 +6703,14 @@ mod tests {
         big.extend_from_slice(&96u32.to_be_bytes());
         big.extend_from_slice(&96u32.to_be_bytes());
         big.resize(4096, 0);
-        std::fs::write(&tmp, mock_stored_zip(&[("res/a3.png", big.as_slice()), ("res/eC.png", big.as_slice())])).unwrap();
+        std::fs::write(
+            &tmp,
+            mock_stored_zip(&[
+                ("res/a3.png", big.as_slice()),
+                ("res/eC.png", big.as_slice()),
+            ]),
+        )
+        .unwrap();
         assert!(extract_apk_icon(&tmp).is_none());
         let _ = std::fs::remove_file(&tmp);
     }

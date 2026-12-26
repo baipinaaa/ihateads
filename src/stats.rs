@@ -70,8 +70,9 @@ pub fn registrable_domain(domain: &str) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryLog {
     pub timestamp: u64,
-    /// "dns", "https", or "sni" (a connection reset by the SNI check)
-    pub kind: String,
+    /// "dns", "https", or "sni" (a connection reset by the SNI check); static, so a log
+    /// entry allocates no string for it.
+    pub kind: std::borrow::Cow<'static, str>,
     pub domain: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -129,6 +130,32 @@ pub struct HourBucket {
 }
 
 const HOURLY_BUCKETS: usize = 24;
+
+/// Add one hour's packed counts (`total | blocked << 32`) to the chart history: merged into
+/// the newest bucket when it is the same hour (a bucket loaded from disk), else appended.
+fn push_hour(h: &mut VecDeque<HourBucket>, hour: u64, packed: u64) {
+    let total = packed & 0xffff_ffff;
+    let blocked = packed >> 32;
+    if total == 0 && blocked == 0 {
+        return;
+    }
+    match h.back_mut() {
+        Some(b) if b.hour == hour => {
+            b.total += total;
+            b.blocked += blocked;
+        }
+        _ => {
+            h.push_back(HourBucket {
+                hour,
+                total,
+                blocked,
+            });
+            while h.len() > HOURLY_BUCKETS {
+                h.pop_front();
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatsSnapshot {
@@ -193,6 +220,41 @@ pub fn stats_file() -> std::path::PathBuf {
     crate::config::data_dir().join("stats.json")
 }
 
+/// The small counters file kept next to the full stats file (`stats.json` ->
+/// `stats.counters.json`). It is rewritten often; the full file only every few minutes.
+pub fn counters_file_for(path: &std::path::Path) -> std::path::PathBuf {
+    path.with_extension("counters.json")
+}
+
+/// The part of the stats that is cheap to write: totals and the 24 h chart.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct StatsCounters {
+    pub dns_total: u64,
+    pub dns_blocked: u64,
+    pub dns_cached: u64,
+    pub https_total: u64,
+    pub https_blocked: u64,
+    #[serde(default)]
+    pub hourly: Vec<HourBucket>,
+    #[serde(default)]
+    pub stats_since: u64,
+    pub saved_at: u64,
+}
+
+/// Write `bytes` to `path` through a unique temp file and a rename.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 pub struct Stats {
     pub dns_total: AtomicU64,
     pub dns_blocked: AtomicU64,
@@ -203,13 +265,25 @@ pub struct Stats {
     /// (since daemon start; review DNS #3). Shown in the stats snapshot.
     pub dns_plain_fallbacks: AtomicU64,
     dirty: AtomicBool,
+    /// Set by resets, retention and log clearing: the full file is written at the next
+    /// tick instead of waiting for the slow full-save period.
+    full_save_soon: AtomicBool,
+    /// Fingerprint of the counters last written to the counters file.
+    counters_saved_key: AtomicU64,
     logging_enabled: AtomicBool,
     started_at: Instant,
     logs: Mutex<VecDeque<QueryLog>>,
     blocked_domains: Mutex<HashMap<String, u64>>,
     app_stats: Mutex<HashMap<u32, (u64, u64)>>,
     country_stats: Mutex<HashMap<String, u64>>,
+    /// Closed hours of the 24 h chart (and, after a load, possibly the current one).
     hourly: Mutex<VecDeque<HourBucket>>,
+    /// Hour (`unix / 3600`) that `hourly_cur` counts; 0 = none yet. The hot path only reads
+    /// it and does one `fetch_add`; the mutex is taken once per hour to roll the bucket over.
+    hourly_cur_hour: AtomicU64,
+    /// Current hour's counts packed as `total | blocked << 32`, so one atomic add keeps
+    /// both in step (2^32 queries in one hour cannot happen).
+    hourly_cur: AtomicU64,
     app_domains: Mutex<HashMap<u32, HashMap<String, AppDomainStat>>>,
     stats_since: AtomicU64,
 }
@@ -224,13 +298,17 @@ impl Stats {
             https_blocked: AtomicU64::new(0),
             dns_plain_fallbacks: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
+            full_save_soon: AtomicBool::new(false),
+            counters_saved_key: AtomicU64::new(u64::MAX),
             logging_enabled: AtomicBool::new(true),
             started_at: Instant::now(),
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
             blocked_domains: Mutex::new(HashMap::new()),
             app_stats: Mutex::new(HashMap::new()),
             country_stats: Mutex::new(HashMap::new()),
-            hourly: Mutex::new(VecDeque::with_capacity(HOURLY_BUCKETS)),
+            hourly: Mutex::new(VecDeque::with_capacity(HOURLY_BUCKETS + 1)),
+            hourly_cur_hour: AtomicU64::new(0),
+            hourly_cur: AtomicU64::new(0),
             app_domains: Mutex::new(HashMap::new()),
             stats_since: AtomicU64::new(unix_now()),
         })
@@ -239,6 +317,7 @@ impl Stats {
     /// Load persisted counters/domain counts/logs so stats survive updates and restarts.
     pub fn load_from_file(path: &std::path::Path) -> Arc<Self> {
         let s = Self::new();
+        let mut full_saved_at = 0u64;
         if let Ok(raw) = std::fs::read_to_string(path) {
             if let Ok(p) = serde_json::from_str::<StatsPersist>(&raw) {
                 s.dns_total.store(p.dns_total, Ordering::Relaxed);
@@ -284,15 +363,83 @@ impl Stats {
                 if p.stats_since > 0 {
                     s.stats_since.store(p.stats_since, Ordering::Relaxed);
                 }
-                if let Ok(mut h) = s.hourly.lock() {
-                    let mut v = p.hourly;
-                    let keep = v.len().saturating_sub(HOURLY_BUCKETS);
-                    v.drain(..keep);
-                    *h = v.into();
+                s.set_hourly(p.hourly);
+                full_saved_at = p.saved_at;
+            }
+        }
+        // Newer totals from the counters file (written more often than the full file).
+        if let Ok(raw) = std::fs::read_to_string(counters_file_for(path)) {
+            if let Ok(c) = serde_json::from_str::<StatsCounters>(&raw) {
+                if c.saved_at > full_saved_at {
+                    s.apply_counters(c);
                 }
             }
         }
+        s.counters_saved_key
+            .store(s.counters_key(), Ordering::Relaxed);
         s
+    }
+
+    fn apply_counters(&self, c: StatsCounters) {
+        self.dns_total.store(c.dns_total, Ordering::Relaxed);
+        self.dns_blocked.store(c.dns_blocked, Ordering::Relaxed);
+        self.dns_cached.store(c.dns_cached, Ordering::Relaxed);
+        self.https_total.store(c.https_total, Ordering::Relaxed);
+        self.https_blocked.store(c.https_blocked, Ordering::Relaxed);
+        self.set_hourly(c.hourly);
+        if c.stats_since > 0 {
+            self.stats_since.store(c.stats_since, Ordering::Relaxed);
+        }
+    }
+
+    fn counters_snapshot(&self, saved_at: u64) -> StatsCounters {
+        StatsCounters {
+            dns_total: self.dns_total.load(Ordering::Relaxed),
+            dns_blocked: self.dns_blocked.load(Ordering::Relaxed),
+            dns_cached: self.dns_cached.load(Ordering::Relaxed),
+            https_total: self.https_total.load(Ordering::Relaxed),
+            https_blocked: self.https_blocked.load(Ordering::Relaxed),
+            hourly: self.hourly_buckets(),
+            stats_since: self.stats_since.load(Ordering::Relaxed),
+            saved_at,
+        }
+    }
+
+    /// Changes whenever a counter or the period start changes.
+    fn counters_key(&self) -> u64 {
+        let mut k: u64 = 0xcbf2_9ce4_8422_2325;
+        for v in [
+            self.dns_total.load(Ordering::Relaxed),
+            self.dns_blocked.load(Ordering::Relaxed),
+            self.dns_cached.load(Ordering::Relaxed),
+            self.https_total.load(Ordering::Relaxed),
+            self.https_blocked.load(Ordering::Relaxed),
+            self.stats_since.load(Ordering::Relaxed),
+        ] {
+            k = (k ^ v).wrapping_mul(0x0100_0000_01b3);
+        }
+        k
+    }
+
+    /// Write the small counters file when the counters changed since the last write.
+    /// Returns true when it was written.
+    pub fn save_counters_if_changed(&self, path: &std::path::Path) -> bool {
+        let key = self.counters_key();
+        if key == self.counters_saved_key.load(Ordering::Relaxed) {
+            return false;
+        }
+        let snap = self.counters_snapshot(unix_now());
+        if let Ok(bytes) = serde_json::to_vec(&snap) {
+            write_atomic(&counters_file_for(path), &bytes);
+            self.counters_saved_key.store(key, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// True when a reset / retention / log clear wants the full file written now.
+    pub fn take_full_save_soon(&self) -> bool {
+        self.full_save_soon.swap(false, Ordering::Relaxed)
     }
 
     /// Write stats to disk only when new queries/logs were recorded since the last flush.
@@ -307,9 +454,10 @@ impl Stats {
     /// Atomically write current stats to disk (serialized + unique tmp file + rename).
     pub fn save_to_file(&self, path: &std::path::Path) {
         static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
         let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_at = unix_now();
+        let counters_key = self.counters_key();
         let persist = StatsPersist {
             dns_total: self.dns_total.load(Ordering::Relaxed),
             dns_blocked: self.dns_blocked.load(Ordering::Relaxed),
@@ -321,11 +469,7 @@ impl Stats {
                 .lock()
                 .map(|m| m.clone())
                 .unwrap_or_default(),
-            app_stats: self
-                .app_stats
-                .lock()
-                .map(|m| m.clone())
-                .unwrap_or_default(),
+            app_stats: self.app_stats.lock().map(|m| m.clone()).unwrap_or_default(),
             country_stats: self
                 .country_stats
                 .lock()
@@ -336,29 +480,23 @@ impl Stats {
                 .lock()
                 .map(|l| l.iter().cloned().collect())
                 .unwrap_or_default(),
-            hourly: self
-                .hourly
-                .lock()
-                .map(|h| h.iter().copied().collect())
-                .unwrap_or_default(),
+            hourly: self.hourly_buckets(),
             app_domains: self
                 .app_domains
                 .lock()
                 .map(|m| m.clone())
                 .unwrap_or_default(),
             stats_since: self.stats_since.load(Ordering::Relaxed),
-            saved_at: unix_now(),
+            saved_at,
         };
         if let Ok(bytes) = serde_json::to_vec(&persist) {
-            let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-            if std::fs::write(&tmp, bytes).is_ok() {
-                if std::fs::rename(&tmp, path).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            } else {
-                let _ = std::fs::remove_file(&tmp);
-            }
+            write_atomic(path, &bytes);
+        }
+        // Keep the counters file in step, so an older one never overrides this save.
+        if let Ok(bytes) = serde_json::to_vec(&self.counters_snapshot(saved_at)) {
+            write_atomic(&counters_file_for(path), &bytes);
+            self.counters_saved_key
+                .store(counters_key, Ordering::Relaxed);
         }
     }
 
@@ -383,7 +521,7 @@ impl Stats {
     /// (periodic timer + WebUI open / stats polling).
     pub async fn maybe_refresh_module_prop(
         &self,
-        config: &tokio::sync::RwLock<crate::config::Config>,
+        config: &crate::config::ConfigLock,
         filter: &crate::filter::FilterEngine,
     ) {
         let now = unix_now();
@@ -447,7 +585,7 @@ impl Stats {
         if self.logging_enabled.load(Ordering::Relaxed) {
             self.push_log(QueryLog {
                 timestamp: unix_now(),
-                kind: "dns".to_string(),
+                kind: std::borrow::Cow::Borrowed("dns"),
                 domain: domain.to_string(),
                 url: None,
                 blocked,
@@ -499,7 +637,7 @@ impl Stats {
     #[allow(clippy::too_many_arguments)]
     fn record_https_kind(
         &self,
-        kind: &str,
+        kind: &'static str,
         domain: &str,
         url: Option<&str>,
         blocked: bool,
@@ -518,7 +656,7 @@ impl Stats {
         if self.logging_enabled.load(Ordering::Relaxed) {
             self.push_log(QueryLog {
                 timestamp: unix_now(),
-                kind: kind.to_string(),
+                kind: std::borrow::Cow::Borrowed(kind),
                 domain: domain.to_string(),
                 url: url.map(sanitize_logged_url),
                 blocked,
@@ -532,22 +670,49 @@ impl Stats {
 
     fn bump_hourly(&self, blocked: bool) {
         let hour = unix_now() / 3600;
-        if let Ok(mut h) = self.hourly.lock() {
-            match h.back_mut() {
-                Some(b) if b.hour == hour => {
-                    b.total += 1;
-                    if blocked {
-                        b.blocked += 1;
-                    }
-                }
-                _ => {
-                    h.push_back(HourBucket { hour, total: 1, blocked: blocked as u64 });
-                    while h.len() > HOURLY_BUCKETS {
-                        h.pop_front();
-                    }
-                }
-            }
+        let inc = 1 | ((blocked as u64) << 32);
+        // A clock that went back keeps counting into the newest hour (no lock per query).
+        if hour <= self.hourly_cur_hour.load(Ordering::Acquire) {
+            self.hourly_cur.fetch_add(inc, Ordering::Relaxed);
+            return;
         }
+        let mut h = self.hourly.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.hourly_cur_hour.load(Ordering::Acquire);
+        if hour > cur {
+            let packed = self.hourly_cur.swap(0, Ordering::Relaxed);
+            if cur != 0 {
+                push_hour(&mut h, cur, packed);
+            }
+            self.hourly_cur_hour.store(hour, Ordering::Release);
+        }
+        self.hourly_cur.fetch_add(inc, Ordering::Relaxed);
+    }
+
+    /// Replace the chart history (load / counters file); the current-hour counter restarts.
+    fn set_hourly(&self, mut v: Vec<HourBucket>) {
+        let keep = v.len().saturating_sub(HOURLY_BUCKETS);
+        v.drain(..keep);
+        let mut h = self.hourly.lock().unwrap_or_else(|e| e.into_inner());
+        *h = v.into();
+        self.hourly_cur.store(0, Ordering::Relaxed);
+        self.hourly_cur_hour.store(0, Ordering::Release);
+    }
+
+    /// Stored hours plus the live current hour, oldest first, at most `HOURLY_BUCKETS`.
+    fn hourly_buckets(&self) -> Vec<HourBucket> {
+        let h = self.hourly.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = h.clone();
+        // Read under the lock: no roll-over can move these counts meanwhile.
+        let cur = self.hourly_cur_hour.load(Ordering::Acquire);
+        let packed = self.hourly_cur.load(Ordering::Relaxed);
+        drop(h);
+        if cur != 0 {
+            push_hour(&mut d, cur, packed);
+        }
+        let mut v: Vec<HourBucket> = d.into();
+        let keep = v.len().saturating_sub(HOURLY_BUCKETS);
+        v.drain(..keep);
+        v
     }
 
     /// Last 24 hours ending at the current hour, oldest first, zero-filled.
@@ -555,13 +720,15 @@ impl Stats {
         let now_h = unix_now() / 3600;
         let start = now_h + 1 - HOURLY_BUCKETS as u64;
         let mut out: Vec<HourBucket> = (start..=now_h)
-            .map(|hour| HourBucket { hour, total: 0, blocked: 0 })
+            .map(|hour| HourBucket {
+                hour,
+                total: 0,
+                blocked: 0,
+            })
             .collect();
-        if let Ok(h) = self.hourly.lock() {
-            for b in h.iter() {
-                if b.hour >= start && b.hour <= now_h {
-                    out[(b.hour - start) as usize] = *b;
-                }
+        for b in self.hourly_buckets() {
+            if b.hour >= start && b.hour <= now_h {
+                out[(b.hour - start) as usize] = b;
             }
         }
         out
@@ -641,7 +808,9 @@ impl Stats {
             return;
         }
         let now = unix_now();
-        let Ok(mut all) = self.app_domains.lock() else { return };
+        let Ok(mut all) = self.app_domains.lock() else {
+            return;
+        };
         if !all.contains_key(&uid) && all.len() >= MAX_APPS_WITH_DOMAINS {
             // Drop the app that was seen least recently.
             let oldest = all
@@ -661,13 +830,20 @@ impl Stats {
             }
             d.last = now;
             d.last_blocked = blocked;
-            d.reason = reason.map(|r| r.to_string());
+            // Repeat lookups mostly keep their reason: no new string then.
+            if d.reason.as_deref() != reason {
+                d.reason = reason.map(|r| r.to_string());
+            }
             return;
         }
         if map.len() >= MAX_DOMAINS_PER_APP {
             // Keep the busiest / newest three quarters.
             let mut items: Vec<(String, AppDomainStat)> = map.drain().collect();
-            items.sort_by(|a, b| b.1.total.cmp(&a.1.total).then_with(|| b.1.last.cmp(&a.1.last)));
+            items.sort_by(|a, b| {
+                b.1.total
+                    .cmp(&a.1.total)
+                    .then_with(|| b.1.last.cmp(&a.1.last))
+            });
             items.truncate(MAX_DOMAINS_PER_APP * 3 / 4);
             map.extend(items);
         }
@@ -685,22 +861,34 @@ impl Stats {
 
     /// Every domain one app looked up (merged, newest first), for the per-app log (issue #15).
     pub fn app_domains(&self, uid: u32) -> Vec<AppDomainRow> {
-        let Ok(all) = self.app_domains.lock() else { return Vec::new() };
+        let Ok(all) = self.app_domains.lock() else {
+            return Vec::new();
+        };
         let mut rows: Vec<AppDomainRow> = all
             .get(&uid)
             .map(|m| {
                 m.iter()
-                    .map(|(d, st)| AppDomainRow { domain: d.clone(), stat: st.clone() })
+                    .map(|(d, st)| AppDomainRow {
+                        domain: d.clone(),
+                        stat: st.clone(),
+                    })
                     .collect()
             })
             .unwrap_or_default();
-        rows.sort_by(|a, b| b.stat.last.cmp(&a.stat.last).then_with(|| b.stat.total.cmp(&a.stat.total)));
+        rows.sort_by(|a, b| {
+            b.stat
+                .last
+                .cmp(&a.stat.last)
+                .then_with(|| b.stat.total.cmp(&a.stat.total))
+        });
         rows
     }
 
     /// Apps that looked up `domain` (uid, total, blocked), busiest first.
     pub fn domain_apps(&self, domain: &str) -> Vec<(u32, u64, u64)> {
-        let Ok(all) = self.app_domains.lock() else { return Vec::new() };
+        let Ok(all) = self.app_domains.lock() else {
+            return Vec::new();
+        };
         let mut v: Vec<(u32, u64, u64)> = all
             .iter()
             .filter_map(|(u, m)| m.get(domain).map(|d| (*u, d.total, d.blocked)))
@@ -732,11 +920,13 @@ impl Stats {
         }
         if let Ok(mut m) = self.hourly.lock() {
             m.clear();
+            self.hourly_cur.store(0, Ordering::Relaxed);
         }
         self.stats_since.store(since, Ordering::Relaxed);
         self.sync_live_counters();
         LAST_PROP_STATE.store(u64::MAX, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Relaxed);
+        self.full_save_soon.store(true, Ordering::Relaxed);
     }
 
     /// Reset the dashboard statistics (issue #15): totals, 24 h chart, top blocked domains,
@@ -761,6 +951,7 @@ impl Stats {
             l.retain(|e| e.uid != Some(uid));
         }
         self.dirty.store(true, Ordering::Relaxed);
+        self.full_save_soon.store(true, Ordering::Relaxed);
     }
 
     /// Stats retention (issue #15). `days == 0` keeps everything. Otherwise log entries and
@@ -796,6 +987,7 @@ impl Stats {
         }
         if changed {
             self.dirty.store(true, Ordering::Relaxed);
+            self.full_save_soon.store(true, Ordering::Relaxed);
         }
         changed
     }
@@ -815,6 +1007,7 @@ impl Stats {
 
     pub fn clear_logs(&self) {
         self.dirty.store(true, Ordering::Relaxed);
+        self.full_save_soon.store(true, Ordering::Relaxed);
         if let Ok(mut logs) = self.logs.lock() {
             logs.clear();
         }
@@ -1058,9 +1251,7 @@ fn resolve_country_code(ip: Option<std::net::IpAddr>, domain: &str) -> &'static 
             return "AU";
         }
         // AWS ap-south-1 (Mumbai)
-        if (a == 13 && (b == 126 || b == 127 || (232..=235).contains(&b)))
-            || (a == 52 && b == 66)
-        {
+        if (a == 13 && (b == 126 || b == 127 || (232..=235).contains(&b))) || (a == 52 && b == 66) {
             return "IN";
         }
         // AWS sa-east-1 (Sao Paulo)
@@ -1110,7 +1301,11 @@ pub fn process_rss_kb() -> u64 {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let page_bytes = if page_size > 0 { page_size as u64 } else { 4096 };
+    let page_bytes = if page_size > 0 {
+        page_size as u64
+    } else {
+        4096
+    };
     (pages * page_bytes) / 1024
 }
 
@@ -1173,8 +1368,14 @@ mod tests {
         stats.record_country(None, "bank.example.pk");
         let snap3 = stats.snapshot(5);
         assert_eq!(snap3.top_countries.len(), 3);
-        assert!(snap3.top_countries.iter().any(|c| c.code == "DE" && c.count == 1));
-        assert!(snap3.top_countries.iter().any(|c| c.code == "PK" && c.count == 1));
+        assert!(snap3
+            .top_countries
+            .iter()
+            .any(|c| c.code == "DE" && c.count == 1));
+        assert!(snap3
+            .top_countries
+            .iter()
+            .any(|c| c.code == "PK" && c.count == 1));
     }
 
     #[test]
@@ -1250,6 +1451,80 @@ mod hourly_tests {
     }
 
     #[test]
+    fn hourly_counts_stay_exact_across_threads() {
+        let s = Stats::new();
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    for n in 0..2000 {
+                        s.record_dns("t.example", (n + i) % 4 == 0, false, None, 0);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let total: u64 = s.hourly_series().iter().map(|b| b.total).sum();
+        let blocked: u64 = s.hourly_series().iter().map(|b| b.blocked).sum();
+        assert_eq!(total, 16_000);
+        assert_eq!(blocked, 4_000);
+    }
+
+    #[test]
+    fn hourly_loaded_current_hour_is_merged_and_history_capped() {
+        let s = Stats::new();
+        let now_h = unix_now() / 3600;
+        let mut v: Vec<HourBucket> = (0..30)
+            .map(|i| HourBucket {
+                hour: now_h - 30 + i,
+                total: 5,
+                blocked: 1,
+            })
+            .collect();
+        v.push(HourBucket {
+            hour: now_h,
+            total: 10,
+            blocked: 3,
+        });
+        s.set_hourly(v);
+        s.record_dns("a.example", true, false, None, 0);
+        let b = s.hourly_buckets();
+        assert_eq!(b.len(), HOURLY_BUCKETS);
+        let last = b.last().unwrap();
+        assert_eq!((last.hour, last.total, last.blocked), (now_h, 11, 4));
+        let series = s.hourly_series();
+        assert_eq!(series.len(), 24);
+        assert_eq!(series[23].total, 11);
+        assert_eq!(series[22].total, 5);
+        // The counters snapshot carries the live hour too, and a reset clears it.
+        assert_eq!(s.counters_snapshot(0).hourly.last().unwrap().total, 11);
+        s.reset_stats();
+        assert!(s.hourly_series().iter().all(|b| b.total == 0));
+        s.record_dns("a.example", false, false, None, 0);
+        assert_eq!(s.hourly_series()[23].total, 1);
+    }
+
+    #[test]
+    fn push_hour_merges_same_hour_and_skips_empty() {
+        let mut d = VecDeque::new();
+        push_hour(&mut d, 7, 0);
+        assert!(d.is_empty());
+        push_hour(&mut d, 7, 3 | (1 << 32));
+        push_hour(&mut d, 7, 2);
+        push_hour(&mut d, 8, 1 | (1 << 32));
+        assert_eq!(d.len(), 2);
+        assert_eq!((d[0].total, d[0].blocked), (5, 1));
+        assert_eq!((d[1].hour, d[1].total, d[1].blocked), (8, 1, 1));
+        for h in 9..60 {
+            push_hour(&mut d, h, 1);
+        }
+        assert_eq!(d.len(), HOURLY_BUCKETS);
+        assert_eq!(d.back().unwrap().hour, 59);
+    }
+
+    #[test]
     fn https_urls_are_scrubbed_before_log_and_persist() {
         assert_eq!(
             sanitize_logged_url("https://accounts.example.com/oauth/cb?code=SECRET&state=x#frag"),
@@ -1259,12 +1534,21 @@ mod hourly_tests {
             sanitize_logged_url("https://user:pw@host.test/p?q=1"),
             "https://host.test/p"
         );
-        assert_eq!(sanitize_logged_url("https://h.test/#access_token=abc"), "https://h.test/");
+        assert_eq!(
+            sanitize_logged_url("https://h.test/#access_token=abc"),
+            "https://h.test/"
+        );
         let long = format!("https://h.test/{}", "a".repeat(500));
         assert!(sanitize_logged_url(&long).chars().count() <= MAX_LOGGED_URL_CHARS + 1);
 
         let s = Stats::new();
-        s.record_https("h.test", Some("https://h.test/reset?token=TOPSECRET"), false, None, 1);
+        s.record_https(
+            "h.test",
+            Some("https://h.test/reset?token=TOPSECRET"),
+            false,
+            None,
+            1,
+        );
         let dir = std::env::temp_dir().join(format!("ihastats-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("stats.json");
@@ -1274,13 +1558,18 @@ mod hourly_tests {
         assert!(raw.contains("https://h.test/reset"));
 
         // An old stats.json with a full URL is scrubbed on load.
-        let old = raw.replace("https://h.test/reset", "https://h.test/reset?token=OLDSECRET");
+        let old = raw.replace(
+            "https://h.test/reset",
+            "https://h.test/reset?token=OLDSECRET",
+        );
         std::fs::write(&path, old).unwrap();
         let s2 = Stats::load_from_file(&path);
         let logs = s2.recent_logs(10);
         assert_eq!(logs[0].url.as_deref(), Some("https://h.test/reset"));
         assert!(s2.save_if_dirty(&path));
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("OLDSECRET"));
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("OLDSECRET"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1297,15 +1586,30 @@ mod hourly_tests {
         s.record_dns("brand-new.tracker.test", true, false, None, 1);
         let map = s.blocked_domains.lock().unwrap();
         assert!(map.len() <= MAX_TRACKED_DOMAINS);
-        assert_eq!(map.get("hot.ads.test"), Some(&5), "high counts survive pruning");
-        assert_eq!(map.get("brand-new.tracker.test"), Some(&2), "new names still tracked");
+        assert_eq!(
+            map.get("hot.ads.test"),
+            Some(&5),
+            "high counts survive pruning"
+        );
+        assert_eq!(
+            map.get("brand-new.tracker.test"),
+            Some(&2),
+            "new names still tracked"
+        );
     }
 
     #[test]
     fn issue15_per_app_domains_reset_and_retention() {
         let s = Stats::new();
         s.record_dns_for("a.example", false, false, None, 1, Some(10123));
-        s.record_dns_for("a.example", true, false, Some("domain_rule"), 1, Some(10123));
+        s.record_dns_for(
+            "a.example",
+            true,
+            false,
+            Some("domain_rule"),
+            1,
+            Some(10123),
+        );
         s.record_dns_for("b.example", false, false, None, 1, Some(10123));
         s.record_dns_for("a.example", false, false, None, 1, Some(10456));
         s.record_dns_for("sys.example", false, false, None, 1, Some(0)); // root: no app table
@@ -1313,7 +1617,10 @@ mod hourly_tests {
         let rows = s.app_domains(10123);
         assert_eq!(rows.len(), 2);
         let a = rows.iter().find(|r| r.domain == "a.example").unwrap();
-        assert_eq!((a.stat.total, a.stat.blocked, a.stat.last_blocked), (2, 1, true));
+        assert_eq!(
+            (a.stat.total, a.stat.blocked, a.stat.last_blocked),
+            (2, 1, true)
+        );
         assert_eq!(s.domain_apps("a.example").len(), 2);
         assert!(s.app_domains(0).is_empty());
         let logs = s.recent_logs(10);
@@ -1335,7 +1642,10 @@ mod hourly_tests {
         let _ = std::fs::remove_file(&path);
         // retention: entries older than N days go, totals restart when the period is older
         let now = unix_now();
-        assert!(!s.apply_retention_at(0, now + 400 * 86_400), "0 = keep forever");
+        assert!(
+            !s.apply_retention_at(0, now + 400 * 86_400),
+            "0 = keep forever"
+        );
         assert!(s.apply_retention_at(7, now + 8 * 86_400));
         assert!(s.app_domains(10123).is_empty());
         assert!(s.recent_logs(10).is_empty());
@@ -1362,7 +1672,8 @@ mod hourly_tests {
     fn retention_rollover_keeps_recent_logs_and_atomic_save() {
         let s = Stats::new();
         let now = unix_now();
-        s.stats_since.store(now.saturating_sub(10 * 86_400), Ordering::Relaxed);
+        s.stats_since
+            .store(now.saturating_sub(10 * 86_400), Ordering::Relaxed);
         s.record_dns_for("fresh.example", true, false, None, 1, Some(10234));
         assert!(s.apply_retention_at(7, now));
         assert_eq!(s.snapshot(5).dns_total, 0);
@@ -1390,5 +1701,69 @@ mod hourly_tests {
         assert!(!left_tmp);
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
 
+    #[test]
+    fn counters_file_is_small_and_newer_counters_win_on_load() {
+        let dir = std::env::temp_dir().join(format!("iha_stats_counters_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stats.json");
+        let s = Stats::new();
+        s.record_dns_for(
+            "ads.example",
+            true,
+            false,
+            Some("domain_rule"),
+            1,
+            Some(10123),
+        );
+        s.save_to_file(&path);
+        assert!(counters_file_for(&path).is_file());
+        // Nothing moved: no counters write.
+        assert!(!s.save_counters_if_changed(&path));
+        for _ in 0..5 {
+            s.record_dns_for("ok.example", false, false, None, 1, None);
+        }
+        // Force the counters file to look newer than the full file.
+        let mut full: StatsPersist =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        full.saved_at -= 10;
+        std::fs::write(&path, serde_json::to_vec(&full).unwrap()).unwrap();
+        assert!(s.save_counters_if_changed(&path));
+        let small = std::fs::read_to_string(counters_file_for(&path)).unwrap();
+        assert!(
+            !small.contains("ads.example"),
+            "maps stay out of the counters file"
+        );
+        let loaded = Stats::load_from_file(&path);
+        assert_eq!(loaded.dns_total.load(Ordering::Relaxed), 6);
+        assert_eq!(loaded.dns_blocked.load(Ordering::Relaxed), 1);
+        assert!(loaded
+            .top_blocked(5)
+            .iter()
+            .any(|d| d.domain.contains("ads.example")));
+        // An older counters file never overrides a newer full save.
+        let mut c: StatsCounters = serde_json::from_str(&small).unwrap();
+        c.saved_at = 1;
+        c.dns_total = 999;
+        std::fs::write(counters_file_for(&path), serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(
+            Stats::load_from_file(&path)
+                .dns_total
+                .load(Ordering::Relaxed),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resets_ask_for_a_prompt_full_save() {
+        let s = Stats::new();
+        assert!(!s.take_full_save_soon());
+        s.reset_stats();
+        assert!(s.take_full_save_soon());
+        assert!(!s.take_full_save_soon());
+        s.clear_logs();
+        assert!(s.take_full_save_soon());
+    }
+}

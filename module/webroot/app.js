@@ -18,6 +18,9 @@
   // A browser opened via the module's Action button carries the token in ?t=.
   // Keep it for this tab so in-app navigation and reloads stay authorised.
   try {
+    // The daemon-served page carries the token in a <meta> (no inline script: CSP).
+    const mt = document.querySelector('meta[name="ihateads-token"]');
+    if (mt && /^[0-9a-f]{32}$/i.test(mt.content)) window.__WEBUI_TOKEN = mt.content;
     const qt = new URLSearchParams(location.search).get('t');
     if (qt && /^[0-9a-f]{32}$/i.test(qt)) window.__WEBUI_TOKEN = qt;
     // Drop ?t= from the address bar and history so the token is not kept in history or screenshots.
@@ -41,12 +44,19 @@
   function readTokenViaRoot() {
     const bridge = rootBridge();
     if (!bridge) return Promise.resolve('');
-    // 1) KernelSU's synchronous exec(cmd) -> stdout
-    try {
-      const out = bridge.exec(TOKEN_CMD);
-      if (typeof out === 'string' && TOKEN_RE.test(out.trim())) return Promise.resolve(out.trim());
-    } catch {}
-    // 2) Async exec(cmd, options, callbackName) used by KernelSU's JS API / APatch
+    // Issue #30: the async exec(cmd, options, callbackName) runs off the page's thread. The
+    // synchronous exec(cmd) blocks the whole page until a root shell answers, which on some
+    // WebUI hosts (KsuWebUIStandalone on Magisk opens a new su shell per call) takes seconds:
+    // the page froze on "Starting…" and showed a black screen when reopened. It is only a
+    // fallback for bridges without the async form.
+    const sync = () => {
+      try {
+        const out = bridge.exec(TOKEN_CMD);
+        return typeof out === 'string' && TOKEN_RE.test(out.trim()) ? out.trim() : '';
+      } catch {
+        return '';
+      }
+    };
     return new Promise((resolve) => {
       const cb = `__ihaTok${Date.now()}${Math.floor(Math.random() * 1e6)}`;
       const timer = setTimeout(() => { delete window[cb]; resolve(''); }, 3000);
@@ -61,7 +71,7 @@
       } catch {
         clearTimeout(timer);
         delete window[cb];
-        resolve('');
+        resolve(sync());
       }
     });
   }
@@ -173,7 +183,7 @@
         const res = await fetch(API_BASE + '/', { signal: ctrl.signal });
         clearTimeout(timer);
         const html = await res.text();
-        const m = html.match(/__WEBUI_TOKEN='([^']+)'/);
+        const m = html.match(/<meta name="ihateads-token" content="([0-9a-f]{32})"/i) || html.match(/__WEBUI_TOKEN='([^']+)'/);
         if (m) window.__WEBUI_TOKEN = m[1];
       } catch (err) {
         // Daemon unreachable: the offline banner in api() will surface it.
@@ -225,18 +235,82 @@
     aurora: 'Aurora Alive',
   };
 
-  function applyUiTheme(key) {
-    const k = UI_THEMES[key] ? key : 'spatial';
-    document.documentElement.setAttribute('data-ui-theme', k);
-    try { localStorage.setItem('ihateads_ui_theme', k); } catch {}
-    document.querySelectorAll('#ui-theme-grid [data-ui-theme-pick]').forEach((btn) =>
-      btn.classList.toggle('active', btn.dataset.uiThemePick === k)
-    );
+  let accentKey = '';
+
+  // Swiss OLED appearance: 'system' (default) follows the phone's light/dark setting live; 'light'/'dark' are fixed.
+  // index.html applies the same choice before the first paint, so there is no flash.
+  const SWISS_MODES = ['system', 'light', 'dark'];
+  const swissMq = (() => { try { return window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null; } catch { return null; } })();
+  function swissModePref() {
+    try { const m = localStorage.getItem('ihateads_swiss_mode'); return SWISS_MODES.includes(m) ? m : 'system'; } catch { return 'system'; }
+  }
+  const resolveSwissMode = (pref) => (pref === 'light' || pref === 'dark' ? pref : (swissMq && swissMq.matches ? 'light' : 'dark'));
+  const swissLight = () => document.documentElement.dataset.uiTheme === 'editorial' && document.documentElement.dataset.swissMode === 'light';
+  function syncThemeColor() {
+    const theme = document.documentElement.dataset.uiTheme;
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content',
+      theme === 'editorial' ? (swissLight() ? '#f3f3f0' : '#000000') : '#090f17');
+  }
+  function applySwissMode(pref, save) {
+    const p = SWISS_MODES.includes(pref) ? pref : 'system';
+    const prev = document.documentElement.dataset.swissMode;
+    document.documentElement.setAttribute('data-swiss-mode', resolveSwissMode(p));
+    if (save) { try { if (p === 'system') localStorage.removeItem('ihateads_swiss_mode'); else localStorage.setItem('ihateads_swiss_mode', p); } catch {} }
+    document.querySelectorAll('#swiss-mode [data-swiss-mode-pick]').forEach((btn) => {
+      const on = btn.dataset.swissModePick === p;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+    syncThemeColor();
+    if (prev !== document.documentElement.dataset.swissMode) {
+      if (accentKey) applyAccent(accentKey);
+      refreshOpenReport();
+    }
+  }
+  // The privacy report picture is drawn in the current look; draw it again when the look changes while it is open.
+  function refreshOpenReport() {
+    const ov = document.getElementById('report-overlay');
+    if (ov && !ov.classList.contains('hidden') && typeof renderReport === 'function') renderReport();
+  }
+  if (swissMq) {
+    const follow = () => { if (swissModePref() === 'system') applySwissMode('system', false); };
+    if (swissMq.addEventListener) swissMq.addEventListener('change', follow);
+    else if (swissMq.addListener) swissMq.addListener(follow);
   }
 
+  function applyUiTheme(key) {
+    const k = UI_THEMES[key] ? key : 'spatial';
+    const prevLight = swissLight();
+    document.documentElement.setAttribute('data-ui-theme', k);
+    syncThemeColor();
+    try { localStorage.setItem('ihateads_ui_theme', k); } catch {}
+    document.querySelectorAll('#ui-theme-grid [data-ui-theme-pick]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.uiThemePick === k);
+      btn.setAttribute('aria-checked', String(btn.dataset.uiThemePick === k));
+    });
+    const row = $('swiss-mode-row');
+    if (row) row.hidden = k !== 'editorial';
+    if (prevLight !== swissLight()) {
+      if (accentKey) applyAccent(accentKey);
+      refreshOpenReport();
+    }
+  }
+
+  // Swiss OLED light: deeper shades of the same accents, so accent text and fills stay readable on white.
+  const ACCENT_LIGHT = {
+    emerald: ['#047857', '4, 120, 87'],
+    indigo: ['#4f46e5', '79, 70, 229'],
+    sky: ['#0369a1', '3, 105, 161'],
+    rose: ['#e11d48', '225, 29, 72'],
+    amber: ['#b45309', '180, 83, 9'],
+    violet: ['#7c3aed', '124, 58, 237'],
+    teal: ['#0f766e', '15, 118, 110'],
+  };
   function applyAccent(key) {
-    const p = ACCENT_PRESETS[key] || ACCENT_PRESETS.emerald;
     const k = ACCENT_PRESETS[key] ? key : 'emerald';
+    accentKey = k;
+    const lt = swissLight() && ACCENT_LIGHT[k];
+    const p = lt ? { ...ACCENT_PRESETS[k], hex: lt[0], soft: `rgba(${lt[1]}, 0.12)`, glow: `rgba(${lt[1]}, 0.28)` } : ACCENT_PRESETS[k];
     const root = document.documentElement.style;
     root.setProperty('--accent', p.hex);
     root.setProperty('--accent-soft', p.soft);
@@ -458,6 +532,48 @@
     return window.I18N ? window.I18N.time(d) : d.toTimeString().slice(0, 8);
   }
 
+  // "12.3 MB" in the UI language (МБ, Mo, ...). unitLabelMB() is the unit word alone.
+  // "12 ms", "40 kB/s" in the UI language; non-numbers show as a dash.
+  function fmtUnit(v, unit) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    const lang = (window.I18N && window.I18N.lang) || LOCALE || undefined;
+    try { return new Intl.NumberFormat(lang, { style: 'unit', unit, unitDisplay: 'short', maximumFractionDigits: 1 }).format(n); } catch { return `${n} ${unit}`; }
+  }
+  function fmtMB(v, digits = 1) {
+    const lang = (window.I18N && window.I18N.lang) || LOCALE || undefined;
+    try {
+      return new Intl.NumberFormat(lang, { style: 'unit', unit: 'megabyte', unitDisplay: 'short', minimumFractionDigits: digits, maximumFractionDigits: digits }).format(v);
+    } catch { return `${Number(v).toFixed(digits)} MB`; }
+  }
+  function unitLabelMB() {
+    const lang = (window.I18N && window.I18N.lang) || LOCALE || undefined;
+    try {
+      return new Intl.NumberFormat(lang, { style: 'unit', unit: 'megabyte', unitDisplay: 'short' }).formatToParts(1).filter((p) => p.type === 'unit').map((p) => p.value).join('').trim() || 'MB';
+    } catch { return 'MB'; }
+  }
+
+  // Daemon block reason codes -> short translated labels (unknown codes fall back to plain words).
+  function reasonLabel(code) {
+    const c = String(code || '');
+    switch (c) {
+      case 'domain_rule': return t('Filter list');
+      case 'custom_block': return t('Blocked by you');
+      case 'url_rule': return t('URL rule');
+      case 'third_party_url':
+      case 'third_party_rule': return t('Third-party rule');
+      case 'app_rule': return t('App rule');
+      case 'cname': return t('Hidden behind CNAME');
+      case 'rebinding': return t('DNS rebinding');
+      case 'web_filter': return t('Page filter');
+      case 'doh_bypass': return t('Encrypted DNS bypass');
+      default: return c.replace(/_/g, ' ');
+    }
+  }
+  const smoothOrAuto = () => {
+    try { return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'; } catch { return 'smooth'; }
+  };
+
   function fmtRelative(ts) {
     if (!ts) return t('Never updated');
     const ms = ts > 1e12 ? ts : ts * 1000;
@@ -465,7 +581,7 @@
     if (diff < 60) return t('Just now');
     if (window.I18N) return window.I18N.ago(diff);
     if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    if (diff < 86400) return t('{n}h ago', { n: Math.floor(diff / 3600) });
     return `${Math.floor(diff / 86400)}d ago`;
   }
 
@@ -660,9 +776,11 @@
     // NordVPN sign-in (e.g. after restoring a backup) it is listed, so it can be seen and removed.
     const profiles = (state.proxyProfiles || []).filter((p) => p.id !== 'nordvpn' || state.nordSignedIn === false);
     const vpnOn = $('proxy-toggle').checked;
+    // Nothing to connect to without a profile; a running VPN can still be turned off.
+    $('proxy-toggle').disabled = !(state.proxyProfiles || []).length && !vpnOn;
     if (typeof updateNordCard === 'function') updateNordCard();
     if (!profiles.length) {
-      el.innerHTML = '';
+      el.innerHTML = state.nordSignedIn ? '' : `<p class="empty">${esc(t('No VPN profiles yet. Add one to get started.'))}</p>`;
       return;
     }
     el.innerHTML = profiles
@@ -709,7 +827,15 @@
     state.nordRepicks = p.nord_repicks || 0;
     state.nordGaveUp = !!p.nord_gave_up;
     if (typeof updateNordCard === 'function') updateNordCard();
-    if (state.proxyNoResponse) {
+    if (!enabled && p.gave_up) {
+      pill.textContent = t('Turned off: server not answering');
+      pill.className = 'pill pill-warn';
+      if (accVpn) { accVpn.textContent = t('VPN Off'); accVpn.className = 'badge badge-glow'; }
+    } else if (enabled && p.trusted_paused) {
+      pill.textContent = t('Paused on trusted Wi-Fi');
+      pill.className = 'pill pill-warn';
+      if (accVpn) { accVpn.textContent = `${protoLabel} · ${t('Paused')}`; accVpn.className = 'badge'; }
+    } else if (state.proxyNoResponse) {
       pill.textContent = t('Server not responding');
       pill.className = 'pill pill-warn';
       if (accVpn) { accVpn.textContent = `${protoLabel} · ${t('Not responding')}`; accVpn.className = 'badge badge-glow'; }
@@ -897,7 +1023,8 @@
         init.body = JSON.stringify(opts.body);
       }
       const res = await fetch(API_BASE + path, init);
-      const data = await res.json().catch(() => ({}));
+      let parsed = true;
+      const data = await res.json().catch(() => { parsed = false; return {}; });
       if (res.status === 403 && data.error === 'unauthorized') {
         // Stale token (e.g. regenerated after reinstall): drop it and try once more.
         if (!opts._retried) {
@@ -920,6 +1047,9 @@
         }
         throw new Error(data.error || `HTTP ${res.status}`);
       }
+      // A 2xx that is not JSON (a proxy or captive page, a cut-off body) is not an answer from
+      // ihateadsd: never report it as success or show the daemon as online because of it.
+      if (!parsed && res.status !== 204) throw new Error('Bad response');
       setOnline(true);
       return data;
     } catch (err) {
@@ -948,12 +1078,26 @@
   var STARTUP_GRACE_MS = 30000;
   var everOnline = false;
 
+  // After an in-app update the daemon restarts (and the manager may reopen the WebUI): for
+  // 2 minutes after the install an unreachable daemon is "Starting…", never "Offline".
+  var UPDATE_KEY = 'iha_update_at';
+  function updateRestartWindow() {
+    try { return Date.now() - Number(localStorage.getItem(UPDATE_KEY) || 0) < 120000; } catch (_) { return false; }
+  }
+  function markUpdateRestart() {
+    try { localStorage.setItem(UPDATE_KEY, String(Date.now())); } catch (_) { /* private mode */ }
+  }
+
   function setOnline(ok, msg) {
     if (ok) everOnline = true;
     const unreachable = !msg || msg === t('Cannot reach ihateadsd API.') || msg === t('Request timed out.');
-    state.starting = !ok && unreachable && !everOnline && Date.now() - PAGE_T0 < STARTUP_GRACE_MS;
+    state.starting = !ok && unreachable
+      && ((!everOnline && Date.now() - PAGE_T0 < STARTUP_GRACE_MS) || updateRestartWindow());
+    const wasDown = !state.online;
     state.online = ok;
     $('offline-banner').classList.toggle('hidden', ok || state.starting);
+    // Back online: the pill and hero leave "Offline"/"Starting…" right away.
+    if (ok && wasDown && state.statusKnown) setProtectionUI(state.enabled);
     if (state.starting) {
       const st = t('Starting…');
       $('status-pill').textContent = st;
@@ -1060,7 +1204,10 @@
   }
 
   function updateStatusUI(s) {
+    const oemBefore = state.status && state.status.oem ? state.status.oem.list_url : '';
     state.status = s;
+    if ((s.oem ? s.oem.list_url : '') !== oemBefore && state.config) renderFilterLists();
+    if (typeof renderTrustedWifi === 'function') renderTrustedWifi();
     const webNote = $('web-engine-note');
     if (webNote) webNote.textContent = webEngineText();
     setProtectionUI(s.enabled);
@@ -1074,7 +1221,7 @@
     const modeLabel = mode === 'DOH' ? 'DoH' : mode === 'DOT' ? 'DoT' : mode;
     $('hero-mode-line').textContent = `${modeLabel} · ${mitm}`;
     // Orbit chips show live state instead of static labels
-    if ($('orbit-dns-label')) $('orbit-dns-label').textContent = `DNS · ${modeLabel}`;
+    if ($('orbit-dns-label')) $('orbit-dns-label').textContent = `DNS · \u2068${modeLabel}\u2069`;
     if ($('orbit-fw-label')) {
       const fw = Number(s.firewall_count || 0);
       $('orbit-fw-label').textContent = fw ? `${t('Firewall')} · ${fmt(fw)}` : t('Firewall');
@@ -1105,6 +1252,12 @@
     if (s.collapse_empty_ads !== undefined) {
       $('settings-collapse-ads-toggle').checked = !!s.collapse_empty_ads;
     }
+    if (s.cookie_auto_reject !== undefined && $('settings-cookie-reject-toggle')) {
+      $('settings-cookie-reject-toggle').checked = !!s.cookie_auto_reject;
+    }
+    if (s.scam_warning_page !== undefined && $('settings-scam-page-toggle')) {
+      $('settings-scam-page-toggle').checked = !!s.scam_warning_page;
+    }
     if (s.tuning_status) {
       const cc = String(s.tuning_status.congestion_control || '').toLowerCase();
       const badge = $('tuning-cc-badge');
@@ -1128,13 +1281,65 @@
     updateHttpsSummaryPill();
     $('meta-version').textContent = `v${s.version || '1.0.13'}`;
     $('meta-api').textContent = API_BASE || location.origin;
-    $('meta-ports').textContent = `DNS ${s.dns_port}/${s.dns6_port} · HTTPS ${s.http_port}`;
+    $('meta-ports').textContent = `\u2068DNS ${s.dns_port ?? '—'}${s.dns6_port ? '/' + s.dns6_port : ''}\u2069 · \u2068HTTPS ${s.http_port ?? '—'}\u2069`;
   }
 
   let lastTopSig = null;
   let lastActSig = null;
+  const hourPicker = $('act-hour');
+  // Each pair of points shares a horizontal tangent. The curves stay between
+  // the measured counts, including at the edges of an empty hour.
+  function activityPath(points) {
+    return points.map((y, i) => {
+      const x = i * 12 + 6;
+      return i ? `C${x - 6} ${points[i - 1]} ${x - 6} ${y} ${x} ${y}` : `M${x} ${y}`;
+    }).join(' ');
+  }
 
-  // 24h stacked bar chart: allowed (accent) + blocked (red) per hour.
+  let activityPoints = [];
+  let activityBuckets = [];
+  function updateCurves(buckets) {
+    const values = buckets.map(b => {
+      const total = Math.max(0, b.total || 0);
+      const blocked = Math.max(0, Math.min(total, b.blocked || 0));
+      return [total - blocked, blocked];
+    });
+    const peak = Math.max(1, ...values.flat());
+    const width = values.length * 12;
+    activityPoints = values.map(pair => pair.map(value => +(94 - 86 * value / peak).toFixed(2)));
+    $('act-curves').setAttribute('viewBox', '0 0 ' + width + ' 100');
+    ['allowed', 'blocked'].forEach((key, i) => {
+      const line = activityPath(activityPoints.map(point => point[i]));
+      $('line-' + key).setAttribute('d', line);
+      $('area-' + key).setAttribute('d', line + ' L' + (width - 6) + ' 94 L6 94 Z');
+    });
+  }
+
+  function showHour() {
+    const chart = $('act-chart');
+    const col = chart.children[hourPicker.valueAsNumber];
+    if (!col) return;
+    chart.querySelector('.selected')?.classList.remove('selected');
+    col.classList.add('selected');
+    const index = hourPicker.valueAsNumber;
+    const cursor = $('act-cursor');
+    cursor.style.left = ((index + 0.5) / activityPoints.length * 100) + '%';
+    activityPoints[index].forEach((y, i) => { cursor.children[i].style.top = y + '%'; });
+    const bucket = activityBuckets[index];
+    const total = bucket.total || 0;
+    const blocked = Math.min(total, bucket.blocked || 0);
+    $('hour-allowed').textContent = hourPicker.disabled ? '' : fmt(total - blocked);
+    $('hour-blocked').textContent = hourPicker.disabled ? '' : fmt(blocked);
+    const time = Number.isFinite(bucket.hour)
+      ? new Date(bucket.hour * 3600000).toLocaleTimeString(LOCALE, { hour: '2-digit', minute: '2-digit' })
+      : '';
+    const detail = time ? time + ' · ' + col.title : col.title;
+    $('act-detail').textContent = detail;
+    hourPicker.setAttribute('aria-valuetext', detail);
+  }
+  hourPicker.addEventListener('input', showHour);
+
+  // Both chart styles share the same 24 hourly buckets and accessible slider.
   function renderActivity(hourly) {
     const chart = $('act-chart');
     if (!chart) return;
@@ -1146,10 +1351,25 @@
     $('act-sub').textContent = sumT
       ? `${t('{n} blocked', { n: Math.round(sumB) })} · ${fmtPct((sumB / sumT) * 100)}`
       : t('No activity yet');
-    const sig = buckets.map((b) => `${b.total}:${b.blocked}`).join('|');
+    chart.setAttribute('role', 'img');
+    chart.setAttribute('aria-label', `${t('Last 24 hours')}: ${t('{n} queries', { n: Math.round(sumT) })}, ${t('{n} blocked', { n: Math.round(sumB) })}`);
+    const sig = t('this hour') + buckets.map((b) => `${b.hour}:${b.total}:${b.blocked}`).join('|');
     if (sig === lastActSig) return;
     lastActSig = sig;
+    const selectedHour = activityBuckets[hourPicker.valueAsNumber]?.hour;
+    activityBuckets = buckets.slice();
+    updateCurves(buckets);
+    const followLatest = hourPicker.disabled || hourPicker.value === hourPicker.max;
+    hourPicker.max = String(buckets.length - 1);
+    if (followLatest) hourPicker.value = hourPicker.max;
+    else if (Number.isFinite(selectedHour)) {
+      hourPicker.value = String(Math.max(0, buckets.findIndex(b => b.hour === selectedHour)));
+    }
+    hourPicker.disabled = !sumT;
+    chart.parentElement.classList.toggle('empty-plot', !sumT);
+    $('act-detail').classList.toggle('hidden', !sumT);
     const max = Math.max(1, ...buckets.map((b) => b.total || 0));
+    if ($('act-axis-mid')) $('act-axis-mid').textContent = t('{n}h ago', { n: 12 });
     chart.innerHTML = buckets
       .map((b, i) => {
         const tot = b.total || 0;
@@ -1160,9 +1380,11 @@
         return `<div class="act-col${i === buckets.length - 1 ? ' now' : ''}" title="${esc(`${when}: ${t('{n} queries', { n: Math.round(tot) })}, ${t('{n} blocked', { n: Math.round(bl) })}`)}"><i class="seg-a" style="height:${hA.toFixed(1)}%"></i><i class="seg-b" style="height:${hB.toFixed(1)}%"></i></div>`;
       })
       .join('');
+    showHour();
   }
 
   function updateStatsUI(st) {
+    state.lastStats = st;
     const blocked = (st.dns_blocked || 0) + (st.https_blocked || 0);
     const total = (st.dns_total || 0) + (st.https_total || 0);
     const rawRate = Number.isFinite(Number(st.block_rate_pct))
@@ -1174,6 +1396,7 @@
     const cachePctNum = st.dns_total > 0 ? Math.max(0, Math.min(100, (st.dns_cached / st.dns_total) * 100)) : 0;
 
     // Hero circular ring & Block Rate card
+    $('rate-fill').style.transform = 'scaleX(' + rate / 100 + ')';
     $('ring-progress').style.strokeDashoffset = (RING_CIRC * (1 - rate / 100)).toFixed(2);
     if ($('hero-rate')) animateNum($('hero-rate'), rate, fmtPct);
     if ($('stat-rate')) animateNum($('stat-rate'), rate, fmtPct);
@@ -1185,10 +1408,10 @@
     animateNum($('stat-blocked'), blocked, fmtInt);
     $('stat-blocked-pct').textContent = t('{pct} of queries', { pct: fmtPct(rate) });
     animateNum($('stat-total'), total, fmtInt);
-    $('stat-breakdown').textContent = `${fmt(st.dns_total)} DNS · ${fmt(st.https_total)} HTTPS`;
+    $('stat-breakdown').textContent = `\u2068${fmt(st.dns_total)} DNS\u2069 · \u2068${fmt(st.https_total)} HTTPS\u2069`;
     animateNum($('stat-cache'), cachePctNum, fmtPct);
     $('stat-cache-sub').textContent = t('{n} cached', { n: Number(st.dns_cached || 0) });
-    $('stat-ram').textContent = `${(window.I18N ? window.I18N.num((st.rss_kb || 0) / 1024, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : ((st.rss_kb || 0) / 1024).toFixed(1))} MB`;
+    $('stat-ram').textContent = fmtMB((st.rss_kb || 0) / 1024);
     $('stat-uptime').textContent = t('Up {time}', { time: fmtUptime(st.uptime_secs) });
     if ($('stats-since-label') && st.stats_since) {
       $('stats-since-label').textContent = t('Counting since {date}', { date: (window.I18N && window.I18N.date) ? window.I18N.date(new Date(st.stats_since * 1000)) : new Date(st.stats_since * 1000).toLocaleString(LOCALE || undefined, { dateStyle: 'medium', timeStyle: 'short' }) });
@@ -1240,6 +1463,192 @@
   }
 
   let lastTopAppsSig = null;
+  // Privacy report (v1.0.147): a share-ready picture drawn here from the stats. Numbers only;
+  // app names only when the user switches them on. Nothing is uploaded.
+  function reportFlag(code) {
+    const c = String(code || '').toUpperCase();
+    if (!/^[A-Z]{2}$/.test(c)) return '🌐';
+    return String.fromCodePoint(0x1f1e6 + c.charCodeAt(0) - 65, 0x1f1e6 + c.charCodeAt(1) - 65);
+  }
+  function reportCountryName(c) {
+    try {
+      const dn = new Intl.DisplayNames([document.documentElement.lang || 'en'], { type: 'region' });
+      const n = /^[A-Z]{2}$/i.test(c.code || '') ? dn.of(String(c.code).toUpperCase()) : '';
+      if (n) return n;
+    } catch (_) { /* old WebView */ }
+    return c.name || c.code || '?';
+  }
+  function reportData(st, withApps) {
+    const dnsB = Number(st.dns_blocked || 0), httpsB = Number(st.https_blocked || 0);
+    const blocked = dnsB + httpsB;
+    const total = Number(st.dns_total || 0) + Number(st.https_total || 0);
+    const rate = total > 0 ? Math.max(0, Math.min(100, (blocked / total) * 100)) : 0;
+    const apps = withApps
+      ? (st.top_apps || []).filter((a) => Number(a.blocked) > 0).sort((a, b) => b.blocked - a.blocked).slice(0, 3)
+        .map((a) => ({ name: a.label || appInfo(a.uid).label, n: Number(a.blocked) }))
+      : [];
+    const cTotal = (st.top_countries || []).reduce((s, c) => s + Number(c.count || 0), 0);
+    const countries = (st.top_countries || []).slice(0, 4).map((c) => ({
+      flag: reportFlag(c.code), name: reportCountryName(c),
+      pct: cTotal ? Math.round((Number(c.count) / cTotal) * 100) : 0,
+    }));
+    const since = Number(st.stats_since || 0) * 1000;
+    return { blocked, dnsB, httpsB, total, rate, apps, countries, since };
+  }
+  // Report colours. Dark is the original look; Light follows Swiss OLED when it resolves to light
+  // (deeper accent shades from ACCENT_LIGHT so text and bars stay readable on white).
+  const REPORT_DARK = {
+    bg0: '#070b16', bg1: '#151033', glowA: 'rgba(99,102,241,0.35)', glowB: 'rgba(16,185,129,0.18)', glowEnd: 'rgba(0,0,0,0)',
+    brand: '#a5b4fc', title: '#ffffff', muted: '#94a3b8', card: 'rgba(255,255,255,0.06)', cardLine: 'rgba(255,255,255,0.10)',
+    track: 'rgba(255,255,255,0.10)', ring0: '#34d399', ring1: '#818cf8', rate: '#ffffff', big: '#34d399', sub: '#e2e8f0',
+    dns: '#818cf8', https: '#f472b6', bar0: 'rgba(52,211,153,0.35)', bar1: 'rgba(129,140,248,0.35)', row: '#f8fafc',
+    rowVal: '#34d399', foot: '#64748b',
+  };
+  const REPORT_LIGHT = {
+    bg0: '#fbfbf8', bg1: '#eeedf6', glowA: 'rgba(79,70,229,0.12)', glowB: 'rgba(4,120,87,0.08)', glowEnd: 'rgba(255,255,255,0)',
+    brand: ACCENT_LIGHT.indigo[0], title: '#111113', muted: '#52525b', card: '#ffffff', cardLine: 'rgba(0,0,0,0.09)',
+    track: 'rgba(0,0,0,0.08)', ring0: ACCENT_LIGHT.emerald[0], ring1: ACCENT_LIGHT.indigo[0], rate: '#111113',
+    big: ACCENT_LIGHT.emerald[0], sub: '#27272a', dns: ACCENT_LIGHT.indigo[0], https: ACCENT_LIGHT.rose[0],
+    bar0: 'rgba(4,120,87,0.18)', bar1: 'rgba(79,70,229,0.18)', row: '#18181b', rowVal: ACCENT_LIGHT.emerald[0], foot: '#5f5f68',
+  };
+  const reportPalette = () => (swissLight() ? REPORT_LIGHT : REPORT_DARK);
+  function drawReport(canvas, d, pal) {
+    const P = pal || reportPalette();
+    const W = 1080;
+    const rowsH = (d.apps.length ? 110 + d.apps.length * 92 : 0) + (d.countries.length ? 110 + d.countries.length * 92 : 0);
+    const H = Math.max(1350, 900 + rowsH + 170);
+    canvas.width = W; canvas.height = H;
+    const c = canvas.getContext('2d');
+    if (!c) return false;
+    const rtl = document.documentElement.dir === 'rtl';
+    const L = 70, R = W - 70;
+    const S = rtl ? R : L, E = rtl ? L : R;
+    const ff = 'system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Noto Color Emoji", sans-serif';
+    const font = (w, px) => `${w} ${px}px ${ff}`;
+    const align = (a) => { c.textAlign = a === 'start' ? (rtl ? 'right' : 'left') : (rtl ? 'left' : 'right'); };
+    const rr = (x, y, w, h, r) => { c.beginPath(); c.moveTo(x + r, y); c.lineTo(x + w - r, y); c.quadraticCurveTo(x + w, y, x + w, y + r);
+      c.lineTo(x + w, y + h - r); c.quadraticCurveTo(x + w, y + h, x + w - r, y + h); c.lineTo(x + r, y + h);
+      c.quadraticCurveTo(x, y + h, x, y + h - r); c.lineTo(x, y + r); c.quadraticCurveTo(x, y, x + r, y); c.closePath(); };
+    c.direction = rtl ? 'rtl' : 'ltr';
+    // Draw text no wider than maxW: shrink the font first (to 70 %), then let the canvas squeeze the rest.
+    const fitText = (txt, x, y, maxW, w, px) => {
+      let size = px;
+      c.font = font(w, size);
+      while (typeof c.measureText === 'function' && size > px * 0.7 && c.measureText(txt).width > maxW) { size -= 1; c.font = font(w, size); }
+      c.fillText(txt, x, y, maxW);
+    };
+    // Background with soft glows.
+    const g = c.createLinearGradient(0, 0, W, H);
+    g.addColorStop(0, P.bg0); g.addColorStop(1, P.bg1);
+    c.fillStyle = g; c.fillRect(0, 0, W, H);
+    const glow = (x, y, r, col) => { const rg = c.createRadialGradient(x, y, 0, x, y, r); rg.addColorStop(0, col); rg.addColorStop(1, P.glowEnd); c.fillStyle = rg; c.fillRect(0, 0, W, H); };
+    glow(W * 0.85, 180, 520, P.glowA);
+    glow(W * 0.1, H * 0.55, 560, P.glowB);
+    // Header.
+    align('start');
+    c.fillStyle = P.brand; c.font = font(800, 38); c.fillText('🛡️ IHateAds', S, 118);
+    c.fillStyle = P.title; fitText(t('Privacy report'), S, 204, R - L, 800, 66);
+    const sinceTxt = d.since ? t('Since {date}', { date: new Date(d.since).toLocaleDateString(document.documentElement.lang || undefined, { day: 'numeric', month: 'long', year: 'numeric' }) }) : '';
+    c.fillStyle = P.muted; fitText(sinceTxt, S, 258, R - L, 500, 34);
+    // Hero card with a ring.
+    const cardY = 310, cardH = 400;
+    c.fillStyle = P.card; rr(L, cardY, R - L, cardH, 44); c.fill();
+    c.strokeStyle = P.cardLine; c.lineWidth = 2; c.stroke();
+    const cx = rtl ? L + 180 : R - 180, cy = cardY + cardH / 2, rad = 125;
+    c.lineCap = 'round'; c.lineWidth = 30;
+    c.strokeStyle = P.track; c.beginPath(); c.arc(cx, cy, rad, 0, Math.PI * 2); c.stroke();
+    const ring = c.createLinearGradient(cx - rad, cy - rad, cx + rad, cy + rad);
+    ring.addColorStop(0, P.ring0); ring.addColorStop(1, P.ring1);
+    c.strokeStyle = ring; c.beginPath(); c.arc(cx, cy, rad, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(0.02, d.rate / 100)); c.stroke();
+    c.textAlign = 'center'; c.fillStyle = P.rate; c.font = font(800, 58); c.fillText(fmtPct(d.rate), cx, cy + 12, rad * 2 - 40);
+    c.fillStyle = P.muted; fitText(t('blocked'), cx, cy + 52, rad * 2 - 50, 500, 26);
+    const hx = rtl ? R - 50 : L + 50;
+    const heroW = R - L - 50 - (rad * 2 + 30 + 55 + 30); // room left of (or right of, in RTL) the ring
+    align('start');
+    c.fillStyle = P.big; fitText(fmt(d.blocked), hx, cardY + 190, heroW, 900, d.blocked >= 1e7 ? 96 : 120);
+    c.fillStyle = P.sub; fitText(t('ads & trackers blocked'), hx, cardY + 250, heroW, 600, 38);
+    c.fillStyle = P.muted;
+    fitText(t('{rate}% of all requests', { rate: Math.round(d.rate * 10) / 10 }), hx, cardY + 300, heroW, 500, 30);
+    // Two stat tiles.
+    const tileY = cardY + cardH + 30, tileW = (R - L - 30) / 2, tileH = 170;
+    [[t('DNS blocked'), d.dnsB, P.dns], [t('HTTPS blocked'), d.httpsB, P.https]].forEach(([lab, val, col], i) => {
+      const x = rtl ? R - tileW - i * (tileW + 30) : L + i * (tileW + 30);
+      c.fillStyle = P.card; rr(x, tileY, tileW, tileH, 36); c.fill();
+      if (P === REPORT_LIGHT) { c.strokeStyle = P.cardLine; c.lineWidth = 2; c.stroke(); }
+      const tx = rtl ? x + tileW - 40 : x + 40;
+      align('start');
+      c.fillStyle = col; fitText(fmt(val), tx, tileY + 90, tileW - 80, 800, 60);
+      c.fillStyle = P.muted; fitText(lab, tx, tileY + 135, tileW - 80, 500, 28);
+    });
+    // Bar sections.
+    let y = tileY + tileH + 90;
+    const section = (title, rows) => {
+      if (!rows.length) return;
+      align('start'); c.fillStyle = P.brand; fitText(title, S, y, R - L, 700, 34); y += 40;
+      const max = Math.max(1, ...rows.map((r) => r.v));
+      rows.forEach((r) => {
+        c.fillStyle = P.card; rr(L, y, R - L, 76, 26); c.fill();
+        if (P === REPORT_LIGHT) { c.strokeStyle = P.cardLine; c.lineWidth = 2; c.stroke(); }
+        const w = Math.max(60, ((R - L) * r.v) / max);
+        const bg = c.createLinearGradient(L, 0, R, 0);
+        bg.addColorStop(0, P.bar0); bg.addColorStop(1, P.bar1);
+        c.fillStyle = bg; rr(rtl ? R - w : L, y, w, 76, 26); c.fill();
+        align('start'); c.fillStyle = P.row; c.font = font(600, 34);
+        const name = r.label.length > 24 ? r.label.slice(0, 23) + '…' : r.label;
+        c.fillText(name, rtl ? R - 28 : L + 28, y + 50, (R - L) * 0.7);
+        align('end'); c.fillStyle = P.rowVal; c.font = font(700, 34); c.fillText(r.text, rtl ? L + 28 : R - 28, y + 50);
+        y += 92;
+      });
+      y += 50;
+    };
+    section(t('Most protected apps'), d.apps.map((a) => ({ label: a.name, v: a.n, text: fmt(a.n) })));
+    section(t('Blocked servers by country'), d.countries.map((k) => ({ label: `${k.flag}  ${k.name}`, v: k.pct, text: window.I18N ? window.I18N.pct(k.pct, 0) : `${k.pct}%` })));
+    align('start'); c.fillStyle = P.foot; c.font = font(500, 28);
+    fitText(t('Blocked on my phone with IHateAds'), S, H - 96, R - L, 500, 28);
+    c.font = font(500, 28);
+    c.fillText('github.com/baipinaaa/ihateads', S, H - 56);
+    return true;
+  }
+  function renderReport() {
+    const st = state.lastStats || {};
+    const canvas = document.createElement('canvas');
+    const ok = drawReport(canvas, reportData(st, $('report-apps').checked));
+    let url = '';
+    try { url = ok ? canvas.toDataURL('image/png') : ''; } catch (_) { url = ''; }
+    state.reportPng = url;
+    $('report-img').src = url;
+    $('report-img').classList.toggle('hidden', !url);
+    $('report-save').disabled = !url;
+  }
+  function closeReport(fromPop = false) {
+    if ($('report-overlay').classList.contains('hidden')) return;
+    $('report-overlay').classList.add('hidden');
+    if (!fromPop) overlayPop('report');
+  }
+  $('btn-privacy-report')?.addEventListener('click', () => {
+    $('report-overlay').classList.remove('hidden');
+    overlayPush('report');
+    renderReport();
+    $('report-close').focus();
+  });
+  $('report-apps')?.addEventListener('change', renderReport);
+  $('report-close')?.addEventListener('click', () => closeReport());
+  $('report-overlay')?.addEventListener('click', (e) => { if (e.target === $('report-overlay')) closeReport(); });
+  $('report-save')?.addEventListener('click', async () => {
+    const png = String(state.reportPng || '').replace(/^data:image\/png;base64,/, '');
+    if (!png) return;
+    $('report-save').disabled = true;
+    try {
+      const res = await api('/api/report/save', { method: 'POST', body: { png }, timeout: 20000 });
+      if (!res.ok) throw new Error(res.error || 'error');
+      toast(t('Saved to {path}', { path: res.path }));
+    } catch (err) {
+      toast(t('Save failed: {msg}', { msg: err.message }));
+    } finally {
+      $('report-save').disabled = false;
+    }
+  });
+
   function renderTopApps(apps) {
     const card = $('top-apps-card');
     const list = $('top-apps-list');
@@ -1251,14 +1660,14 @@
     }
     card.classList.remove('hidden');
     $('top-apps-badge').textContent = t('{n} apps', { n: apps.length });
-    const sig = apps.map((a) => `${a.uid}:${a.blocked}:${a.total}`).join('|');
+    const sig = apps.map((a) => `${Number(a.uid)}:${a.blocked}:${a.total}`).join('|');
     if (sig === lastTopAppsSig) return;
     lastTopAppsSig = sig;
     const max = Math.max(1, ...apps.map((a) => Number(a.total || a.blocked || 1)));
     list.innerHTML = apps
       .slice(0, 10)
       .map((a) => {
-        const label = a.label || a.package || `UID ${a.uid}`;
+        const label = a.label || a.package || `UID ${Number(a.uid)}`;
         const pkg = a.package || String(a.uid);
         const val = Number(a.blocked || 0);
         const tot = Number(a.total || val);
@@ -1269,8 +1678,8 @@
           ? appIconUrl(a.package)
           : '';
         const icoHtml = iconUrl
-          ? `<img class="top-app-ico" loading="lazy" src="${iconUrl}" alt="" onerror="this.classList.add('hidden');this.nextElementSibling.classList.remove('hidden')"><span class="top-app-ico letter hidden" style="background:hsl(${hue},58%,42%)">${esc(initial)}</span>`
-          : `<span class="top-app-ico letter" style="background:hsl(${hue},58%,42%)">${esc(initial)}</span>`;
+          ? `<img class="top-app-ico" loading="lazy" src="${iconUrl}" alt="" data-ico-fallback><span class="top-app-ico letter hidden" style="background:hsl(${hue},58%,32%)">${esc(initial)}</span>`
+          : `<span class="top-app-ico letter" style="background:hsl(${hue},58%,32%)">${esc(initial)}</span>`;
         const blkChip = val > 0 ? `<span class="bar-blocked-chip">${esc(t('{n} blocked', { n: val }))}</span>` : '';
         if (a.package || a.label) state.logApps[String(a.uid)] = { package: a.package, label: a.label };
         return `<div class="bar-row bar-tap" data-app-page="${Number(a.uid)}" data-app-label="${esc(label)}">
@@ -1309,9 +1718,9 @@
           <div class="bar-meta">
             <div class="bar-left">
               <span class="bar-flag">${esc(c.flag || '🌐')}</span>
-              <span class="bar-domain">${esc((c.code && regionName(String(c.code).toUpperCase(), '')) || c.name || c.code || t('Unknown'))}</span>
+              <span class="bar-domain bar-label">${esc((c.code && regionName(String(c.code).toUpperCase(), '')) || c.name || c.code || t('Unknown'))}</span>
             </div>
-            <span class="bar-count">${fmt(cnt)}<span class="bar-pct">${window.I18N ? window.I18N.pct(pct, 0) : `${pct}%`}</span></span>
+            <span class="bar-count"><bdi>${fmt(cnt)}</bdi><bdi class="bar-pct">${window.I18N ? window.I18N.pct(pct, 0) : `${pct}%`}</bdi></span>
           </div>
           <div class="bar-track"><div class="bar-fill" style="width:${Math.max(5, pct)}%"></div></div>
         </div>`;
@@ -1329,9 +1738,11 @@
     const on =
       ($('settings-anti-adblock-toggle')?.checked ? 1 : 0) +
       ($('settings-collapse-ads-toggle')?.checked ? 1 : 0) +
+      ($('settings-cookie-reject-toggle')?.checked ? 1 : 0) +
+      ($('settings-scam-page-toggle')?.checked ? 1 : 0) +
       ($('settings-tracking-toggle')?.checked ? 1 : 0) +
       (pickerOn ? 1 : 0);
-    pill.textContent = t('{on}/{total} active', { on, total: 4 });
+    pill.textContent = t('{on}/{total} active', { on, total: 6 });
     pill.className = on ? 'badge badge-glow' : 'badge';
   }
 
@@ -1391,6 +1802,22 @@
     return `<p class="list-sub web-engine-note" id="web-engine-note">${esc(webEngineText())}</p>`;
   }
 
+  // "Block {brand}'s built-in trackers": shown while the phone maker's tracker list is off.
+  function oemCard(lists) {
+    const oem = state.status && state.status.oem;
+    if (!oem || !oem.list_url) return '';
+    if (state.filterCat !== 'all' && state.filterCat !== 'privacy') return '';
+    const list = lists.find((l) => l.url === oem.list_url);
+    if (!list || list.enabled) return '';
+    return `<div class="card oem-card" id="oem-card">
+      <div class="card-title-block">
+        <h2>${esc(t('Block {brand} built-in trackers', { brand: oem.name }))}</h2>
+        <p class="muted">${esc(t('Your phone sends usage data to {brand}. One tap blocks it with a list made for {brand} phones.', { brand: oem.name }))}</p>
+      </div>
+      <button type="button" class="btn btn-primary" data-oem-enable="${esc(oem.list_url)}">${esc(t('Block'))}</button>
+    </div>`;
+  }
+
   function renderFilterLists() {
     const el = $('filter-lists');
     const bar = $('filter-cat-bar');
@@ -1414,16 +1841,18 @@
         if (!c || !items.length) return;
         const on = items.filter((x) => x.list.enabled).length;
         pills.push(
-          `<button type="button" class="chip${state.filterCat === id ? ' active' : ''}" data-fcat="${id}">${c.pill} (${on}/${items.length})</button>`
+          `<button type="button" class="chip${state.filterCat === id ? ' active' : ''}" data-fcat="${id}">${esc(c.pill)} (${on}/${items.length})</button>`
         );
       });
       const shieldsOn =
         ($('settings-anti-adblock-toggle')?.checked ? 1 : 0) +
         ($('settings-collapse-ads-toggle')?.checked ? 1 : 0) +
+        ($('settings-cookie-reject-toggle')?.checked ? 1 : 0) +
+        ($('settings-scam-page-toggle')?.checked ? 1 : 0) +
         ($('settings-tracking-toggle')?.checked ? 1 : 0) +
         ($('settings-element-picker-toggle')?.checked ? 1 : 0);
       pills.push(
-        `<button type="button" class="chip${state.filterCat === 'shields' ? ' active' : ''}" data-fcat="shields">${esc(t('Shields'))} (${shieldsOn}/4)</button>`
+        `<button type="button" class="chip${state.filterCat === 'shields' ? ' active' : ''}" data-fcat="shields">${esc(t('Shields'))} (${shieldsOn}/6)</button>`
       );
       const usList = state.userscripts || [];
       const usOn = usList.filter((u) => u.enabled).length;
@@ -1436,6 +1865,7 @@
         `<button type="button" class="chip${state.filterCat === 'custom' ? ' active' : ''}" data-fcat="custom">${esc(t('Custom'))}${customItems.length ? ` (${customOn}/${customItems.length})` : ''}</button>`
       );
       bar.innerHTML = pills.join('');
+      bar.querySelectorAll('[data-fcat]').forEach((b) => b.setAttribute('aria-pressed', String(b.classList.contains('active'))));
     }
 
     if (!lists.length) {
@@ -1470,7 +1900,7 @@
             </div>
             <div class="list-actions">
               <label class="switch switch-sm">
-                <input type="checkbox" data-list-toggle="${idx}" ${l.enabled ? 'checked' : ''}>
+                <input type="checkbox" role="switch" aria-label="${esc(l.name)}" data-list-toggle="${idx}" ${l.enabled ? 'checked' : ''}>
                 <span class="slider"></span>
               </label>
               ${delBtn}
@@ -1498,7 +1928,7 @@
       </details>`);
     });
 
-    el.innerHTML = sections.join('');
+    el.innerHTML = oemCard(lists) + sections.join('');
     syncFilterSectionVisibility();
   }
 
@@ -1535,7 +1965,7 @@
       case 24: return t('Every 24 hours');
       case 72: return t('Every 3 days');
       case 168: return t('Every 7 days');
-      default: return `${h} h`;
+      default: return Number.isFinite(Number(h)) && h !== null && h !== '' ? (window.I18N ? window.I18N.unit(Number(h), 'hour') : `${h} h`) : '—';
     }
   }
   function fmtWhen(ts) {
@@ -1687,7 +2117,7 @@
       else if (iv === 0 || st.next_reason === 'off') sum.textContent = t('Off (manual only)');
       else if (st.next_reason === 'scheduled' || st.next_reason === 'retry' || st.next_reason === 'missing')
         sum.textContent = t('{interval} · next {when}', { interval: intervalLabel(iv), when: nextTxt });
-      else sum.textContent = `${intervalLabel(iv)} · ${nextTxt}`;
+      else sum.textContent = Number.isFinite(iv) ? `${intervalLabel(iv)} · ${nextTxt}` : nextTxt;
     }
     const pill = $('list-sched-pill');
     if (pill) {
@@ -1774,9 +2204,9 @@
     setTimeout(loadListSchedule, 2500);
     loadListSchedule();
   }
-  // Filters -> Filter Lists "Change schedule": show Settings underneath and open its Filter updates page.
+  // Keep the originating tab visible behind Swiss OLED popups.
   function openListSchedulePage() {
-    switchTab('settings');
+    if (!swissPopups()) switchTab('settings');
     openSheet('list-updates', t('Filter updates'));
   }
 
@@ -1850,10 +2280,14 @@
   const CERT_APPLY_MAX_MS = 150000;
   function renderCerts(st) {
     if (!st || st.ok === false) return;
-    if (st.applying && state.certApplyAt && Date.now() - state.certApplyAt > CERT_APPLY_MAX_MS) {
-      st = { ...st, applying: false, progress: null, last_apply: { at: Math.floor(Date.now() / 1000), ok: false } };
-    }
+    // A background sync can begin after an idle poll or before this page opens.
+    // Keep a timed-out run failed until the daemon reports idle or a new Apply starts.
     if (!st.applying) state.certApplyAt = 0;
+    else if (!state.certApplyAt) state.certApplyAt = Date.now();
+    if (st.applying && Date.now() - state.certApplyAt > CERT_APPLY_MAX_MS) {
+      const at = Math.floor((state.certApplyAt + CERT_APPLY_MAX_MS) / 1000);
+      st = { ...st, applying: false, progress: null, last_apply: { at, ok: false } };
+    }
     state.certs = st;
     renderCertsSummary(st);
     const custom = st.custom || [];
@@ -2058,7 +2492,7 @@
     $('cert-pass-row')?.classList.toggle('hidden', !p12);
   }
   async function removeCert(file, name) {
-    if (!window.confirm(t('Remove "{name}"? IHateAds takes it out of the system trust store now.', { name }))) return;
+    if (!await askSheet({ title: name, sub: t('Remove "{name}"? IHateAds takes it out of the system trust store now.', { name }), label: t('Remove'), danger: true })) return;
     try {
       await api('/api/certs/remove', { method: 'POST', body: { file } });
       toast(t('Removed'));
@@ -2070,7 +2504,7 @@
   }
   async function setUserCertTrust(want) {
     const tg = $('certs-user-toggle');
-    if (want && !window.confirm(t('Trust every CA certificate installed in Android Settings, in all apps? A trusted CA can read the HTTPS traffic it is used for.'))) {
+    if (want && !await askSheet({ title: t('Trust user certificates'), sub: t('Trust every CA certificate installed in Android Settings, in all apps? A trusted CA can read the HTTPS traffic it is used for.'), label: t('Trust user certificates'), icon: AM_ICO.shield, danger: true })) {
       if (tg) tg.checked = false;
       return;
     }
@@ -2124,28 +2558,79 @@
   $('certs-user-toggle')?.addEventListener('change', (e) => setUserCertTrust(e.target.checked));
   $('btn-certs-apply')?.addEventListener('click', () => applyCertsNow());
 
+  // Forms the user is editing keep their text when the config reloads (another save,
+  // a list update finishing, a tab switch); a successful save of that form clears it.
+  const FORM_FIELDS = {
+    rules: ['custom-block', 'custom-allow'],
+    dns: ['upstream-dns', 'fallback-dns'],
+    proxy: ['wg-config', 'proxy-host', 'proxy-port', 'proxy-user', 'proxy-pass'],
+    tuning: ['tuning-wg-mtu', 'tuning-tcp-bbr', 'tuning-tcp-fastopen', 'tuning-tcp-low-latency', 'tuning-block-ipv6', 'tuning-dns-timeout'],
+    https: ['app-list'],
+  };
+  const FORM_KEYS = {
+    rules: /^custom_(block|allow)/,
+    dns: /^(upstream_dns|fallback_dns|upstream_mode)$/,
+    tuning: /^tuning$/,
+    https: /^https_uids$/,
+  };
+  const dirtyForms = new Set();
+  const fieldForm = new Map();
+  Object.entries(FORM_FIELDS).forEach(([form, ids]) => ids.forEach((id) => fieldForm.set(id, form)));
+  const markFormDirty = (e) => {
+    const el = e.target;
+    const form = el && (fieldForm.get(el.id) || (el.closest && el.closest('#app-list') && el.dataset.uid !== undefined ? 'https' : null));
+    if (form && e.isTrusted) dirtyForms.add(form);
+  };
+  document.addEventListener('input', markFormDirty, true);
+  document.addEventListener('change', markFormDirty, true);
+  const formHeld = (form) => dirtyForms.has(form);
+  function clearDirtyForPatch(patch) {
+    if (!patch) return;
+    const keys = Object.keys(patch);
+    Object.entries(FORM_KEYS).forEach(([form, re]) => {
+      if (keys.some((k) => re.test(k))) dirtyForms.delete(form);
+    });
+  }
+
   function applyConfigUI(cfg) {
     if (cfg) renderUpdateChannel(cfg.update_channel);
     if (cfg) renderListScheduleControls(cfg);
     state.config = cfg;
     renderFilterLists();
-    $('custom-block').value = (cfg.custom_block || []).join('\n');
-    $('custom-allow').value = (cfg.custom_allow || []).join('\n');
+    if (!formHeld('rules')) {
+      $('custom-block').value = (cfg.custom_block || []).join('\n');
+      $('custom-allow').value = (cfg.custom_allow || []).join('\n');
+    }
     renderCaTrust(cfg.system_ca_trust !== false, !!(state.status && state.status.ca_disable_flag), !!cfg.https_mitm_enabled);
     $('settings-anti-adblock-toggle').checked = cfg.anti_adblock_enabled !== false;
     $('settings-collapse-ads-toggle').checked = cfg.collapse_empty_ads !== false;
+    if ($('settings-cookie-reject-toggle')) $('settings-cookie-reject-toggle').checked = cfg.cookie_auto_reject !== false;
+    if ($('settings-scam-page-toggle')) $('settings-scam-page-toggle').checked = cfg.scam_warning_page !== false;
     $('settings-privacy-shield-toggle').checked = cfg.privacy_shield_enabled !== false;
-    state.selectedUids = new Set((cfg.https_uids || []).map(Number));
+    if (!formHeld('https')) state.selectedUids = new Set((cfg.https_uids || []).map(Number));
     state.excludedUids = new Set((cfg.excluded_uids || []).map(Number));
     state.gamingUids = new Set((cfg.gaming_uids || []).map(Number));
     state.dnsDirectUids = new Set((cfg.dns_direct_uids || []).map(Number));
+    const fm = cfg.focus_mode || {};
+    state.focus = {
+      uids: (fm.uids || []).map(Number),
+      sched_days: Number(fm.sched_days || 0),
+      sched_start: Number(fm.sched_start || 0),
+      sched_end: Number(fm.sched_end || 0),
+      until: Number(fm.until || 0),
+    };
+    if (typeof renderFocus === 'function') renderFocus();
     state.firewallMap = new Map();
     (cfg.firewall_rules || []).forEach((r) => {
-      if (r.block_wifi || r.block_mobile) {
-        state.firewallMap.set(Number(r.uid), { uid: Number(r.uid), block_wifi: !!r.block_wifi, block_mobile: !!r.block_mobile });
-      }
+      const rule = fwNormalize(r);
+      if (fwBlocksAny(rule)) state.firewallMap.set(rule.uid, rule);
     });
+    if ($('fw-new-wifi')) {
+      $('fw-new-wifi').checked = !!cfg.fw_new_apps_wifi;
+      $('fw-new-mobile').checked = !!cfg.fw_new_apps_mobile;
+    }
     $('selected-app-count').textContent = state.selectedUids.size;
+    updateAppsUnsaved();
     $('excluded-app-count').textContent = state.excludedUids.size;
     $('excluded-tab-count').textContent = state.excludedUids.size;
     $('settings-excluded-pill').textContent = state.excludedUids.size;
@@ -2167,6 +2652,7 @@
     renderDnsBlockModes();
 
     state.userscripts = Array.isArray(cfg.userscripts) ? cfg.userscripts : [];
+    state.usStale = false;
     const loggingOn = cfg.query_logging_enabled !== false;
     if ($('logs-autorefresh')) $('logs-autorefresh').checked = loggingOn;
     try { localStorage.setItem('ihateads_logs_live', loggingOn ? '1' : '0'); } catch {}
@@ -2185,16 +2671,20 @@
     updateShieldsPill();
     renderUserScripts();
     renderFilterLists();
+    renderAdvanced();
+    if (typeof renderTrustedWifi === 'function') renderTrustedWifi();
     if (state.apps) {
-      renderFirewallApps();
-      renderExcludedApps();
+      renderFirewallApps(true);
+      renderExcludedApps(true);
     }
 
     const mode = cfg.upstream_mode || 'doh';
     const radio = document.querySelector(`input[name="upstream_mode"][value="${mode}"]`);
     if (radio) radio.checked = true;
-    $('upstream-dns').value = cfg.upstream_dns || '';
-    $('fallback-dns').value = cfg.fallback_dns || '';
+    if (!formHeld('dns')) {
+      $('upstream-dns').value = cfg.upstream_dns || '';
+      $('fallback-dns').value = cfg.fallback_dns || '';
+    }
     updateCacheDisplay(cfg.cache_size ?? 4096);
     state.selectedProvider = detectProvider(cfg.upstream_dns);
     renderProviders();
@@ -2220,7 +2710,7 @@
       const wgWasOn = state.wgOn;
       state.wgOn = !!p.enabled && isWg;
       syncNoVpnUI();
-      if (wgWasOn !== state.wgOn && state.apps && state.appsMode === 'exclude') renderExcludedApps();
+      if (wgWasOn !== state.wgOn && state.apps && state.appsMode === 'exclude') renderExcludedApps(true);
       const vmRadio = document.querySelector(`input[name="proxy_vpn_mode"][value="${state.vpnMode}"]`);
       if (vmRadio) vmRadio.checked = true;
       $('vpn-include-count').textContent = state.vpnIncludeUids.size;
@@ -2228,11 +2718,13 @@
 
       const pRadio = document.querySelector(`input[name="proxy_protocol"][value="${p.protocol || 'wireguard'}"]`);
       if (pRadio) pRadio.checked = true;
-      $('wg-config').value = p.wg_config || '';
-      $('proxy-host').value = p.host || '';
-      $('proxy-port').value = p.port || '';
-      $('proxy-user').value = p.username || '';
-      $('proxy-pass').value = p.password || '';
+      if (!formHeld('proxy')) {
+        $('wg-config').value = p.wg_config || '';
+        $('proxy-host').value = p.host || '';
+        $('proxy-port').value = p.port || '';
+        $('proxy-user').value = p.username || '';
+        $('proxy-pass').value = p.password || '';
+      }
       $('proxy-route-https').checked = p.route_https !== false;
       syncProxyPanels();
       renderWgPreview();
@@ -2263,7 +2755,7 @@
     renderProxyProfiles();
     if (cfg.proxy && (!state.status || !state.status.proxy)) updateProxyStatusUI(cfg.proxy);
 
-    if (cfg.tuning) {
+    if (cfg.tuning && !formHeld('tuning')) {
       const tun = cfg.tuning;
       updateMtuDisplay(tun.wg_mtu ?? 1420);
       $('tuning-tcp-bbr').checked = tun.tcp_bbr !== false;
@@ -2287,17 +2779,17 @@
     const isExcl = mode === 'exclude';
     const checked = isExcl ? state.excludedUids.has(a.uid) : state.selectedUids.has(a.uid);
     const rowCls = checked ? (isExcl ? ' excluded-checked' : ' checked') : '';
-    const dataAttr = isExcl ? `data-excl-uid="${a.uid}"` : `data-uid="${a.uid}"`;
+    const dataAttr = isExcl ? `data-excl-uid="${Number(a.uid)}"` : `data-uid="${Number(a.uid)}"`;
     const iconUrl = appIconUrl(a.package);
     return `<label class="app-row${rowCls}">
       <input type="checkbox" ${dataAttr} ${checked ? 'checked' : ''}>
       <span class="app-ico-wrap">
-        <img class="app-ico" src="${iconUrl}" loading="lazy" alt="" onerror="this.classList.add('hidden');this.nextElementSibling.classList.remove('hidden')">
-        <span class="app-avatar hidden" style="background:hsl(${hue},58%,42%)">${esc(initial)}</span>
+        <img class="app-ico" src="${iconUrl}" loading="lazy" alt="" data-ico-fallback>
+        <span class="app-avatar hidden" style="background:hsl(${hue},58%,32%)">${esc(initial)}</span>
       </span>
       <span class="app-info">
         <span class="app-label">${esc(label)}</span>
-        <span class="app-sub">${esc(a.package)} · UID ${a.uid}</span>
+        <span class="app-sub">${pkgWrapHtml(a.package)} <span class="app-uid">· UID ${Number(a.uid)}</span></span>
       </span>
     </label>`;
   }
@@ -2355,112 +2847,355 @@
     el.innerHTML = filtered.map((a) => renderAppRowHTML(a, 'mitm')).join('');
   }
 
+  // Package name that may wrap after its dots (never cut off).
+  function pkgWrapHtml(pkg) {
+    return esc(pkg).replace(/\./g, '.<wbr>');
+  }
   function renderAppIconHTML(a) {
     const label = a.label || a.package;
     const initial = (label.trim()[0] || '?').toUpperCase();
     const hue = appAvatarHue(a.package);
     const iconUrl = appIconUrl(a.package);
     return `<span class="app-ico-wrap">
-      <img class="app-ico" src="${iconUrl}" loading="lazy" alt="" onerror="this.classList.add('hidden');this.nextElementSibling.classList.remove('hidden')">
-      <span class="app-avatar hidden" style="background:hsl(${hue},58%,42%)">${esc(initial)}</span>
+      <img class="app-ico" src="${iconUrl}" loading="lazy" alt="" data-ico-fallback>
+      <span class="app-avatar hidden" style="background:hsl(${hue},58%,32%)">${esc(initial)}</span>
     </span>
     <span class="app-info">
       <span class="app-label">${esc(label)}</span>
-      <span class="app-sub">${esc(a.package)} · UID ${a.uid}</span>
+      <span class="app-sub">${pkgWrapHtml(a.package)} <span class="app-uid">· UID ${Number(a.uid)}</span></span>
     </span>`;
   }
 
-  function renderFirewallApps() {
-    const el = $('fw-list');
-    if (!el) return;
-    if (!state.apps) {
-      el.innerHTML = `<p class="empty">${esc(t('Loading installed apps…'))}</p>`;
-      return;
+  // Firewall rule: Wi-Fi / mobile / roaming-only / local network, optionally on a schedule
+  // (sched_days bitmask Mon = bit 0, window in minutes; start == end = all day).
+  function fwNormalize(r) {
+    return {
+      uid: Number(r.uid),
+      block_wifi: !!r.block_wifi,
+      block_mobile: !!r.block_mobile,
+      block_roaming: !!r.block_roaming,
+      block_lan: !!r.block_lan,
+      sched_days: Number(r.sched_days || 0) & 127,
+      sched_start: Math.min(1439, Number(r.sched_start || 0)),
+      sched_end: Math.min(1439, Number(r.sched_end || 0)),
+    };
+  }
+  const fwBlocksAny = (r) => !!(r && (r.block_wifi || r.block_mobile || r.block_roaming || r.block_lan));
+  const fwHHMM = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+  const fwMin = (v) => { const [h, m] = String(v || '0:0').split(':').map(Number); return Math.min(1439, (h || 0) * 60 + (m || 0)); };
+  function fwDayNames() {
+    // Mon … Sun in the UI language (2024-01-01 was a Monday).
+    let fmt;
+    try { fmt = new Intl.DateTimeFormat(document.documentElement.lang || undefined, { weekday: 'narrow' }); } catch (_) { fmt = null; }
+    return [0, 1, 2, 3, 4, 5, 6].map((i) => (fmt ? fmt.format(new Date(2024, 0, 1 + i)) : 'MTWTFSS'[i]));
+  }
+  function fwScheduleLabel(r) {
+    if (!r.sched_days) return '';
+    const names = fwDayNames();
+    const days = r.sched_days === 127 ? t('Every day') : r.sched_days === 31 ? t('Weekdays') : r.sched_days === 96 ? t('Weekend')
+      : names.filter((_, i) => r.sched_days & (1 << i)).join(' ');
+    const win = r.sched_start === r.sched_end ? t('All day') : `${fwHHMM(r.sched_start)}–${fwHHMM(r.sched_end)}`;
+    return `${days} · ${win}`;
+  }
+  // Firewall edits go out as per-app `firewall_set` ops, so rules the daemon added since
+  // the last load (new apps blocked automatically) are never overwritten. uid -> rule
+  // before the first unsaved edit (null: none), used to roll back a failed save.
+  let fwPending = new Map();
+  function fwSetRule(uid, patch) {
+    const cur = state.firewallMap.get(uid) || fwNormalize({ uid });
+    if (!fwPending.has(uid)) fwPending.set(uid, state.firewallMap.get(uid) || null);
+    const next = fwNormalize({ ...cur, ...patch, uid });
+    if (!fwBlocksAny(next)) state.firewallMap.delete(uid);
+    else state.firewallMap.set(uid, next);
+    return next;
+  }
+  // Focus mode (v1.0.147): the apps marked "Focus" lose Wi-Fi and mobile data for a while
+  // ("Focus now", at most a day) or at set times. iptables.sh applies it with the firewall.
+  function focusState() {
+    return state.focus || { uids: [], sched_days: 0, sched_start: 0, sched_end: 0, until: 0 };
+  }
+  function focusHas(uid) {
+    return focusState().uids.includes(Number(uid));
+  }
+  function focusNowOn() {
+    return focusState().until * 1000 > Date.now();
+  }
+  function focusSchedOn() {
+    const f = focusState();
+    if (!f.sched_days) return false;
+    const d = new Date();
+    const dow = (d.getDay() + 6) % 7;
+    if (!(f.sched_days & (1 << dow))) return false;
+    const m = d.getHours() * 60 + d.getMinutes();
+    if (f.sched_start === f.sched_end) return true;
+    return f.sched_start < f.sched_end ? m >= f.sched_start && m < f.sched_end : m >= f.sched_start || m < f.sched_end;
+  }
+  function renderFocus() {
+    const box = $('fw-focus');
+    if (!box) return;
+    const f = focusState();
+    const nowOn = focusNowOn();
+    const n = f.uids.length;
+    let txt;
+    if (!n) txt = t('Mark apps with Focus in the list below.');
+    else {
+      let st;
+      if (nowOn) {
+        const time = new Date(f.until * 1000).toLocaleTimeString(document.documentElement.lang || undefined, { hour: '2-digit', minute: '2-digit' });
+        st = t('On until {time}', { time });
+      } else st = focusSchedOn() ? t('On by schedule') : t('Off');
+      txt = `${st} · ${t('{n} apps', { n })}`;
     }
-    const scoped = state.apps.filter(matchesAppScope);
+    $('focus-status').textContent = txt;
+    box.classList.toggle('focus-active', !!n && (nowOn || focusSchedOn()));
+    $('focus-stop').classList.toggle('hidden', !nowOn);
+    const sched = !!f.sched_days;
+    $('focus-sched-on').checked = sched;
+    $('focus-sched').classList.toggle('hidden', !sched);
+    const names = fwDayNames();
+    $('focus-days').innerHTML = names.map((nm, i) => `<button type="button" class="fw-day${f.sched_days & (1 << i) ? ' on' : ''}" data-focus-day="${i}" aria-pressed="${!!(f.sched_days & (1 << i))}">${esc(nm)}</button>`).join('');
+    if (document.activeElement !== $('focus-start')) $('focus-start').value = fwHHMM(f.sched_start);
+    if (document.activeElement !== $('focus-end')) $('focus-end').value = fwHHMM(f.sched_end);
+  }
+  // The app rows only show the Focus mark: redraw the rows whose mark changed.
+  function renderFocusRows(a, b) {
+    if (!state.apps || state.appsMode !== 'firewall') return;
+    const sa = new Set(a);
+    const sb = new Set(b);
+    [...sa].filter((u) => !sb.has(u)).concat([...sb].filter((u) => !sa.has(u))).forEach(renderFirewallRow);
+  }
+  async function saveFocus(patch, okMsg) {
+    const prev = { ...focusState(), uids: [...focusState().uids] };
+    state.focus = { ...prev, ...patch };
+    renderFocus();
+    renderFocusRows(prev.uids, focusState().uids);
+    try {
+      await savePartialConfig({ focus_mode: state.focus }, okMsg);
+    } catch (err) {
+      const failed = focusState().uids;
+      state.focus = prev;
+      renderFocus();
+      renderFocusRows(failed, prev.uids);
+      toast(t('Firewall save failed: {msg}', { msg: err.message }));
+    }
+  }
+
+  function renderFwDetail(a, r) {
+    const names = fwDayNames();
+    const sched = !!r.sched_days;
+    const opt = (key, label, hint) => `<label class="fw-opt">
+        <span class="fw-opt-text"><strong>${esc(label)}</strong><span class="muted small">${esc(hint)}</span></span>
+        <span class="switch switch-sm"><input type="checkbox" role="switch" data-fw-opt="${key}" data-uid="${Number(a.uid)}"${r[key] ? ' checked' : ''}><span class="slider"></span></span>
+      </label>`;
+    return `<div class="fw-detail" data-fw-detail="${Number(a.uid)}">
+      <div class="fw-group-title">${esc(t('Block'))}</div>
+      ${opt('block_wifi', t('Wi-Fi'), t('No internet over Wi-Fi'))}
+      ${opt('block_mobile', t('Mobile data'), t('No internet over mobile data'))}
+      ${opt('block_roaming', t('Only while roaming'), t('Mobile data is blocked abroad only'))}
+      ${opt('block_lan', t('Local network'), t('Router, printers and other devices; DNS keeps working'))}
+      <div class="fw-group-title">${esc(t('Schedule'))}</div>
+      <label class="fw-opt">
+        <span class="fw-opt-text"><strong>${esc(t('Only at set times'))}</strong><span class="muted small">${esc(t('Outside these times the app is not blocked'))}</span></span>
+        <span class="switch switch-sm"><input type="checkbox" role="switch" data-fw-sched-on="${Number(a.uid)}"${sched ? ' checked' : ''}><span class="slider"></span></span>
+      </label>
+      <div class="fw-sched${sched ? '' : ' hidden'}">
+        <div class="fw-days">${names.map((n, i) => `<button type="button" class="fw-day${r.sched_days & (1 << i) ? ' on' : ''}" data-fw-day="${i}" data-uid="${Number(a.uid)}" aria-pressed="${!!(r.sched_days & (1 << i))}">${esc(n)}</button>`).join('')}</div>
+        <div class="fw-times">
+          <label>${esc(t('From'))} <input type="time" data-fw-time="sched_start" data-uid="${Number(a.uid)}" value="${fwHHMM(r.sched_start)}"></label>
+          <label>${esc(t('To'))} <input type="time" data-fw-time="sched_end" data-uid="${Number(a.uid)}" value="${fwHHMM(r.sched_end)}"></label>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  // App lists keep the HTML of each row they drew, so a chip tap redraws one row (focus stays
+  // on the tapped control) and a config reload that changes nothing leaves the DOM alone.
+  function listFocusKey(el) {
+    const a = document.activeElement;
+    if (!a || a === el || !el.contains(a)) return null;
+    const attrs = [...a.attributes].filter((x) => x.name.startsWith('data-'));
+    if (!attrs.length) return null;
+    return a.tagName.toLowerCase() + attrs.map((x) => `[${x.name}="${String(x.value).replace(/["\\]/g, '\\$&')}"]`).join('');
+  }
+  function restoreListFocus(el, key) {
+    if (!key) return;
+    const n = el.querySelector(key);
+    if (n && document.activeElement !== n) {
+      try { n.focus({ preventScroll: true }); } catch (_) { n.focus(); }
+    }
+  }
+  // view = { html, rows: [row HTML], apps: [app per row] } of what `el` shows now.
+  function writeAppList(el, view, rows, apps, keep) {
+    const html = rows.join('');
+    if (keep && view.html === html && el.childElementCount === rows.length) return;
+    const key = listFocusKey(el);
+    el.innerHTML = html;
+    view.html = html;
+    view.rows = rows;
+    view.apps = apps;
+    restoreListFocus(el, key);
+  }
+  function writeAppListEmpty(el, view, html, keep) {
+    if (keep && view.html === html) return;
+    el.innerHTML = html;
+    view.html = html;
+    view.rows = null;
+    view.apps = null;
+  }
+  // Redraws the rows of `uid` only; false when the whole list has to be drawn instead.
+  function patchAppListRows(el, view, uid, visible, rowHtml) {
+    if (!view.rows || el.childElementCount !== view.rows.length) return false;
+    const idx = [];
+    view.apps.forEach((a, i) => { if (a.uid === uid) idx.push(i); });
+    if (!idx.length || !idx.every((i) => visible(view.apps[i]))) return false;
+    const key = listFocusKey(el);
+    idx.forEach((i) => {
+      const next = rowHtml(view.apps[i]);
+      if (next === view.rows[i]) return;
+      el.children[i].outerHTML = next;
+      view.rows[i] = next;
+    });
+    view.html = view.rows.join('');
+    restoreListFocus(el, key);
+    return true;
+  }
+
+  const fwView = { html: null, rows: null, apps: null };
+  function fwAppVisible(a, q) {
+    if (!matchesAppScope(a)) return false;
+    if (state.fwFilter === 'blocked' && !fwBlocksAny(state.firewallMap.get(a.uid))) return false;
+    return matchesAppQuery(a, q);
+  }
+  function fwItemHTML(a) {
+    const r = state.firewallMap.get(a.uid) || fwNormalize({ uid: a.uid });
+    const wifiOn = !!r.block_wifi;
+    const mobOn = !!r.block_mobile;
+    const open = state.fwOpenUid === a.uid;
+    const tags = [
+      r.block_roaming ? `<span class="fw-tag">${esc(t('Roaming'))}</span>` : '',
+      r.block_lan ? `<span class="fw-tag">${esc(t('LAN'))}</span>` : '',
+      r.sched_days ? `<span class="fw-tag fw-tag-time">${esc(fwScheduleLabel(r))}</span>` : '',
+    ].join('');
+    const name = a.label || a.package || `UID ${Number(a.uid)}`;
+    return `<div class="fw-item${open ? ' open' : ''}"><div class="app-row${fwBlocksAny(r) ? ' excluded-checked' : ''}">
+          ${renderAppIconHTML(a)}
+          <div class="fw-toggles" role="group" aria-label="${esc(name)}">
+            <button type="button" class="fw-chip${wifiOn ? ' fw-on' : ''}" data-fw-wifi="${Number(a.uid)}" aria-pressed="${!!wifiOn}" aria-label="${esc(t('Block Wi-Fi for {app}', { app: name }))}">${esc(t('Wi-Fi'))}</button>
+            <button type="button" class="fw-chip${mobOn ? ' fw-on' : ''}" data-fw-mobile="${Number(a.uid)}" aria-pressed="${!!mobOn}" aria-label="${esc(t('Block mobile data (5G) for {app}', { app: name }))}">5G</button>
+            <button type="button" class="fw-chip${focusHas(a.uid) ? ' focus-on' : ''}" data-fw-focus="${Number(a.uid)}" aria-pressed="${focusHas(a.uid)}" aria-label="${esc(t('Focus mode for {app}', { app: name }))}">${esc(t('Focus'))}</button>
+            <button type="button" class="fw-more" data-fw-more="${Number(a.uid)}" aria-expanded="${open}" aria-label="${esc(t('More firewall options'))}">${open ? '▴' : '▾'}</button>
+          </div>
+        </div>${tags ? `<div class="fw-tags">${tags}</div>` : ''}${open ? renderFwDetail(a, r) : ''}</div>`;
+  }
+  function fwUpdateCounts() {
     const fwCnt = countInstalledFirewall();
-    $('fw-total-count').textContent = scoped.length;
     $('fw-blocked-chip').textContent = fwCnt;
     $('fw-tab-count').textContent = fwCnt;
     $('fw-count-badge').textContent = fwCnt;
-    const q = $('fw-search').value.trim().toLowerCase();
-    const filtered = scoped.filter((a) => {
-      const rule = state.firewallMap.get(a.uid);
-      const isBlocked = !!(rule && (rule.block_wifi || rule.block_mobile));
-      if (state.fwFilter === 'blocked' && !isBlocked) return false;
-      return matchesAppQuery(a, q);
-    });
-    if (!filtered.length) {
-      el.innerHTML = `<p class="empty">${esc(t('No matching apps found.'))}</p>`;
-      return;
-    }
-    el.innerHTML = filtered
-      .map((a) => {
-        const r = state.firewallMap.get(a.uid) || { block_wifi: false, block_mobile: false };
-        const wifiOn = !!r.block_wifi;
-        const mobOn = !!r.block_mobile;
-        return `<div class="app-row${wifiOn || mobOn ? ' excluded-checked' : ''}">
-          ${renderAppIconHTML(a)}
-          <div class="fw-toggles">
-            <button type="button" class="fw-chip${wifiOn ? ' fw-on' : ''}" data-fw-wifi="${a.uid}">${esc(t('Wi-Fi'))}</button>
-            <button type="button" class="fw-chip${mobOn ? ' fw-on' : ''}" data-fw-mobile="${a.uid}">5G</button>
-          </div>
-        </div>`;
-      })
-      .join('');
   }
 
-  function renderExcludedApps() {
-    const el = $('excl-list');
+  // keep: leave the list as it is when it would come out the same (config reloads).
+  function renderFirewallApps(keep) {
+    const el = $('fw-list');
+    if (!el) return;
+    keep = keep === true;
     if (!state.apps) {
-      el.innerHTML = `<p class="empty">${esc(t('Loading installed apps…'))}</p>`;
+      writeAppListEmpty(el, fwView, `<p class="empty">${esc(t('Loading installed apps…'))}</p>`, keep);
       return;
     }
     const scoped = state.apps.filter(matchesAppScope);
+    $('fw-total-count').textContent = scoped.length;
+    fwUpdateCounts();
+    const q = $('fw-search').value.trim().toLowerCase();
+    const filtered = scoped.filter((a) => fwAppVisible(a, q));
+    if (!filtered.length) {
+      writeAppListEmpty(el, fwView, `<p class="empty">${esc(t('No matching apps found.'))}</p>`, keep);
+      return;
+    }
+    writeAppList(el, fwView, filtered.map(fwItemHTML), filtered, keep);
+  }
+  // One app changed (chip tap, options): redraw its row only.
+  function renderFirewallRow(uid) {
+    const el = $('fw-list');
+    if (!el) return;
+    const q = $('fw-search').value.trim().toLowerCase();
+    if (!state.apps || !patchAppListRows(el, fwView, uid, (a) => fwAppVisible(a, q), fwItemHTML)) {
+      renderFirewallApps();
+      return;
+    }
+    fwUpdateCounts();
+  }
+
+  const exclView = { html: null, rows: null, apps: null };
+  function exclAppVisible(a, q) {
+    if (!matchesAppScope(a)) return false;
+    if (state.exclFilter === 'excluded' && !state.excludedUids.has(a.uid)) return false;
+    if (state.exclFilter === 'gaming' && !state.gamingUids.has(a.uid)) return false;
+    if (state.exclFilter === 'vpn' && !state.vpnIncludeUids.has(a.uid)) return false;
+    if (state.exclFilter === 'novpn' && !state.vpnExcludeUids.has(a.uid)) return false;
+    return matchesAppQuery(a, q);
+  }
+  function exclItemHTML(a) {
+    const showVpn = state.vpnMode === 'include';
+    const showNoVpn = noVpnAvailable();
+    const isExcl = state.excludedUids.has(a.uid);
+    const isGame = state.gamingUids.has(a.uid);
+    const isDns = state.dnsDirectUids.has(a.uid);
+    const isVpn = state.vpnIncludeUids.has(a.uid);
+    const name = a.label || a.package || `UID ${Number(a.uid)}`;
+    return `<div class="app-row${isExcl ? ' excluded-checked' : ''}">
+          <input type="checkbox" data-excl-uid="${Number(a.uid)}" ${isExcl ? 'checked' : ''} aria-label="${esc(t('Bypass {app}', { app: name }))}">
+          ${renderAppIconHTML(a)}
+          <div class="fw-toggles" role="group" aria-label="${esc(name)}">
+            <button type="button" class="fw-chip${isGame ? ' game-on' : ''}" data-game-uid="${Number(a.uid)}" aria-pressed="${!!isGame}" aria-label="${esc(t('Game bypass for {app}', { app: name }))}">${esc(t('Game'))}</button>
+            <button type="button" class="fw-chip${isDns ? ' game-on' : ''}" data-dnsdirect-uid="${Number(a.uid)}" aria-pressed="${!!isDns}" aria-label="${esc(t('Direct DNS for {app}', { app: name }))}" title="${esc(t('Its own DNS goes straight to the network'))}">DNS</button>
+            ${showVpn ? `<button type="button" class="fw-chip${isVpn ? ' vpn-on' : ''}" data-vpn-uid="${Number(a.uid)}" aria-pressed="${!!isVpn}" aria-label="${esc(t('VPN for {app}', { app: name }))}">VPN</button>` : ''}
+            ${showNoVpn && !isExcl ? `<button type="button" class="fw-chip${state.vpnExcludeUids.has(a.uid) ? ' vpn-on' : ''}" data-novpn-uid="${Number(a.uid)}" aria-pressed="${state.vpnExcludeUids.has(a.uid)}" aria-label="${esc(t('No VPN for {app}', { app: name }))}">${esc(t('No VPN'))}</button>` : ''}
+          </div>
+        </div>`;
+  }
+  function exclUpdateCounts() {
     const exclCnt = countInstalledUids(state.excludedUids);
-    const gameCnt = countInstalledUids(state.gamingUids);
-    const vpnCnt = countInstalledUids(state.vpnIncludeUids);
-    $('excl-total-count').textContent = scoped.length;
     $('excluded-app-count').textContent = exclCnt;
     $('excluded-tab-count').textContent = exclCnt;
     $('settings-excluded-pill').textContent = exclCnt;
-    $('gaming-app-count').textContent = gameCnt;
-    $('vpn-include-count').textContent = vpnCnt;
+    $('gaming-app-count').textContent = countInstalledUids(state.gamingUids);
+    $('vpn-include-count').textContent = countInstalledUids(state.vpnIncludeUids);
+  }
+
+  // keep: leave the list as it is when it would come out the same (config reloads).
+  function renderExcludedApps(keep) {
+    const el = $('excl-list');
+    keep = keep === true;
+    if (!state.apps) {
+      writeAppListEmpty(el, exclView, `<p class="empty">${esc(t('Loading installed apps…'))}</p>`, keep);
+      return;
+    }
+    const scoped = state.apps.filter(matchesAppScope);
+    $('excl-total-count').textContent = scoped.length;
+    exclUpdateCounts();
     $('chip-vpn-include-filter').classList.toggle('hidden', state.vpnMode !== 'include');
     syncNoVpnUI();
 
     const q = $('excl-search').value.trim().toLowerCase();
-    const filtered = scoped.filter((a) => {
-      if (state.exclFilter === 'excluded' && !state.excludedUids.has(a.uid)) return false;
-      if (state.exclFilter === 'gaming' && !state.gamingUids.has(a.uid)) return false;
-      if (state.exclFilter === 'vpn' && !state.vpnIncludeUids.has(a.uid)) return false;
-      if (state.exclFilter === 'novpn' && !state.vpnExcludeUids.has(a.uid)) return false;
-      return matchesAppQuery(a, q);
-    });
+    const filtered = scoped.filter((a) => exclAppVisible(a, q));
     if (!filtered.length) {
-      el.innerHTML = `<p class="empty">${esc(t('No matching apps found.'))}</p>`;
+      writeAppListEmpty(el, exclView, `<p class="empty">${esc(t('No matching apps found.'))}</p>`, keep);
       return;
     }
-    const showVpn = state.vpnMode === 'include';
-    const showNoVpn = noVpnAvailable();
-    el.innerHTML = filtered
-      .map((a) => {
-        const isExcl = state.excludedUids.has(a.uid);
-        const isGame = state.gamingUids.has(a.uid);
-        const isDns = state.dnsDirectUids.has(a.uid);
-        const isVpn = state.vpnIncludeUids.has(a.uid);
-        return `<div class="app-row${isExcl ? ' excluded-checked' : ''}">
-          <input type="checkbox" data-excl-uid="${a.uid}" ${isExcl ? 'checked' : ''} aria-label="${esc(t('Bypass {app}', { app: a.label || a.package }))}">
-          ${renderAppIconHTML(a)}
-          <div class="fw-toggles">
-            <button type="button" class="fw-chip${isGame ? ' game-on' : ''}" data-game-uid="${a.uid}">${esc(t('Game'))}</button>
-            <button type="button" class="fw-chip${isDns ? ' game-on' : ''}" data-dnsdirect-uid="${a.uid}" title="${esc(t('Its own DNS goes straight to the network'))}">DNS</button>
-            ${showVpn ? `<button type="button" class="fw-chip${isVpn ? ' vpn-on' : ''}" data-vpn-uid="${a.uid}">VPN</button>` : ''}
-            ${showNoVpn && !isExcl ? `<button type="button" class="fw-chip${state.vpnExcludeUids.has(a.uid) ? ' vpn-on' : ''}" data-novpn-uid="${a.uid}" aria-pressed="${state.vpnExcludeUids.has(a.uid)}">${esc(t('No VPN'))}</button>` : ''}
-          </div>
-        </div>`;
-      })
-      .join('');
+    writeAppList(el, exclView, filtered.map(exclItemHTML), filtered, keep);
+  }
+  // One app changed (chip tap): redraw its row only.
+  function renderExcludedRow(uid) {
+    const el = $('excl-list');
+    if (!el) return;
+    const q = $('excl-search').value.trim().toLowerCase();
+    if (!state.apps || !patchAppListRows(el, exclView, uid, (a) => exclAppVisible(a, q), exclItemHTML)) {
+      renderExcludedApps();
+      return;
+    }
+    exclUpdateCounts();
+    syncNoVpnUI();
   }
 
   // WireGuard-only exclude (v1.0.130): in Exclude mode with WireGuard on, "No VPN" keeps an
@@ -2481,6 +3216,11 @@
     }
   }
 
+  function setPressedOption(button, active) {
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  }
+
   function switchAppsMode(mode) {
     state.appsMode = mode;
     $('apps-pane-mitm').classList.toggle('hidden', mode !== 'mitm');
@@ -2488,7 +3228,7 @@
     $('apps-pane-exclude').classList.toggle('hidden', mode !== 'exclude');
     $('apps-mode-bar')
       .querySelectorAll('[data-apps-mode]')
-      .forEach((b) => b.classList.toggle('active', b.dataset.appsMode === mode));
+      .forEach((b) => setPressedOption(b, b.dataset.appsMode === mode));
     if (state.apps) {
       if (mode === 'exclude') renderExcludedApps();
       else if (mode === 'firewall') renderFirewallApps();
@@ -2510,6 +3250,35 @@
     'adguard-popup-blocker',
     'adguard-disable-amp',
   ]);
+  // Text typed in a script's editor or "off on site" field survives re-renders (another
+  // save, a reload, the background sync); key `${script id}:${field}`.
+  const usDrafts = new Map();
+  const US_DRAFT_FIELDS = [['dom', 'data-us-editdom'], ['code', 'data-us-editcode'], ['off', 'data-us-offin']];
+  function usDraftKey(input) {
+    const box = input.closest('[data-us-opts-for]');
+    const f = box && US_DRAFT_FIELDS.find(([, attr]) => input.hasAttribute(attr));
+    return f ? `${box.dataset.usOptsFor}:${f[0]}` : null;
+  }
+  function usRestoreDrafts(el, focusKey, caret) {
+    el.querySelectorAll('[data-us-opts-for]').forEach((box) => {
+      US_DRAFT_FIELDS.forEach(([field, attr]) => {
+        const input = box.querySelector(`[${attr}]`);
+        const key = `${box.dataset.usOptsFor}:${field}`;
+        if (!input || !usDrafts.has(key)) return;
+        input.value = usDrafts.get(key);
+        if (field !== 'off') { const d = input.closest('details'); if (d) d.open = true; }
+        if (key === focusKey) {
+          input.focus();
+          try { input.setSelectionRange(caret, caret); } catch {}
+        }
+      });
+    });
+  }
+  $('userscripts-list')?.addEventListener('input', (e) => {
+    const key = usDraftKey(e.target);
+    if (key) usDrafts.set(key, e.target.value);
+  });
+
   function renderUserScripts() {
     const el = $('userscripts-list');
     const pill = $('userscripts-count-pill');
@@ -2523,6 +3292,9 @@
       renderDiscoverUserScripts();
       return;
     }
+    const focused = document.activeElement && el.contains(document.activeElement) ? document.activeElement : null;
+    const focusKey = focused ? usDraftKey(focused) : null;
+    const caret = focused && typeof focused.selectionStart === 'number' ? focused.selectionStart : 0;
     el.innerHTML = list
       .map((u, idx) => {
         const isBuiltin = !!u.builtin || BUILTIN_US_IDS.has(u.id);
@@ -2547,7 +3319,7 @@
           <div class="list-actions">
             <button type="button" class="btn btn-icon us-opts-btn${usOptsOpen.has(u.id) ? ' active' : ''}" data-us-opts="${idx}" aria-expanded="${usOptsOpen.has(u.id)}" aria-label="${esc(t('Script options'))}">${TUNE_SVG}</button>
             <label class="switch switch-sm">
-              <input type="checkbox" data-us-toggle="${idx}" ${u.enabled ? 'checked' : ''}>
+              <input type="checkbox" role="switch" aria-label="${esc(u.name || u.id)}" data-us-toggle="${idx}" ${u.enabled ? 'checked' : ''}>
               <span class="slider"></span>
             </label>
             ${
@@ -2559,6 +3331,7 @@
         </div>${usOptsOpen.has(u.id) ? renderUsOpts(u, idx) : ''}`;
       })
       .join('');
+    usRestoreDrafts(el, focusKey, caret);
     renderDiscoverUserScripts();
   }
 
@@ -2566,7 +3339,7 @@
   function renderUsOpts(u, idx) {
     const opt = (key, title, desc) => `<label class="us-opt">
         <span class="us-opt-text"><span class="us-opt-title">${esc(title)}</span><span class="setting-desc">${esc(desc)}</span></span>
-        <span class="switch switch-sm"><input type="checkbox" data-us-opt="${key}" data-us-idx="${idx}" ${u[key] ? 'checked' : ''}><span class="slider"></span></span>
+        <span class="switch switch-sm"><input type="checkbox" role="switch" data-us-opt="${key}" data-us-idx="${idx}" ${u[key] ? 'checked' : ''}><span class="slider"></span></span>
       </label>`;
     const errs = usErrors[u.id] || [];
     const errRows = errs
@@ -2581,7 +3354,7 @@
     const offBlock = `<div class="us-off">
         <span class="us-opt-title">${esc(t('Off on these sites'))}</span>
         <div class="us-off-chips">${off.map((h, i) => `<span class="badge us-off-chip">${esc(h)}<button type="button" class="us-chip-x" data-us-offdel="${idx}:${i}" aria-label="${esc(t('Remove'))}">×</button></span>`).join('') || `<span class="setting-desc">${esc(t('Runs on every site it matches.'))}</span>`}</div>
-        <div class="us-off-add"><input type="text" class="us-off-input" data-us-offin="${idx}" placeholder="example.com" autocapitalize="off" spellcheck="false"><button type="button" class="btn btn-xs" data-us-offadd="${idx}">${esc(t('Add'))}</button></div>
+        <div class="us-off-add"><input type="text" class="us-off-input" data-us-offin="${idx}" placeholder="example.com" aria-label="${esc(t('Off on these sites'))}" autocapitalize="off" spellcheck="false"><button type="button" class="btn btn-xs" data-us-offadd="${idx}">${esc(t('Add'))}</button></div>
       </div>`;
     const m = usMeta[u.id];
     const grants = m ? (m.grants || []).filter((g) => g && g !== 'none') : [];
@@ -2596,14 +3369,15 @@
     const editBlock = u.source_url
       ? ''
       : `<details class="us-edit"><summary class="us-opt-title">${esc(t('Edit script'))}</summary>
-          <input type="text" class="us-edit-domains" data-us-editdom="${idx}" value="${esc((u.domains || []).join(', '))}" placeholder="${esc(t('Domains (comma-separated, or *)'))}">
-          <textarea class="us-edit-code" data-us-editcode="${idx}" rows="8" spellcheck="false">${esc(u.code || '')}</textarea>
+          <input type="text" class="us-edit-domains" data-us-editdom="${idx}" aria-label="${esc(t('Domains'))}" value="${esc((u.domains || []).join(', '))}" placeholder="${esc(t('Domains (comma-separated, or *)'))}">
+          <textarea class="us-edit-code" data-us-editcode="${idx}" aria-label="${esc(t('Edit script'))}" rows="8" spellcheck="false">${esc(u.code || '')}</textarea>
           <button type="button" class="btn btn-primary btn-xs" data-us-editsave="${idx}">${esc(t('Save'))}</button>
         </details>`;
     return `<div class="us-opts" data-us-opts-for="${esc(u.id)}">
       ${metaBlock}
       ${opt('mobile_hosts', t('Mobile sites'), t('Also run on the m. and mobile. versions of the sites this script names.'))}
       ${opt('desktop_mode', t('Desktop mode'), t('Load the sites this script names as the desktop site.'))}
+      ${u.source_url ? opt('allow_html', t('Allow HTML on strict sites'), t('For scripts that stop on YouTube or Google. Relaxes that page\'s Trusted Types protection while the script runs.')) : ''}
       ${offBlock}
       ${editBlock}
       ${u.source_url ? errBlock : ''}
@@ -2616,42 +3390,42 @@
       name: 'Bypass All Shortlinks',
       source: 'GreasyFork',
       url: 'https://update.greasyfork.org/scripts/431691/Bypass%20All%20Shortlinks.user.js',
-      desc: 'Skip link shorteners & countdowns automatically.',
+      desc: () => t('Skip link shorteners & countdowns automatically.'),
     },
     {
       id: 'pop-enable-copy',
       name: 'Enable Right-Click & Copy',
       source: 'GreasyFork',
       url: 'https://update.greasyfork.org/scripts/23772/Absolute%20Enable%20Right%20Click%20%26%20Copy.user.js',
-      desc: 'Restore copy, paste & text selection on locked sites.',
+      desc: () => t('Restore copy, paste & text selection on locked sites.'),
     },
     {
       id: 'pop-return-yt-dislike',
       name: 'Return YouTube Dislike',
       source: 'GitHub',
       url: 'https://raw.githubusercontent.com/Anarios/return-youtube-dislike/main/Extensions/UserScript/Return%20Youtube%20Dislike.user.js',
-      desc: 'Show dislike counts on YouTube.',
+      desc: () => t('Show dislike counts on YouTube.'),
     },
     {
       id: 'pop-pagetual',
       name: 'Pagetual (Auto Pager)',
       source: 'GreasyFork',
       url: 'https://update.greasyfork.org/scripts/438684/Pagetual.user.js',
-      desc: 'Auto-load next pages seamlessly while scrolling.',
+      desc: () => t('Auto-load next pages seamlessly while scrolling.'),
     },
     {
       id: 'pop-html5-speed',
       name: 'HTML5 Video Speed Controller',
       source: 'GreasyFork',
       url: 'https://update.greasyfork.org/scripts/381682/HTML5%E8%A7%86%E9%A2%91%E6%92%AD%E6%94%BE%E5%99%A8%E5%A2%9E%E5%BC%BA%E8%84%9A%E6%9C%AC.user.js',
-      desc: 'Speed & playback controls for web videos.',
+      desc: () => t('Speed & playback controls for web videos.'),
     },
     {
       id: 'pop-google-hit-hider',
       name: 'Google Hit Hider',
       source: 'GreasyFork',
       url: 'https://update.greasyfork.org/scripts/1682/Google%20Hit%20Hider%20by%20Domain%20%28Search%20Filter%20Block%20Sites%29.user.js',
-      desc: 'Hide unwanted domains from search results.',
+      desc: () => t('Hide unwanted domains from search results.'),
     },
   ];
 
@@ -2664,7 +3438,7 @@
       return `<div class="list-item us-discover-row">
         <div class="list-info">
           <div class="list-name">${esc(s.name)}</div>
-          <div class="us-discover-desc">${esc(t(s.desc))}</div>
+          <div class="us-discover-desc">${esc(typeof s.desc === 'function' ? s.desc() : t(s.desc))}</div>
           <div class="log-meta"><span class="badge badge-verified">✓ ${esc(s.source)}</span></div>
         </div>
         <div class="list-actions">
@@ -2682,6 +3456,9 @@
   let logsScrollPaused = false;
   let logsPendingRender = false;
 
+  // Domains whose Block/Allow is still saving: their row button stays disabled across
+  // re-renders, so a second tap cannot undo the rule straight away.
+  const pendingRules = new Set();
   function renderLogs() {
     renderLogSummary();
     const el = $('log-list');
@@ -2704,10 +3481,13 @@
     const liveOn = !!$('logs-autorefresh')?.checked;
     const userBlock = new Set((state.config && state.config.custom_block) || []);
     const userAllow = new Set((state.config && state.config.custom_allow) || []);
-    const sig = `${userBlock.size}:${userAllow.size}:${[...userBlock].slice(-1)}:${[...userAllow].slice(-1)}|${liveOn}|${state.logFilter}|${state.logApp}|${state.logGroup}|${q}|${filtered.length}|${first ? `${first.timestamp}:${first.domain}:${first.blocked}` : ''}|${last ? `${last.timestamp}:${last.domain}:${last.blocked}` : ''}`;
+    const selOn = !!state.logSelect;
+    const sel = state.logSel || new Set();
+    const sig = `${selOn ? `sel:${sel.size}:${[...sel].join(',').length}` : ''}|${userBlock.size}:${userAllow.size}:${[...userBlock].slice(-1)}:${[...userAllow].slice(-1)}|${liveOn}|${state.logFilter}|${state.logApp}|${state.logGroup}|${q}|${filtered.length}|${first ? `${first.timestamp}:${first.domain}:${first.blocked}` : ''}|${last ? `${last.timestamp}:${last.domain}:${last.blocked}` : ''}`;
     if (sig === lastLogsSig) return;
     lastLogsSig = sig;
     if (!filtered.length) {
+      state.logVisibleDomains = [];
       el.innerHTML = `<p class="empty">${esc(!liveOn && !state.logs.length ? t('Query logging is OFF — toggle Live ON to capture new queries.') : (state.logs.length ? t('No entries match this filter.') : t('No queries yet. Open any app or site and they appear here live.')))}</p>`;
       return;
     }
@@ -2741,6 +3521,7 @@
         rows.push({ ...l, _n: 1, _uids: new Set(l.uid ? [l.uid] : []) });
       }
     }
+    state.logVisibleDomains = [...new Set(rows.map((l) => l.domain))];
     el.innerHTML = rows
       .map((l) => {
         // A rule the user just added wins over what this (older) log entry recorded.
@@ -2753,27 +3534,32 @@
         const ICO_UNDO = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62c1.39-1.16 3.16-1.88 5.12-1.88 3.54 0 6.55 2.31 7.6 5.5l2.37-.78C21.08 11.03 17.15 8 12.5 8z"/></svg>';
         let act;
         let actTxt;
+        let actAria;
         let actIco;
         if (ruled) {
           act = ruled === 'block' ? 'unblock' : 'unallow';
           actTxt = esc(t('Undo'));
+          actAria = esc(t('Undo the rule for {domain}', { domain: l.domain }));
           actIco = ICO_UNDO;
         } else if (l.blocked) {
           act = 'allow';
           actTxt = esc(t('Allow'));
+          actAria = esc(t('Allow {domain}', { domain: l.domain }));
           actIco = ICO_CHECK;
         } else {
           act = 'block';
           actTxt = esc(t('Block'));
+          actAria = esc(t('Block {domain}', { domain: l.domain }));
           actIco = ICO_BLOCK;
         }
-        const reason = !ruled && l.blocked && l.reason ? `<span class="lg-reason">${esc(String(l.reason).replace(/_/g, ' '))}</span>` : '';
+        const reason = !ruled && l.blocked && l.reason ? `<span class="lg-reason">${esc(reasonLabel(l.reason))}</span>` : '';
         const uids = [...(l._uids || [])];
         const appChip = uids.length === 1
-          ? `<span class="lg-app" data-app-page="${uids[0]}">${esc(appInfo(uids[0]).label)}</span>`
+          ? `<span class="lg-app" data-app-page="${Number(uids[0])}">${esc(appInfo(uids[0]).label)}</span>`
           : uids.length > 1 ? `<span class="lg-app">${esc(t('{n} apps', { n: uids.length }))}</span>` : `<span class="lg-app lg-app-none">${esc(t('Unknown app'))}</span>`;
         const mixed = state.logGroup && l._b > 0 && l._b < l._n ? `<span>${esc(t('{n} blocked', { n: l._b }))}</span>` : '';
-        return `<div class="lg-row lg-tap lgr-${st}${ruled ? ' lgr-ruled' : ''}" data-domain-menu="${esc(l.domain)}" data-uid="${uids.length === 1 ? uids[0] : ''}">
+        const picked = selOn && sel.has(l.domain);
+        return `<div class="lg-row lg-tap lgr-${st}${ruled ? ' lgr-ruled' : ''}${picked ? ' lg-picked' : ''}" data-domain-menu="${esc(l.domain)}" data-uid="${uids.length === 1 ? Number(uids[0]) : ''}"${selOn ? ` role="checkbox" aria-checked="${picked}"` : ''}>
           <span class="lg-dot" aria-hidden="true"></span>
           <div class="lg-main">
             <div class="lg-top">
@@ -2784,18 +3570,24 @@
               <span class="lg-st">${stTxt}</span>
               <span>${esc((l.kind || 'dns').toUpperCase())}</span>
               <span>${fmtTime(l.timestamp)}</span>
-              ${l.blocked || l.cached ? '' : `<span>${l.latency_ms ?? 0} ms</span>`}
+              ${l.blocked || l.cached ? '' : `<span>${fmtUnit(l.latency_ms ?? 0, 'millisecond')}</span>`}
               ${reason}
               ${mixed}
               ${appChip}
             </div>
           </div>
-          <button type="button" class="lg-act lg-act-${act}" data-quick="${act}" data-domain="${esc(l.domain)}" aria-label="${actTxt} ${esc(l.domain)}" title="${actTxt}">${actIco}</button>
+          ${selOn
+            ? `<span class="lg-check${picked ? ' on' : ''}" aria-hidden="true">${picked ? ICO_CHECK : ''}</span>`
+            : `<button type="button" class="lg-act lg-act-${act}" data-quick="${act}" data-domain="${esc(l.domain)}"${pendingRules.has(l.domain) ? ' disabled aria-busy="true"' : ''} aria-label="${actAria}" title="${actTxt}">${actIco}</button>`}
         </div>`;
       })
       .join('');
   }
 
+  $('log-top-toggle').addEventListener('click', (event) => {
+    const button = event.currentTarget;
+    button.setAttribute('aria-expanded', String(button.getAttribute('aria-expanded') !== 'true'));
+  });
   function renderLogSummary() {
     const logs = state.logs || [];
     let blocked = 0;
@@ -2816,6 +3608,7 @@
     const box = $('log-top');
     if (!box) return;
     const items = [...top.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+    $('log-top-toggle').classList.toggle('hidden', !items.length);
     if (!items.length) {
       box.classList.add('hidden');
       return;
@@ -2830,8 +3623,21 @@
       .join('')}`;
   }
 
+  // A status asked for before the last protection toggle finished can carry the old
+  // on/off state; the toggle's own answer wins.
+  async function fetchStatus() {
+    const asked = Date.now();
+    const st = await api('/api/status');
+    if (st && typeof st.icon_key === 'string' && st.icon_key) state.iconKey = st.icon_key;
+    // Config revision (moves on every saved change): Site Scripts skips unchanged re-reads.
+    if (st && st.config_rev != null) { state.configRev = st.config_rev; state.configRevAt = Date.now(); }
+    if (st && (state.toggleBusy || asked < (state.toggleDoneAt || 0))) st.enabled = state.enabled;
+    state.statusKnown = true;
+    return st;
+  }
+
   async function refreshDashboard() {
-    const [status, stats] = await Promise.all([api('/api/status'), api('/api/stats')]);
+    const [status, stats] = await Promise.all([fetchStatus(), api('/api/stats')]);
     updateStatusUI(status);
     updateStatsUI(stats);
   }
@@ -2844,7 +3650,9 @@
   async function loadApps() {
     try {
       const data = await api('/api/apps', { timeout: 10000 });
-      state.apps = data.apps || [];
+      if (data && typeof data.icon_key === 'string' && data.icon_key) state.iconKey = data.icon_key;
+      // UIDs go into markup attributes: keep them numbers.
+      state.apps = (data.apps || []).map((x) => ({ ...x, uid: Number(x.uid) }));
       // Optional KernelSU WebUI native label enrichment
       try {
         if (window.ksu && typeof window.ksu.getPackagesInfo === 'function' && state.apps.length) {
@@ -2908,7 +3716,7 @@
     }
   }
 
-  async function checkForUpdates(force = false, onOpen = false) {
+  async function checkForUpdates(force = false, onOpen = false, quiet = false) {
     const btn = $('btn-check-update');
     const lbl = $('check-update-label');
     const pill = $('update-status-pill');
@@ -2940,17 +3748,17 @@
         if (force || dismissedUpdateVer !== res.latest_version) {
           openUpdateModal(res);
         }
-        if (force) toast(res.channel_switch ? t('Release build {v} available', { v: res.latest_version }) : t('Update available: {v}', { v: res.latest_version }), 3200);
+        if (force && !quiet) toast(res.channel_switch ? t('Release build {v} available', { v: res.latest_version }) : t('Update available: {v}', { v: res.latest_version }), 3200);
       } else {
         banner.classList.add('hidden');
         closeUpdateModal(false);
         pill.textContent = t('Up to date');
         pill.className = 'badge badge-allowed';
         pill.classList.remove('hidden');
-        if (force) toast(t('Up to date ({v})', { v: res.current_version || t('latest') }));
+        if (force && !quiet) toast(t('Up to date ({v})', { v: res.current_version || t('latest') }));
       }
     } catch (err) {
-      if (force) toast(t('Update check failed: {msg}', { msg: err.message }));
+      if (force && !quiet) toast(t('Update check failed: {msg}', { msg: err.message }));
       else if (onOpen) setTimeout(() => checkForUpdates(false, false).catch(() => {}), 15000);
     } finally {
       if (force && btn) {
@@ -2961,8 +3769,22 @@
     }
   }
 
+  // An older poll must not replace a newer app selection or resurrect cleared rows.
+  let logRequest = 0;
+  let appliedLogRequest = 0;
+  function resetClearedLogs() {
+    appliedLogRequest = ++logRequest;
+    state.logs = [];
+    logsPendingRender = false;
+    setLogSelect(false);
+  }
+
   async function refreshLogs() {
+    const request = ++logRequest;
+    const app = state.logApp;
     const data = await api(`/api/logs?limit=${state.logApp ? 300 : 400}${state.logApp ? `&uid=${encodeURIComponent(state.logApp)}` : ''}`);
+    if (request <= appliedLogRequest || app !== state.logApp) return;
+    appliedLogRequest = request;
     state.logs = data.logs || [];
     Object.assign(state.logApps, data.apps || {});
     syncLogAppFilter();
@@ -2974,8 +3796,23 @@
     renderLogs();
   }
 
+  // Userscript edits go out per script (by id), so a whole-array write from a stale copy
+  // never drops a script that was installed from the browser in the meantime.
+  function usOps(next) {
+    const prev = state.userscripts || [];
+    if ([...prev, ...next].some((u) => !u || !u.id)) return { userscripts: next };
+    const before = new Map(prev.map((u) => [u.id, JSON.stringify(u)]));
+    const ids = new Set(next.map((u) => u.id));
+    const ops = {};
+    const set = next.filter((u) => before.get(u.id) !== JSON.stringify(u));
+    const remove = prev.filter((u) => !ids.has(u.id)).map((u) => u.id);
+    if (set.length) ops.userscript_set = set;
+    if (remove.length) ops.userscript_remove = remove;
+    return Object.keys(ops).length ? ops : { userscripts: next };
+  }
   async function savePartialConfig(patch, okMsg) {
     const res = await api('/api/config', { method: 'POST', body: patch });
+    clearDirtyForPatch(patch);
     if (res.config) applyConfigUI(res.config);
     if (okMsg) toast(okMsg);
     refreshDashboard().catch(() => {});
@@ -2992,6 +3829,7 @@
   }
 
   async function quickRule(domain, action) {
+    if (pendingRules.has(domain)) return;
     if (!state.config) await loadConfig();
     const block = new Set(state.config.custom_block || []);
     const allow = new Set(state.config.custom_allow || []);
@@ -3017,6 +3855,7 @@
     const prevAllow = state.config.custom_allow;
     state.config.custom_block = [...block];
     state.config.custom_allow = [...allow];
+    pendingRules.add(domain);
     lastLogsSig = '';
     renderLogs();
     try {
@@ -3024,15 +3863,130 @@
     } catch (err) {
       state.config.custom_block = prevBlock;
       state.config.custom_allow = prevAllow;
+      throw err;
+    } finally {
+      pendingRules.delete(domain);
       lastLogsSig = '';
       renderLogs();
-      throw err;
     }
-    lastLogsSig = '';
-    renderLogs();
   }
 
   let suppressPopCount = 0;
+  // Overlays (privacy report, action menu) get their own history entry, so Android Back
+  // closes the top-most one instead of the screen under it.
+  let popWaiters = [];
+  function overlayPush(key) {
+    try {
+      if (!(history.state && history.state.ihOverlay === key)) history.pushState({ ihOverlay: key, ihTab: state.tab }, '');
+    } catch {}
+  }
+  // Resolves once the overlay's entry is gone, so a follow-up that pushes its own entry
+  // (opening a sheet from the menu) lands in the right place.
+  function overlayPop(key) {
+    return new Promise((resolve) => {
+      try {
+        if (history.state && history.state.ihOverlay === key) {
+          suppressPopCount++;
+          popWaiters.push(resolve);
+          history.back();
+          setTimeout(resolve, 400);
+          return;
+        }
+      } catch {}
+      resolve();
+    });
+  }
+
+  const bottomNav = document.querySelector('.bottom-nav');
+  const navButtons = [...bottomNav.querySelectorAll('.nav-btn[data-tab]')];
+  const navTrack = bottomNav.querySelector('.nav-track');
+  // One grid track is exactly one button, even at fractional viewport widths.
+  function moveNavIndicator() {
+    const button = bottomNav.querySelector('.nav-preview') || bottomNav.querySelector('.nav-btn.active');
+    const index = navButtons.indexOf(button);
+    if (index < 0) return;
+    navTrack.style.setProperty('--nav-offset', (index * 100) + '%');
+    bottomNav.classList.add('has-indicator');
+  }
+
+  // Preview the nearest tab while scrubbing. Only load a page on release.
+  let navDrag = null;
+  function previewNav(x) {
+    const next = navDrag.targets.reduce((best, item) =>
+      Math.abs(item.x - x) < Math.abs(best.x - x) ? item : best).button;
+    if (navDrag.preview === next) return;
+    navDrag.preview?.classList.remove('nav-preview');
+    navDrag.preview = next;
+    next.classList.add('nav-preview');
+    bottomNav.classList.add('scrubbing');
+    moveNavIndicator();
+  }
+  function finishNavDrag() {
+    if (!navDrag) return;
+    clearTimeout(navDrag.timer);
+    navDrag.preview?.classList.remove('nav-preview');
+    bottomNav.classList.remove('scrubbing');
+    navDrag = null;
+    moveNavIndicator();
+  }
+  bottomNav.addEventListener('touchstart', event => {
+    finishNavDrag();
+    if (event.touches.length !== 1) return;
+    const x = event.touches[0].clientX;
+    const targets = navButtons.map(button => {
+      const rect = button.getBoundingClientRect();
+      return { button, x: rect.left + rect.width / 2 };
+    });
+    navDrag = { x, targets, timer: setTimeout(() => previewNav(x), 220) };
+  }, { passive: true });
+  bottomNav.addEventListener('touchmove', event => {
+    if (!navDrag) return;
+    if (event.touches.length !== 1) return finishNavDrag();
+    const x = event.touches[0].clientX;
+    if (!navDrag.preview && Math.abs(x - navDrag.x) < 7) return;
+    clearTimeout(navDrag.timer);
+    previewNav(x);
+  }, { passive: true });
+  bottomNav.addEventListener('touchend', event => {
+    if (!navDrag) return;
+    const x = event.changedTouches[0].clientX;
+    if (event.touches.length || (!navDrag.preview && Math.abs(x - navDrag.x) < 7)) {
+      finishNavDrag();
+      return;
+    }
+    event.preventDefault();
+    previewNav(x);
+    const tab = navDrag.preview.dataset.tab;
+    if (tab !== state.tab) switchTab(tab);
+    finishNavDrag();
+  }, { passive: false });
+  bottomNav.addEventListener('touchcancel', finishNavDrag);
+  bottomNav.addEventListener('contextmenu', event => event.preventDefault());
+  window.addEventListener('blur', finishNavDrag);
+  window.addEventListener('resize', finishNavDrag);
+
+  // Tap ripple on buttons and rows (one element, removed when its animation ends).
+  const RIPPLE_SEL = '.btn, .cat-row, .seg-btn, .chip, .qa-btn, .lf-btn, .theme-card, .settings-hit';
+  document.addEventListener('pointerdown', (e) => {
+    if (e.button > 0) return;
+    const host = e.target.closest(RIPPLE_SEL);
+    if (!host || host.disabled) return;
+    try { if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return; } catch (_) { /* old WebView */ }
+    const r = host.getBoundingClientRect();
+    const size = Math.max(r.width, r.height) * 2.2;
+    const dot = document.createElement('span');
+    dot.className = 'rpl';
+    dot.style.width = dot.style.height = `${size}px`;
+    dot.style.left = `${e.clientX - r.left - size / 2}px`;
+    dot.style.top = `${e.clientY - r.top - size / 2}px`;
+    if (!host.classList.contains('rpl-host')) {
+      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+      host.classList.add('rpl-host');
+    }
+    host.appendChild(dot);
+    dot.addEventListener('animationend', () => dot.remove(), { once: true });
+    setTimeout(() => dot.remove(), 900);
+  }, { passive: true });
 
   function switchTab(tab, fromPop = false) {
     const prevTab = state.tab;
@@ -3044,18 +3998,28 @@
         try {
           // Opened from a sheet: reuse the sheet's history entry instead of stacking a new one.
           if (state.appReplaceHistory) history.replaceState({ ihTab: 'applog' }, '');
-          else history.pushState({ ihTab: 'applog' }, '');
+          else {
+            // Remember whether a tab entry sits below, so leaving through the nav drops both.
+            const below = !!(history.state && history.state.ihTab);
+            history.pushState({ ihTab: 'applog', ihBelow: below }, '');
+          }
         } catch {}
       }
       state.appReplaceHistory = false;
     }
     if (tab !== 'applog' && !fromPop && tab !== prevTab) {
       try {
+        const twoDeep = prevTab === 'applog' && history.state && history.state.ihTab === 'applog' && history.state.ihBelow;
         if (tab === 'dashboard') {
           if (history.state && (history.state.ihTab || history.state.ihSheet || history.state.ihModal)) {
             suppressPopCount++;
-            history.back();
+            history.go(twoDeep ? -2 : -1);
           }
+        } else if (twoDeep) {
+          // Leave the app page's entry and reuse the tab entry below it.
+          suppressPopCount++;
+          popWaiters.push(() => { try { history.replaceState({ ihTab: tab }, ''); } catch {} });
+          history.back();
         } else if (prevTab === 'dashboard' && !(history.state && (history.state.ihTab || history.state.ihSheet || history.state.ihModal))) {
           history.pushState({ ihTab: tab }, '');
         } else {
@@ -3063,11 +4027,37 @@
         }
       } catch {}
     }
-    document.querySelectorAll('.tab').forEach((s) => s.classList.toggle('active', s.id === `tab-${tab}`));
+    // Slide the new tab in from the side of the tab it replaces (nav order).
+    const order = ['dashboard', 'filters', 'https', 'logs', 'settings'];
+    const fromIdx = order.indexOf(prevTab === 'applog' ? state.appReturnTab : prevTab);
+    const toIdx = order.indexOf(tab);
+    const dir = tab === prevTab || fromIdx < 0 || toIdx < 0 ? '' : toIdx > fromIdx ? 'from-right' : 'from-left';
+    // Tapping the current tab again only refreshes its data. Touching the
+    // tab's classes would swap its animation and replay the fade (a blink).
+    const reselect = tab === prevTab && !!document.querySelector(`#tab-${tab}.active`);
+    if (!reselect) document.querySelectorAll('.tab').forEach((s) => {
+      const on = s.id === `tab-${tab}`;
+      s.classList.toggle('active', on);
+      s.classList.remove('from-right', 'from-left');
+      if (on && dir) s.classList.add(dir);
+      // Card stagger plays only at app start. Replaying it on every nav switch
+      // faded the whole page through black (looked like a blink).
+      if (on && prevTab && tab !== prevTab) s.classList.add('seen');
+    });
     const navTab = tab === 'applog' ? state.appReturnTab || 'dashboard' : tab;
-    document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === navTab));
+    document.querySelectorAll('.nav-btn').forEach((b) => {
+      const current = b.dataset.tab === navTab;
+      b.classList.toggle('active', current);
+      if (current) b.setAttribute('aria-current', 'page');
+      else b.removeAttribute('aria-current');
+    });
+    moveNavIndicator();
     document.body.classList.toggle('on-dashboard', tab === 'dashboard');
-    if (tab === 'applog') window.scrollTo(0, 0);
+    // A new tab opens at its top, not at the scroll position of the tab it replaces.
+    if (tab !== prevTab) {
+      window.scrollTo(0, 0);
+      updateLogsScrollPause();
+    }
     if (tab === 'dashboard') refreshDashboard().catch(() => {});
     if (tab === 'filters' || tab === 'settings') loadConfig().catch(() => {});
     if (tab === 'settings') { loadListSchedule(); loadCerts(); }
@@ -3091,15 +4081,23 @@
   const pickerPillEl = $('picker-active-pill');
   if (pickerPillEl) {
     pickerPillEl.addEventListener('click', () => {
-      switchTab('filters');
+      if (!swissPopups()) switchTab('filters');
       openSheet('shields', t('Browser Shields & Picker'));
     });
   }
 
   $('master-power').addEventListener('click', async () => {
+    // Before the real state is known a tap could send the opposite of what the user means.
+    if (!state.statusKnown) return;
+    if (!state.online && !state.starting) {
+      toast(t('Cannot reach ihateadsd API.'));
+      return;
+    }
     const want = !state.enabled;
     const btn = $('master-power');
     btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
+    state.toggleBusy = true;
     try {
       const res = await api('/api/toggle', { method: 'POST', body: { enabled: want } });
       if (state.status) state.status.enabled = res.enabled;
@@ -3109,6 +4107,9 @@
     } catch (err) {
       toast(t('Toggle failed: {msg}', { msg: err.message }));
     } finally {
+      state.toggleBusy = false;
+      state.toggleDoneAt = Date.now();
+      btn.removeAttribute('aria-busy');
       btn.disabled = false;
     }
   });
@@ -3150,16 +4151,32 @@
   });
 
   $('filter-lists').addEventListener('click', async (e) => {
+    const ob = e.target.closest('[data-oem-enable]');
+    if (!ob) return;
+    const url = ob.dataset.oemEnable;
+    ob.disabled = true;
+    try {
+      await savePartialConfig({ filter_list_set: { url, enabled: true } }, t('Filter list enabled — downloading…'));
+      pollFilterListDownload(url);
+    } catch (err) {
+      ob.disabled = false;
+      toast(t('Save failed: {msg}', { msg: err.message }));
+    }
+  });
+
+  $('filter-lists').addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-list-del]');
     if (!btn || !state.config) return;
     const idx = Number(btn.dataset.listDel);
     const list = state.config.filter_lists[idx];
     if (!list) return;
-    try {
-      await savePartialConfig({ filter_list_remove: list.url }, t('Filter list removed'));
-    } catch (err) {
-      toast(t('Remove failed: {msg}', { msg: err.message }));
-    }
+    confirmDanger(list.name || list.url, t('Remove'), async () => {
+      try {
+        await savePartialConfig({ filter_list_remove: list.url }, t('Filter list removed'));
+      } catch (err) {
+        toast(t('Remove failed: {msg}', { msg: err.message }));
+      }
+    });
   });
 
   $('filter-cat-bar').addEventListener('click', (e) => {
@@ -3257,12 +4274,19 @@
     const url = $('new-list-url').value.trim();
     if (!name || !url) return;
     const list = { name, url, category: 'custom', enabled: true, last_updated: 0, rule_count: 0 };
+    // A URL already in the lists is not added twice: an enabled one is reported, an
+    // off one is switched on.
+    const same = (state.config.filter_lists || []).find((l) => String(l.url || '').trim().toLowerCase() === url.toLowerCase());
+    if (same && same.enabled) {
+      toast(t('Already added'));
+      return;
+    }
     try {
-      await savePartialConfig({ filter_list_add: list }, t('Filter list enabled — downloading…'));
+      await savePartialConfig(same ? { filter_list_set: { url: same.url, enabled: true } } : { filter_list_add: list }, t('Filter list enabled — downloading…'));
       $('new-list-name').value = '';
       $('new-list-url').value = '';
       clearListPreview();
-      pollFilterListDownload(url);
+      pollFilterListDownload(same ? same.url : url);
     } catch (err) {
       toast(t('Add failed: {msg}', { msg: err.message }));
     }
@@ -3329,7 +4353,16 @@
     const parse = (id) => $(id).value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     try {
       const cfg = state.config || {};
-      await savePartialConfig(ruleOps(cfg.custom_block, cfg.custom_allow, parse('custom-block'), parse('custom-allow')), t('Custom rules saved'));
+      const block = parse('custom-block');
+      const allow = parse('custom-allow');
+      // Lines neither filter engine understands are still saved; say how many (S-18).
+      let invalid = 0;
+      try {
+        const chk = await api('/api/rules/check', { method: 'POST', body: { block, allow } });
+        invalid = Number(chk && chk.invalid) || 0;
+      } catch { /* older daemon: no check */ }
+      await savePartialConfig(ruleOps(cfg.custom_block, cfg.custom_allow, block, allow),
+        invalid ? t('Custom rules saved. Lines not recognised: {n}', { n: invalid }) : t('Custom rules saved'));
     } catch (err) {
       toast(t('Save failed: {msg}', { msg: err.message }));
     }
@@ -3362,7 +4395,19 @@
     const row = e.target.closest('.app-row');
     if (row) row.classList.toggle('checked', e.target.checked);
     $('selected-app-count').textContent = state.selectedUids.size;
+    updateAppsUnsaved();
   });
+  // Picks not saved yet (the HTTPS app list saves with its button, unlike the other lists).
+  function updateAppsUnsaved() {
+    const pill = $('apps-unsaved');
+    if (!pill) return;
+    const saved = new Set(((state.config && state.config.https_uids) || []).map(Number));
+    let n = 0;
+    state.selectedUids.forEach((u) => { if (!saved.has(u)) n++; });
+    saved.forEach((u) => { if (!state.selectedUids.has(u)) n++; });
+    pill.textContent = t('{n} changed', { n });
+    pill.classList.toggle('hidden', !n);
+  }
 
   $('btn-save-apps').addEventListener('click', async () => {
     try {
@@ -3372,18 +4417,24 @@
     }
   });
 
-  $('log-search').addEventListener('input', debounce(renderLogs, 120));
+  const queueLogSearch = debounce(renderLogs, 120);
+  $('log-search').addEventListener('input', () => {
+    if (state.logSelect) setLogSelect(true);
+    else queueLogSearch();
+  });
   $('log-top')?.addEventListener('click', (e) => {
     const it = e.target.closest('[data-log-search]');
     if (!it) return;
     const inp = $('log-search');
     inp.value = inp.value === it.dataset.logSearch ? '' : it.dataset.logSearch;
-    renderLogs();
+    if (state.logSelect) setLogSelect(true);
+    else renderLogs();
   });
   document.querySelectorAll('[data-log-filter]').forEach((btn) =>
     btn.addEventListener('click', () => {
+      if (state.logSelect && state.logFilter !== btn.dataset.logFilter) setLogSelect(false);
       state.logFilter = btn.dataset.logFilter;
-      document.querySelectorAll('[data-log-filter]').forEach((c) => c.classList.toggle('active', c === btn));
+      document.querySelectorAll('[data-log-filter]').forEach((c) => setPressedOption(c, c === btn));
       renderLogs();
     })
   );
@@ -3408,6 +4459,19 @@
   $('log-list').addEventListener('scroll', updateLogsScrollPause, { passive: true });
   $('logs-autorefresh').addEventListener('change', async (e) => {
     const live = !!e.target.checked;
+    // This switch is the daemon's query logging (F-14): ask before it stops recording.
+    if (!live && e.isTrusted) {
+      e.target.checked = true;
+      openActionMenu({
+        title: t('Record'),
+        sub: t('Off: no new queries are logged, here or on the app pages.'),
+        items: [{ icon: AM_ICO.reset, danger: true, label: t('Stop'), run: () => {
+          e.target.checked = false;
+          e.target.dispatchEvent(new Event('change'));
+        } }],
+      });
+      return;
+    }
     try { localStorage.setItem('ihateads_logs_live', live ? '1' : '0'); } catch {}
     updateLogsScrollPause();
     try {
@@ -3426,7 +4490,8 @@
   });
   if ($('logs-paused-pill')) {
     $('logs-paused-pill').addEventListener('click', () => {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      $('log-list').scrollTop = 0;
+      window.scrollTo({ top: 0, behavior: smoothOrAuto() });
       logsScrollPaused = false;
       $('logs-paused-pill').classList.add('hidden');
       refreshLogs().catch(() => {});
@@ -3441,23 +4506,21 @@
       return;
     }
     const btn = e.target.closest('[data-quick]');
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
     btn.disabled = true;
     try {
       await quickRule(btn.dataset.domain, btn.dataset.quick);
     } catch (err) {
       toast(t('Rule failed: {msg}', { msg: err.message }));
     } finally {
-      btn.disabled = false;
+      if (btn.isConnected) btn.disabled = false;
     }
   });
 
   $('btn-clear-logs').addEventListener('click', async () => {
     try {
       await api('/api/logs', { method: 'DELETE' });
-      lastLogsSig = '';
-      state.logs = [];
-      renderLogs();
+      resetClearedLogs();
       toast(t('Logs cleared'));
     } catch (err) {
       toast(t('Clear failed: {msg}', { msg: err.message }));
@@ -3480,17 +4543,20 @@
     btn.addEventListener('click', () => setDnsSubTab(btn.dataset.dnsTab))
   );
 
+  let savingProvider = false;
   $('dns-provider-grid').addEventListener('click', async (e) => {
+    if (savingProvider) return;
     const card = e.target.closest('[data-provider]');
     if (!card) return;
     const id = card.dataset.provider;
     const p = DNS_PROVIDERS.find((x) => x.id === id);
     if (!p) return;
+    const previous = { id: state.selectedProvider, mode: getSelectedMode(), endpoint: $('upstream-dns').value };
     state.selectedProvider = id;
     if (id === 'custom') {
       setDnsSubTab('server');
       renderProviders();
-      ($('dns-custom-card') || $('upstream-dns')).scrollIntoView({ behavior: 'smooth', block: 'center' });
+      ($('dns-custom-card') || $('upstream-dns')).scrollIntoView({ behavior: smoothOrAuto(), block: 'center' });
       return;
     }
     let mode = getSelectedMode();
@@ -3502,10 +4568,22 @@
     const endpoint = p.endpoints[mode] || '';
     $('upstream-dns').value = endpoint;
     renderProviders();
+    savingProvider = true;
+    $('dns-provider-grid').setAttribute('aria-busy', 'true');
     try {
       await savePartialConfig({ upstream_mode: mode, upstream_dns: endpoint }, t('DNS switched to {name}', { name: p.name }));
     } catch (err) {
+      // Keep any subsequent manual edits intact.
+      if (state.selectedProvider === id && $('upstream-dns').value === endpoint && getSelectedMode() === mode) {
+        state.selectedProvider = previous.id;
+        $('upstream-dns').value = previous.endpoint;
+        document.querySelector('input[name="upstream_mode"][value="' + previous.mode + '"]').checked = true;
+        renderProviders();
+      }
       toast(t('DNS save failed: {msg}', { msg: err.message }));
+    } finally {
+      savingProvider = false;
+      $('dns-provider-grid').removeAttribute('aria-busy');
     }
   });
 
@@ -3526,7 +4604,7 @@
 
   ['upstream-dns', 'fallback-dns'].forEach((id) => {
     const el = $(id);
-    if (el) el.addEventListener('focus', () => setTimeout(() => el.scrollIntoView({ behavior: 'smooth', block: 'center' }), 250));
+    if (el) el.addEventListener('focus', () => setTimeout(() => el.scrollIntoView({ behavior: smoothOrAuto(), block: 'center' }), 250));
   });
 
   $('upstream-dns').addEventListener('input', (e) => {
@@ -3561,7 +4639,7 @@
 
   $('settings-ca-trust-toggle').addEventListener('change', async (e) => {
     const want = e.target.checked;
-    if (!want && !window.confirm(t('Turn off the system Root CA? IHateAds removes its certificate and Certificate Transparency changes now. HTTPS filtering stops; DNS filtering, firewall and VPN keep working.'))) {
+    if (!want && !await askSheet({ title: t('System Root CA Trust'), sub: t('Turn off the system Root CA? IHateAds removes its certificate and Certificate Transparency changes now. HTTPS filtering stops; DNS filtering, firewall and VPN keep working.'), label: t('Turn off'), icon: AM_ICO.shield, danger: true })) {
       e.target.checked = true;
       return;
     }
@@ -3598,6 +4676,36 @@
       await savePartialConfig(
         { collapse_empty_ads: want },
         want ? t('Collapse Empty Ad Space enabled') : t('Collapse Empty Ad Space disabled')
+      );
+    } catch (err) {
+      e.target.checked = !want;
+      updateShieldsPill();
+      toast(t('Save failed: {msg}', { msg: err.message }));
+    }
+  });
+
+  $('settings-cookie-reject-toggle')?.addEventListener('change', async (e) => {
+    const want = e.target.checked;
+    updateShieldsPill();
+    try {
+      await savePartialConfig(
+        { cookie_auto_reject: want },
+        want ? t('Cookie auto-reject enabled') : t('Cookie auto-reject disabled')
+      );
+    } catch (err) {
+      e.target.checked = !want;
+      updateShieldsPill();
+      toast(t('Save failed: {msg}', { msg: err.message }));
+    }
+  });
+
+  $('settings-scam-page-toggle')?.addEventListener('change', async (e) => {
+    const want = e.target.checked;
+    updateShieldsPill();
+    try {
+      await savePartialConfig(
+        { scam_warning_page: want },
+        want ? t('Scam warning page enabled') : t('Scam warning page disabled')
       );
     } catch (err) {
       e.target.checked = !want;
@@ -3844,7 +4952,7 @@
         source: item.source,
       };
       try {
-        await savePartialConfig({ userscripts: [...state.userscripts, script] }, t('Added "{name}"', { name: item.name }));
+        await savePartialConfig(usOps([...state.userscripts, script]), t('Added "{name}"', { name: item.name }));
         closeUsConfirmModal();
         renderDiscoverUserScripts();
         setTimeout(() => loadConfig().catch(() => {}), 2000);
@@ -3860,11 +4968,11 @@
   // UserScripts events
   $('userscripts-list').addEventListener('change', async (e) => {
     const optKey = e.target.dataset.usOpt;
-    if (optKey === 'mobile_hosts' || optKey === 'desktop_mode') {
+    if (optKey === 'mobile_hosts' || optKey === 'desktop_mode' || optKey === 'allow_html') {
       const i = Number(e.target.dataset.usIdx);
       const next = state.userscripts.map((u, j) => (j === i ? { ...u, [optKey]: e.target.checked } : u));
       try {
-        await savePartialConfig({ userscripts: next }, t('UserScript updated'));
+        await savePartialConfig(usOps(next), t('UserScript updated'));
       } catch (err) {
         e.target.checked = !e.target.checked;
         toast(t('Save failed: {msg}', { msg: err.message }));
@@ -3875,7 +4983,7 @@
     if (idx === undefined) return;
     const next = state.userscripts.map((u, i) => (i === Number(idx) ? { ...u, enabled: e.target.checked } : u));
     try {
-      await savePartialConfig({ userscripts: next }, t('UserScript updated'));
+      await savePartialConfig(usOps(next), t('UserScript updated'));
       const item = next[Number(idx)];
       if (item && item.enabled && item.source_url && !item.version) {
         // Remote script: the daemon downloads it in the background; refresh to show its version.
@@ -3901,9 +5009,11 @@
     }
     const saveUs = async (next, msg) => {
       try {
-        await savePartialConfig({ userscripts: next }, msg);
+        await savePartialConfig(usOps(next), msg);
+        return true;
       } catch (err) {
         toast(t('Save failed: {msg}', { msg: err.message }));
+        return false;
       }
     };
     const offAdd = e.target.closest('[data-us-offadd]');
@@ -3918,7 +5028,13 @@
         return;
       }
       const next = state.userscripts.map((u, j) => (j === i ? { ...u, disabled_sites: [...new Set([...(u.disabled_sites || []), host])] } : u));
-      await saveUs(next, t('UserScript updated'));
+      const offKey = `${state.userscripts[i]?.id}:off`;
+      const offDraft = usDrafts.get(offKey);
+      usDrafts.delete(offKey);
+      if (!(await saveUs(next, t('UserScript updated'))) && offDraft !== undefined) {
+        usDrafts.set(offKey, offDraft);
+        if (inp && inp.isConnected) inp.value = offDraft;
+      }
       return;
     }
     const offDel = e.target.closest('[data-us-offdel]');
@@ -3938,7 +5054,11 @@
         return;
       }
       const next = state.userscripts.map((u, j) => (j === i ? { ...u, code, domains } : u));
-      await saveUs(next, t('UserScript updated'));
+      const sid = state.userscripts[i]?.id;
+      if (await saveUs(next, t('UserScript updated'))) {
+        usDrafts.delete(`${sid}:dom`);
+        usDrafts.delete(`${sid}:code`);
+      }
       return;
     }
     const ec = e.target.closest('[data-us-errclear]');
@@ -3956,12 +5076,17 @@
     const btn = e.target.closest('[data-us-del]');
     if (!btn) return;
     const idx = Number(btn.dataset.usDel);
-    const next = state.userscripts.filter((_, i) => i !== idx);
-    try {
-      await savePartialConfig({ userscripts: next }, t('UserScript removed'));
-    } catch (err) {
-      toast(t('Remove failed: {msg}', { msg: err.message }));
-    }
+    const script = state.userscripts[idx];
+    if (!script) return;
+    confirmDanger(script.name || script.url || '', t('Delete UserScript'), async () => {
+      // By identity: the list may have been re-read while the sheet was open.
+      const next = state.userscripts.filter((s) => s !== script && !(script.id && s.id === script.id));
+      try {
+        await savePartialConfig(usOps(next), t('UserScript removed'));
+      } catch (err) {
+        toast(t('Remove failed: {msg}', { msg: err.message }));
+      }
+    });
   });
 
   $('us-add-form').addEventListener('submit', async (e) => {
@@ -3989,7 +5114,7 @@
       ...(url ? { source_url: url, source: 'Custom URL' } : {}),
     };
     try {
-      await savePartialConfig({ userscripts: [...state.userscripts, script] }, t('Added "{name}"', { name }));
+      await savePartialConfig(usOps([...state.userscripts, script]), t('Added "{name}"', { name }));
       if (script.source_url) {
         setTimeout(() => loadConfig().catch(() => {}), 5000);
         setTimeout(() => loadConfig().catch(() => {}), 15000);
@@ -4025,7 +5150,7 @@
     if (!btn) return;
     state.appScope = btn.dataset.appScope;
     document.querySelectorAll('#app-scope-bar [data-app-scope]').forEach((c) =>
-      c.classList.toggle('active', c === btn)
+      setPressedOption(c, c === btn)
     );
     renderApps();
     renderFirewallApps();
@@ -4048,33 +5173,134 @@
     $('fw-blocked-chip').textContent = state.firewallMap.size;
     clearTimeout(fwSaveTimer);
     fwSaveTimer = setTimeout(async () => {
-      try {
-        await savePartialConfig(
-          { firewall_rules: [...state.firewallMap.values()] },
-          t('Firewall updated ({n} apps)', { n: state.firewallMap.size })
-        );
-      } catch (err) {
-        toast(t('Firewall save failed: {msg}', { msg: err.message }));
+      const batch = fwPending;
+      fwPending = new Map();
+      let res = null;
+      let error = null;
+      for (const [uid, prev] of batch) {
+        const rule = state.firewallMap.get(uid) || fwNormalize({ uid });
+        try {
+          res = await api('/api/config', { method: 'POST', body: { firewall_set: { ...rule, uid } } });
+        } catch (err) {
+          error = err;
+          // Roll back unless the app was changed again while this save ran.
+          if (!fwPending.has(uid)) {
+            if (prev) state.firewallMap.set(uid, prev);
+            else state.firewallMap.delete(uid);
+          }
+        }
       }
+      // Edits made while saving stay on screen until their own save runs.
+      const local = new Map([...fwPending.keys()].map((uid) => [uid, state.firewallMap.get(uid)]));
+      if (res && res.config) applyConfigUI(res.config);
+      local.forEach((rule, uid) => (rule ? state.firewallMap.set(uid, rule) : state.firewallMap.delete(uid)));
+      if (state.apps) renderFirewallApps(true);
+      $('fw-tab-count').textContent = state.firewallMap.size;
+      $('fw-count-badge').textContent = state.firewallMap.size;
+      $('fw-blocked-chip').textContent = state.firewallMap.size;
+      if (error) toast(t('Firewall save failed: {msg}', { msg: error.message }));
+      else toast(t('Firewall updated ({n} apps)', { n: state.firewallMap.size }));
+      refreshDashboard().catch(() => {});
     }, 350);
   }
 
   $('fw-list').addEventListener('click', (e) => {
+    const more = e.target.closest('[data-fw-more]');
+    if (more) {
+      const uid = Number(more.dataset.fwMore);
+      const prevOpen = state.fwOpenUid;
+      state.fwOpenUid = prevOpen === uid ? null : uid;
+      if (prevOpen != null && prevOpen !== uid) renderFirewallRow(prevOpen);
+      renderFirewallRow(uid);
+      return;
+    }
+    const day = e.target.closest('[data-fw-day]');
+    if (day) {
+      const uid = Number(day.dataset.uid);
+      const cur = state.firewallMap.get(uid) || fwNormalize({ uid });
+      const days = (cur.sched_days ^ (1 << Number(day.dataset.fwDay))) & 127;
+      // The last day switched off turns the schedule off (the rule applies all the time again).
+      fwSetRule(uid, { sched_days: days });
+      renderFirewallRow(uid);
+      scheduleFirewallSave();
+      return;
+    }
+    const fBtn = e.target.closest('[data-fw-focus]');
+    if (fBtn) {
+      const uid = Number(fBtn.dataset.fwFocus);
+      const cur = focusState().uids;
+      const uids = cur.includes(uid) ? cur.filter((u) => u !== uid) : [...cur, uid];
+      saveFocus({ uids });
+      return;
+    }
     const wBtn = e.target.closest('[data-fw-wifi]');
     const mBtn = e.target.closest('[data-fw-mobile]');
     if (!wBtn && !mBtn) return;
     const uid = Number((wBtn || mBtn).dataset.fwWifi || (wBtn || mBtn).dataset.fwMobile);
-    const cur = state.firewallMap.get(uid) || { uid, block_wifi: false, block_mobile: false };
-    const next = {
-      uid,
-      block_wifi: wBtn ? !cur.block_wifi : cur.block_wifi,
-      block_mobile: mBtn ? !cur.block_mobile : cur.block_mobile,
-    };
-    if (!next.block_wifi && !next.block_mobile) state.firewallMap.delete(uid);
-    else state.firewallMap.set(uid, next);
-    renderFirewallApps();
+    const cur = state.firewallMap.get(uid) || fwNormalize({ uid });
+    fwSetRule(uid, wBtn ? { block_wifi: !cur.block_wifi } : { block_mobile: !cur.block_mobile });
+    renderFirewallRow(uid);
     scheduleFirewallSave();
   });
+  $('fw-list').addEventListener('change', (e) => {
+    const el = e.target;
+    const uid = Number(el.dataset.uid || el.dataset.fwSchedOn);
+    if (!uid) return;
+    if (el.dataset.fwOpt) fwSetRule(uid, { [el.dataset.fwOpt]: el.checked });
+    else if (el.dataset.fwSchedOn) {
+      const cur = state.firewallMap.get(uid) || fwNormalize({ uid });
+      // Default schedule: weekdays 09:00–17:00.
+      fwSetRule(uid, el.checked
+        ? { sched_days: cur.sched_days || 31, sched_start: cur.sched_days ? cur.sched_start : 540, sched_end: cur.sched_days ? cur.sched_end : 1020 }
+        : { sched_days: 0, sched_start: 0, sched_end: 0 });
+      if (el.checked && !fwBlocksAny(state.firewallMap.get(uid))) toast(t('Choose what to block first'));
+    } else if (el.dataset.fwTime) {
+      // A cleared time is ignored (00:00 could turn the schedule into an all-day rule).
+      if (!el.value) { renderFirewallApps(); return; }
+      fwSetRule(uid, { [el.dataset.fwTime]: fwMin(el.value) });
+    }
+    else return;
+    renderFirewallRow(uid);
+    scheduleFirewallSave();
+  });
+  $('fw-focus')?.addEventListener('click', (e) => {
+    const forBtn = e.target.closest('[data-focus-for]');
+    if (forBtn) {
+      if (!focusState().uids.length) { toast(t('Mark apps with Focus in the list below.')); return; }
+      const until = Math.floor(Date.now() / 1000) + Number(forBtn.dataset.focusFor) * 60;
+      const time = new Date(until * 1000).toLocaleTimeString(document.documentElement.lang || undefined, { hour: '2-digit', minute: '2-digit' });
+      saveFocus({ until }, t('Focus on until {time}', { time }));
+      return;
+    }
+    if (e.target.closest('#focus-stop')) {
+      saveFocus({ until: 0 }, t('Focus stopped'));
+      return;
+    }
+    const day = e.target.closest('[data-focus-day]');
+    if (day) saveFocus({ sched_days: (focusState().sched_days ^ (1 << Number(day.dataset.focusDay))) & 127 });
+  });
+  $('focus-sched-on')?.addEventListener('change', (e) => {
+    const f = focusState();
+    // Default: weekdays 22:00-07:00.
+    saveFocus(e.target.checked
+      ? { sched_days: f.sched_days || 31, sched_start: f.sched_days ? f.sched_start : 1320, sched_end: f.sched_days ? f.sched_end : 420 }
+      : { sched_days: 0, sched_start: 0, sched_end: 0 });
+  });
+  ['focus-start', 'focus-end'].forEach((id) => $(id)?.addEventListener('change', (e) => {
+    if (!e.target.value) return;
+    saveFocus({ [id === 'focus-start' ? 'sched_start' : 'sched_end']: fwMin(e.target.value) });
+  }));
+  // The status line follows the clock (focus ends, schedule starts) while the page is open.
+  setInterval(() => { if (!document.hidden && state.focus) renderFocus(); }, 30000);
+
+  ['fw-new-wifi', 'fw-new-mobile'].forEach((id) => $(id)?.addEventListener('change', async () => {
+    try {
+      await savePartialConfig({ fw_new_apps_wifi: $('fw-new-wifi').checked, fw_new_apps_mobile: $('fw-new-mobile').checked },
+        t('New apps setting saved'));
+    } catch (err) {
+      toast(t('Firewall save failed: {msg}', { msg: err.message }));
+    }
+  }));
 
   $('excl-search').addEventListener('input', debounce(renderExcludedApps, 120));
   document.querySelectorAll('[data-excl-filter]').forEach((btn) =>
@@ -4122,7 +5348,7 @@
       const uid = Number(gBtn.dataset.gameUid);
       if (state.gamingUids.has(uid)) state.gamingUids.delete(uid);
       else state.gamingUids.add(uid);
-      renderExcludedApps();
+      renderExcludedRow(uid);
       $('excl-save-badge').textContent = t('Saving…');
       clearTimeout(gameSaveTimer);
       gameSaveTimer = setTimeout(async () => {
@@ -4146,7 +5372,7 @@
       const uid = Number(dBtn.dataset.dnsdirectUid);
       if (state.dnsDirectUids.has(uid)) state.dnsDirectUids.delete(uid);
       else state.dnsDirectUids.add(uid);
-      renderExcludedApps();
+      renderExcludedRow(uid);
       $('excl-save-badge').textContent = t('Saving…');
       clearTimeout(dnsDirectSaveTimer);
       dnsDirectSaveTimer = setTimeout(async () => {
@@ -4169,7 +5395,7 @@
       const uid = Number(nBtn.dataset.novpnUid);
       if (state.vpnExcludeUids.has(uid)) state.vpnExcludeUids.delete(uid);
       else state.vpnExcludeUids.add(uid);
-      renderExcludedApps();
+      renderExcludedRow(uid);
       renderVpnScopeUI();
       $('excl-save-badge').textContent = t('Saving…');
       clearTimeout(noVpnSaveTimer);
@@ -4193,7 +5419,7 @@
       const uid = Number(vBtn.dataset.vpnUid);
       if (state.vpnIncludeUids.has(uid)) state.vpnIncludeUids.delete(uid);
       else state.vpnIncludeUids.add(uid);
-      renderExcludedApps();
+      renderExcludedRow(uid);
       $('excl-save-badge').textContent = t('Saving…');
       clearTimeout(vpnSaveTimer);
       vpnSaveTimer = setTimeout(async () => {
@@ -4249,7 +5475,7 @@
                 ${r.recommended ? `<span class="badge ms-fast">${esc(t('Fastest'))}</span>` : ''}
               </div>
               <div class="bench-right">
-                <span class="badge ms-${tier}">${r.ok ? `${avg} ms` : esc(t('Failed'))}</span>
+                <span class="badge ms-${tier}">${r.ok ? fmtUnit(avg, 'millisecond') : esc(t('Failed'))}</span>
                 ${
                   r.ok
                     ? `<button type="button" class="btn btn-xs btn-allow" data-bench-mode="${esc(resMode)}" data-bench-endpoint="${esc(r.endpoint)}" data-bench-id="${esc(r.id)}">${esc(t('Apply'))}</button>`
@@ -4342,16 +5568,15 @@
     }
   });
 
-  $('btn-settings-clear-logs').addEventListener('click', async () => {
+  $('btn-settings-clear-logs').addEventListener('click', () => confirmDanger(t('Clear Logs'), t('Clear Logs'), async () => {
     try {
       await api('/api/logs', { method: 'DELETE' });
-      state.logs = [];
-      renderLogs();
+      resetClearedLogs();
       toast(t('Query logs cleared'));
     } catch (err) {
       toast(t('Clear failed: {msg}', { msg: err.message }));
     }
-  });
+  }));
 
   $('settings-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -4359,6 +5584,25 @@
     const upstream_dns = $('upstream-dns').value.trim();
     const fallback_dns = $('fallback-dns').value.trim();
     const cache_size = Math.max(0, parseInt($('cache-size').value, 10) || 4096);
+    const cfgNow = state.config || {};
+    const changed = upstream_dns !== (cfgNow.upstream_dns || '') || mode !== (cfgNow.upstream_mode || 'doh');
+    if (changed && upstream_dns && cfgNow.validate_upstream !== false) {
+      const btn = $('btn-save-settings');
+      btn.disabled = true;
+      const old = btn.textContent;
+      btn.textContent = t('Testing…');
+      let res;
+      try {
+        res = await api('/api/dns/test', { method: 'POST', body: { mode, upstream: upstream_dns }, timeout: 12000 });
+      } catch (err) {
+        res = { ok: false, error: err.message };
+      } finally {
+        btn.disabled = false;
+        btn.textContent = old;
+      }
+      if (!res.ok && !await askSheet({ title: t('Upstream DNS Mode'), sub: t('{server} did not answer ({msg}). Save it anyway?', { server: upstream_dns, msg: res.error || '' }), label: t('Save'), icon: AM_ICO.list })) return;
+      if (res.ok) toast(t('{server} answered in {ms} ms', { server: upstream_dns, ms: res.ms }));
+    }
     try {
       await savePartialConfig({ upstream_mode: mode, upstream_dns, fallback_dns, cache_size }, t('Settings saved & applied'));
     } catch (err) {
@@ -4378,15 +5622,22 @@
       pollInFlight = true;
       try {
         if (state.tab === 'dashboard') await refreshDashboard();
-        else if (state.tab === 'filters' || state.tab === 'settings') {
-          // Keep the top badge and the Filter Lists row live while a list download runs.
-          const st = await api('/api/status');
+        else if (!(state.tab === 'logs' && $('logs-autorefresh').checked)) {
+          // Keep the top badge, the offline banner and the Filter Lists row live on every
+          // tab (a daemon restart is noticed on the HTTPS and app pages too).
+          const st = await fetchStatus();
           state.status = st;
           setProtectionUI(st.enabled);
           renderListsUpdate(st);
         }
         else if (state.tab === 'logs' && $('logs-autorefresh').checked) await refreshLogs();
-        if (usSheetOpen() && Date.now() - lastUsSync > 4000) syncUserScripts();
+        if (usSheetOpen() && Date.now() - lastUsSync > 4000) {
+          // A fresh revision equal to the one last read: nothing to re-read but the errors.
+          if (state.configRev != null && state.configRev === usSyncedRev && Date.now() - state.configRevAt < 6000) {
+            lastUsSync = Date.now();
+            if (usOptsOpen.size) loadUsErrors();
+          } else syncUserScripts();
+        }
       } catch (_) {
         // Errors handled inside refreshDashboard/refreshLogs via setOnline(false)
       } finally {
@@ -4402,6 +5653,7 @@
   // list is also re-read on focus and every few seconds while Site Scripts is open.
   let usSyncInFlight = false;
   let lastUsSync = 0;
+  let usSyncedRev = null;
   function usSheetOpen() {
     const sheet = $('category-sheet');
     const panel = document.querySelector('#category-sheet-body .sheet-panel[data-sheet-panel="userscripts"]');
@@ -4410,7 +5662,10 @@
   async function syncUserScripts() {
     if (usSyncInFlight) return;
     usSyncInFlight = true;
+    state.usStale = false;
     lastUsSync = Date.now();
+    // Taken before the read: a change saved meanwhile shows a newer revision and is read next.
+    usSyncedRev = state.configRev != null ? state.configRev : null;
     try {
       if (usOptsOpen.size) loadUsErrors();
       const cfg = await api('/api/config');
@@ -4422,21 +5677,32 @@
       }
     } catch (_) {
       // Offline: the next poll shows it.
+      usSyncedRev = null;
     } finally {
       usSyncInFlight = false;
     }
   }
 
+  // The full config (with every script's code) is only re-read where the list is shown: the
+  // Site Scripts sheet or the Settings page with its count (opening Settings reloads the
+  // config anyway). focus, pageshow and visibilitychange often fire together: one read for all.
+  function syncUserScriptsIfShown() {
+    if (usSheetOpen() || state.tab === 'settings') {
+      if (Date.now() - lastUsSync > 250) syncUserScripts();
+    } else {
+      state.usStale = true;
+    }
+  }
   document.addEventListener('visibilitychange', () => {
     clearTimeout(pollTimer);
     if (!document.hidden) {
       pollDelayMs = 2500;
       runPoll();
-      syncUserScripts();
+      syncUserScriptsIfShown();
     }
   });
-  window.addEventListener('focus', () => syncUserScripts());
-  window.addEventListener('pageshow', () => syncUserScripts());
+  window.addEventListener('focus', () => syncUserScriptsIfShown());
+  window.addEventListener('pageshow', () => syncUserScriptsIfShown());
   pollTimer = setTimeout(runPoll, pollDelayMs);
   // Grace ended with the daemon still down: show the real offline state at once.
   setTimeout(() => {
@@ -4682,6 +5948,10 @@
     };
   }
 
+  // An empty port uses the protocol default; a typed port out of range is refused, not clamped.
+  function proxyPortInvalid() {
+    return String($('proxy-port').value).trim() !== '' && readNumberField('proxy-port', 1, 65535) === null;
+  }
   function buildProfileFromForm() {
     const cfg = collectProxyConfig();
     const rawName = $('prof-name').value.trim();
@@ -4702,6 +5972,7 @@
   }
 
   function clearProfileForm() {
+    dirtyForms.delete('proxy');
     $('prof-name').value = '';
     $('wg-config').value = '';
     $('proxy-host').value = '';
@@ -4740,6 +6011,8 @@
     } else if (!prof.host) {
       showProxyBanner(false, t('Enter a proxy host/IP first.'));
       return;
+    } else if (proxyPortInvalid()) {
+      return;
     }
     const nextProfiles = [...state.proxyProfiles, prof];
     const activeId = state.activeProxyId || prof.id;
@@ -4771,6 +6044,8 @@
       }
     } else if (!prof.host) {
       showProxyBanner(false, t('Enter a proxy host/IP first.'));
+      return;
+    } else if (proxyPortInvalid()) {
       return;
     }
     const nextProfiles = [...state.proxyProfiles, prof];
@@ -4807,6 +6082,12 @@
     const delBtn = e.target.closest('[data-prof-del]');
     if (delBtn) {
       const id = delBtn.dataset.profDel;
+      const prof = state.proxyProfiles.find((p) => p.id === id);
+      if (!prof) return;
+      confirmDanger(`${prof.flag || '🌐'} ${prof.name || ''}`.trim(), t('Delete profile'), () => deleteProfile(id));
+      return;
+    }
+    async function deleteProfile(id) {
       const target = state.proxyProfiles.find((p) => p.id === id);
       const next = state.proxyProfiles.filter((p) => p.id !== id);
       const wasActive = state.activeProxyId === id;
@@ -4825,7 +6106,6 @@
       } catch (err) {
         toast(t('Delete failed: {msg}', { msg: err.message }));
       }
-      return;
     }
 
     const connEl = e.target.closest('[data-prof-connect]');
@@ -4933,7 +6213,7 @@
         const flag = cc ? countryCodeToFlag(cc) : '🌐';
         const geoTxt = cc ? `${flag} ${esc(cc)} · ` : `${flag} `;
         bar.className = 'proxy-test-bar proxy-test-ok';
-        bar.innerHTML = `<span><strong>${esc(t('Connected'))}</strong> (${esc((res.protocol || testBody.protocol || 'VPN').toUpperCase())})</span><span class="ip-chip">${geoTxt}${esc(res.egress_ip || 'OK')} · ${res.latency_ms ?? 0} ms</span>`;
+        bar.innerHTML = `<span><strong>${esc(t('Connected'))}</strong> (${esc((res.protocol || testBody.protocol || 'VPN').toUpperCase())})</span><span class="ip-chip">${geoTxt}${esc(res.egress_ip || 'OK')} · ${fmtUnit(res.latency_ms ?? 0, 'millisecond')}</span>`;
       } else {
         bar.className = 'proxy-test-bar proxy-test-err';
         bar.textContent = res.error || t('Connection test failed');
@@ -4964,13 +6244,25 @@
     });
   });
 
-  async function applyUpdate() {
+  // resume: an install is already running (started before the WebUI was reopened); show
+  // its progress instead of starting another one.
+  // Marks this failed update job as told; returns whether it had been told before.
+  function updateFailSeen(job) {
+    const sig = `${job.target_version || ''}|${job.message || ''}`;
+    try {
+      if (localStorage.getItem('ihateads_update_fail_seen') === sig) return true;
+      localStorage.setItem('ihateads_update_fail_seen', sig);
+    } catch {}
+    return false;
+  }
+  async function applyUpdate(resume = false) {
+    if (resume !== true) resume = false;
     const btns = [$('btn-apply-update'), $('btn-modal-apply-update')];
     const lbls = [$('apply-update-label'), $('modal-apply-update-label')];
     const bars = [$('update-progress-bar'), $('modal-update-progress-bar')];
     const wraps = [$('update-progress'), $('modal-update-progress')];
     const sts = [$('update-status-text'), $('modal-update-status-text')];
-    if (!updateInfo || !updateInfo.update_available) { toast(t('No update available')); return; }
+    if (!resume && (!updateInfo || !updateInfo.update_available)) { toast(t('No update available')); return; }
     const setBusy = (busy) => {
       btns.forEach((b) => { if (b) { b.disabled = busy; b.classList.toggle('spinning', busy); } });
       lbls.forEach((l) => { if (l) l.textContent = busy ? t('Updating…') : t('Update Now'); });
@@ -4986,9 +6278,11 @@
     setBusy(true);
     showProgress(true);
     setProgress(0, t('Starting download...'));
-    try {
-      const res = await api('/api/update/apply', { method: 'POST', timeout: 10000 });
-      if (!res.ok) throw new Error(res.error || t('failed to start update'));
+    if (!resume) try {
+      const res = await api('/api/update/apply', { method: 'POST', timeout: 10000, allowError: true });
+      // 409: an install is already running (started from another WebUI window).
+      if (!res.ok && res._status !== 409) throw new Error(res.error || t('failed to start update'));
+      markUpdateRestart();
     } catch (err) {
       toast(t('Update failed: {msg}', { msg: err.message }), 3500);
       setBusy(false);
@@ -5003,7 +6297,8 @@
       setBusy(false);
       if (ok) {
         closeUpdateModal(false);
-        await checkForUpdates(true).catch(() => {});
+        // Quiet: the "Updated to" toast above stays on screen.
+        await checkForUpdates(true, false, true).catch(() => {});
         refreshDashboard().catch(() => {});
       }
     };
@@ -5020,11 +6315,12 @@
       } catch {
         if (!restartSeen) {
           restartSeen = true;
+          markUpdateRestart();
           setProgress(100, t('Installed. Module restarting, waiting for it to come back...'));
         }
         continue;
       }
-      if (job.state === 'failed') { await finish(false, t('Update failed: {msg}', { msg: job.message || t('unknown error') })); return; }
+      if (job.state === 'failed') { updateFailSeen(job); await finish(false, t('Update failed: {msg}', { msg: job.message || t('unknown error') })); return; }
       if (job.state === 'installing') { setProgress(100, t('Installing module...')); continue; }
       if (job.state === 'downloading') {
         const pct = job.total ? Math.round((job.downloaded / job.total) * 100) : 0;
@@ -5034,6 +6330,7 @@
       if (job.state === 'done') {
         if (!restartSeen) {
           restartSeen = true;
+          markUpdateRestart();
           setProgress(100, t('Installed. Restarting module...'));
         }
         continue;
@@ -5064,11 +6361,13 @@
 
   // Performance & Network Tuning + Reset Defaults
   $('tuning-wg-mtu').addEventListener('input', (e) => updateMtuDisplay(e.target.value));
-  $('btn-mtu-dec').addEventListener('click', () => updateMtuDisplay(Number($('tuning-wg-mtu').value) - 10));
-  $('btn-mtu-inc').addEventListener('click', () => updateMtuDisplay(Number($('tuning-wg-mtu').value) + 10));
+  $('btn-mtu-dec').addEventListener('click', () => { dirtyForms.add('tuning'); updateMtuDisplay(Number($('tuning-wg-mtu').value) - 10); });
+  $('btn-mtu-inc').addEventListener('click', () => { dirtyForms.add('tuning'); updateMtuDisplay(Number($('tuning-wg-mtu').value) + 10); });
 
   $('btn-save-tuning').addEventListener('click', async () => {
     const btn = $('btn-save-tuning');
+    const dnsTimeout = readNumberField('tuning-dns-timeout', 1000, 8000);
+    if (dnsTimeout === null) return;
     btn.disabled = true;
     const tuning = {
       wg_mtu: Math.min(1500, Math.max(1280, parseInt($('tuning-wg-mtu').value, 10) || 1420)),
@@ -5076,7 +6375,7 @@
       tcp_fastopen: $('tuning-tcp-fastopen').checked,
       tcp_low_latency: $('tuning-tcp-low-latency').checked,
       block_ipv6_on_v4_vpn: $('tuning-block-ipv6').checked,
-      dns_timeout_ms: Math.min(8000, Math.max(1000, parseInt($('tuning-dns-timeout').value, 10) || 2500)),
+      dns_timeout_ms: dnsTimeout,
     };
     try {
       await savePartialConfig({ tuning }, t('Performance tuning applied'));
@@ -5087,8 +6386,12 @@
     }
   });
 
-  $('btn-reset-defaults').addEventListener('click', async () => {
-    if (!window.confirm(t('Reset all settings to optimal defaults? Your saved VPN profiles will be kept.'))) return;
+  $('btn-reset-defaults').addEventListener('click', () => openActionMenu({
+    title: t('Reset Defaults'),
+    sub: t('Reset all options to optimal defaults? Your rules, filter lists, userscripts, firewall, Focus, Trusted Wi-Fi and saved VPN profiles are kept.'),
+    items: [{ icon: AM_ICO.reset, danger: true, label: t('Reset Defaults'), run: resetDefaults }],
+  }));
+  async function resetDefaults() {
     const btn = $('btn-reset-defaults');
     btn.disabled = true;
     try {
@@ -5106,7 +6409,7 @@
     } finally {
       btn.disabled = false;
     }
-  });
+  }
 
   $('dns-block-mode-list').addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-bmode]');
@@ -5141,15 +6444,25 @@
 
   async function addSkipDomain() {
     const inp = $('https-skip-input');
-    const raw = (inp.value || '').trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
-    if (!raw || !raw.includes('.')) {
+    // Several domains may be entered at once, separated by commas or spaces.
+    const items = (inp.value || '').toLowerCase().split(/[\s,;]+/)
+      .map((d) => d.replace(/^https?:\/\//, '').split('/')[0].replace(/^\*?\./, '').replace(/\.$/, ''))
+      .filter(Boolean);
+    const valid = (d) => d.length <= 253 && /^[a-z0-9_-]+(\.[a-z0-9_-]+)+$/.test(d);
+    if (!items.length || !items.every(valid)) {
       toast(t('Enter a valid domain (e.g. mybank.com)'));
+      inp.focus();
       return;
     }
-    const next = Array.from(new Set([...(state.httpsSkipDomains || []), raw]));
-    inp.value = '';
+    const added = items.filter((d) => !(state.httpsSkipDomains || []).includes(d));
+    if (!added.length) {
+      toast(t('Already added'));
+      return;
+    }
+    const next = Array.from(new Set([...(state.httpsSkipDomains || []), ...added]));
     try {
-      await savePartialConfig({ https_skip_domains: next }, t('Bypassed {domain}', { domain: raw }));
+      await savePartialConfig({ https_skip_domains: next }, t('Bypassed {domain}', { domain: added.join(', ') }));
+      inp.value = '';
     } catch (err) {
       toast(t('Save failed: {msg}', { msg: err.message }));
     }
@@ -5177,6 +6490,12 @@
     const key = btn.dataset.uiThemePick;
     applyUiTheme(key);
     toast(UI_THEMES[key] || 'Spatial Glass');
+  });
+
+  $('swiss-mode')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-swiss-mode-pick]');
+    if (!btn) return;
+    applySwissMode(btn.dataset.swissModePick, true);
   });
 
   $('accent-grid')?.addEventListener('click', (e) => {
@@ -5214,17 +6533,449 @@
     });
   })();
 
+  // ---------------------------------------------------------------- Advanced settings (v1.0.142)
+  var ADV_DEFAULTS = {
+    blocked_ttl: 60, block_ip4: '', block_ip6: '', bootstrap_dns: '', fallback_domains: [], local_names_to_network: true,
+    block_ech: false, validate_upstream: true, https_extra_ports: [], never_filter_ranges: [], quic_allowed_uids: [],
+    html_buffer_mb: 64, max_filtered_conns: 512, us_parallel_requests: 6, watchdog_checks: 2,
+  };
+  const ADV_PERF = [
+    ['adv-html-mb', 'html_buffer_mb', 8, 256], ['adv-filter-conns', 'max_filtered_conns', 64, 2048],
+    ['adv-us-parallel', 'us_parallel_requests', 1, 16], ['adv-watchdog', 'watchdog_checks', 2, 10],
+  ];
+  // Settings each Advanced tab's reset puts back. The lists (fallback domains, ports, ranges,
+  // QUIC apps) are the user's own entries and are never reset.
+  var ADV_TAB_KEYS = {
+    dns: ['blocked_ttl', 'block_ip4', 'block_ip6', 'bootstrap_dns', 'local_names_to_network', 'validate_upstream', 'block_ech'],
+    filter: ['html_buffer_mb', 'max_filtered_conns', 'us_parallel_requests', 'watchdog_checks'],
+  };
+  var advTab = 'dns';
+  function setAdvTab(tab) {
+    const next = tab === 'filter' || tab === 'debug' ? tab : 'dns';
+    advTab = next;
+    $('adv-reset') && $('adv-reset').classList.toggle('hidden', next === 'debug');
+    if (next === 'debug') dbgStart(); else dbgStop();
+    document.querySelectorAll('#sheet-advanced [data-adv-tab]').forEach((b) => {
+      const on = b.dataset.advTab === next;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', String(on));
+    });
+    document.querySelectorAll('#sheet-advanced [data-adv-panel]').forEach((p) => p.classList.toggle('active', p.dataset.advPanel === next));
+  }
+  document.querySelectorAll('#sheet-advanced [data-adv-tab]').forEach((b) => b.addEventListener('click', () => setAdvTab(b.dataset.advTab)));
+
+  function advChangedCount(cfg) {
+    let n = 0;
+    for (const [k, d] of Object.entries(ADV_DEFAULTS)) {
+      const v = cfg[k] === undefined ? d : cfg[k];
+      if (JSON.stringify(v) !== JSON.stringify(d)) n++;
+    }
+    return n;
+  }
+  function advAppName(uid) {
+    const a = (state.apps || []).find((x) => Number(x.uid) === Number(uid));
+    return a ? (a.label || a.package) : `UID ${uid}`;
+  }
+  function advTags(id, items, labelOf) {
+    const box = $(id);
+    if (!box) return;
+    if (!items.length) { box.innerHTML = `<span class="muted small adv-empty">${esc(t('Nothing added'))}</span>`; return; }
+    box.innerHTML = items.map((v) => `<span class="adv-tag"><span>${esc(labelOf ? labelOf(v) : String(v))}</span>`
+      + `<button type="button" class="adv-tag-x" data-adv-remove="${esc(id)}" data-v="${esc(String(v))}" aria-label="${esc(t('Remove'))}">✕</button></span>`).join('');
+  }
+  function renderAdvanced() {
+    if ($('adv-html-mb-unit')) $('adv-html-mb-unit').textContent = unitLabelMB();
+    const cfg = state.config;
+    if (!cfg || !$('sheet-advanced')) return;
+    const g = (k) => (cfg[k] === undefined ? ADV_DEFAULTS[k] : cfg[k]);
+    const set = (id, v) => { const el = $(id); if (el && document.activeElement !== el) el.value = v; };
+    set('adv-blocked-ttl', g('blocked_ttl'));
+    ADV_PERF.forEach(([id, key]) => set(id, g(key)));
+    set('adv-block-ip4', g('block_ip4'));
+    set('adv-block-ip6', g('block_ip6'));
+    set('adv-bootstrap', g('bootstrap_dns'));
+    $('adv-local-names').checked = !!g('local_names_to_network');
+    $('adv-validate').checked = !!g('validate_upstream');
+    $('adv-block-ech').checked = !!g('block_ech');
+    document.querySelectorAll('#sheet-advanced [data-adv-ttl]').forEach((b) => b.classList.toggle('active', Number(b.dataset.advTtl) === Number(g('blocked_ttl'))));
+    advTags('adv-fb-list', g('fallback_domains'));
+    advTags('adv-port-list', g('https_extra_ports'));
+    advTags('adv-range-list', g('never_filter_ranges'));
+    advTags('adv-quic-list', g('quic_allowed_uids'), advAppName);
+    const dl = $('adv-quic-apps');
+    if (dl && state.apps && dl.childElementCount !== state.apps.length) {
+      dl.innerHTML = state.apps.filter((a) => !a.system).concat(state.apps.filter((a) => a.system))
+        .map((a) => `<option value="${esc(a.package)}">${esc(a.label || a.package)}</option>`).join('');
+    }
+    const pill = $('adv-pill');
+    if (pill) {
+      const n = advChangedCount(cfg);
+      pill.textContent = t('{n} changed', { n });
+      pill.classList.toggle('hidden', !n);
+    }
+  }
+  async function advSave(patch, okMsg) {
+    try {
+      await savePartialConfig(patch, okMsg || t('Saved'));
+      return true;
+    } catch (err) {
+      toast(t('Save failed: {msg}', { msg: err.message }));
+      renderAdvanced();
+      return false;
+    }
+  }
+  function advList(k) { return [...((state.config && state.config[k]) || [])]; }
+
+  // A number field's value, or null after telling the user the allowed range (an empty or
+  // out-of-range value is never silently replaced).
+  function readNumberField(id, lo, hi) {
+    const raw = String($(id).value).trim();
+    const n = Math.round(Number(raw));
+    if (!raw || !Number.isFinite(n) || n < lo || n > hi) {
+      toast(t('Enter a number from {lo} to {hi}', { lo, hi }));
+      $(id).focus();
+      return null;
+    }
+    return n;
+  }
+  $('adv-perf-save') && $('adv-perf-save').addEventListener('click', () => {
+    const patch = {};
+    for (const [id, key, lo, hi] of ADV_PERF) {
+      const n = Math.round(Number($(id).value));
+      if (!Number.isFinite(n) || n < lo || n > hi) {
+        toast(t('Enter a number from {lo} to {hi}', { lo, hi }));
+        $(id).focus();
+        return;
+      }
+      patch[key] = n;
+    }
+    advSave(patch);
+  });
+  $('adv-save-blocked') && $('adv-save-blocked').addEventListener('click', () => {
+    const ttl = readNumberField('adv-blocked-ttl', 0, 86400);
+    if (ttl === null) return;
+    advSave({ blocked_ttl: ttl, block_ip4: $('adv-block-ip4').value.trim(), block_ip6: $('adv-block-ip6').value.trim() });
+  });
+  document.querySelectorAll('#sheet-advanced [data-adv-ttl]').forEach((b) => b.addEventListener('click', () => {
+    $('adv-blocked-ttl').value = b.dataset.advTtl;
+    advSave({ blocked_ttl: Number(b.dataset.advTtl) });
+  }));
+  for (const [id, key] of [['adv-local-names', 'local_names_to_network'], ['adv-validate', 'validate_upstream'], ['adv-block-ech', 'block_ech']]) {
+    const el = $(id);
+    if (el) el.addEventListener('change', () => advSave({ [key]: el.checked }));
+  }
+  $('adv-bootstrap-save') && $('adv-bootstrap-save').addEventListener('click', () => advSave({ bootstrap_dns: $('adv-bootstrap').value.trim() }));
+
+  async function advAdd(inputId, key, parse) {
+    const input = $(inputId);
+    const raw = input.value.trim();
+    if (!raw) return;
+    const v = parse(raw);
+    if (v === null || v === undefined) { toast(t('“{v}” is not valid here', { v: raw })); return; }
+    const list = advList(key);
+    if (list.map(String).includes(String(v))) { input.value = ''; toast(t('Already added')); return; }
+    list.push(v);
+    if (await advSave({ [key]: list }, t('Added'))) input.value = '';
+  }
+  const advAddMap = {
+    'adv-fb-add': ['adv-fb-input', 'fallback_domains', (r) => (/^[*.]*[a-z0-9_-]+(\.[a-z0-9_-]+)*\.?$/i.test(r) ? r.replace(/^[*.]+/, '').replace(/\.$/, '').toLowerCase() : null)],
+    'adv-port-add': ['adv-port-input', 'https_extra_ports', (r) => { const n = Number(r); return Number.isInteger(n) && n > 0 && n < 65536 && ![53, 80, 443, 853].includes(n) ? n : null; }],
+    'adv-range-add': ['adv-range-input', 'never_filter_ranges', (r) => (/^[0-9a-f:.]+(\/\d{1,3})?$/i.test(r) && /[.:]/.test(r) ? r : null)],
+    'adv-quic-add': ['adv-quic-input', 'quic_allowed_uids', (r) => {
+      // Package names are unique; a label only counts when one app has it.
+      const apps = state.apps || [];
+      const byLabel = apps.filter((x) => (x.label || x.package) === r);
+      const a = apps.find((x) => x.package === r) || (byLabel.length === 1 ? byLabel[0] : null);
+      if (a) return Number(a.uid);
+      return /^\d{4,}$/.test(r) && (apps.some((x) => Number(x.uid) === Number(r)) || Number(r) >= 10000) ? Number(r) : null;
+    }],
+  };
+  for (const [btnId, [inputId, key, parse]] of Object.entries(advAddMap)) {
+    const b = $(btnId);
+    if (!b) continue;
+    b.addEventListener('click', () => advAdd(inputId, key, parse));
+    $(inputId).addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); advAdd(inputId, key, parse); } });
+  }
+  var ADV_LIST_KEY = { 'adv-fb-list': 'fallback_domains', 'adv-port-list': 'https_extra_ports', 'adv-range-list': 'never_filter_ranges', 'adv-quic-list': 'quic_allowed_uids' };
+  $('sheet-advanced') && $('sheet-advanced').addEventListener('click', (e) => {
+    const x = e.target.closest('[data-adv-remove]');
+    if (!x) return;
+    const key = ADV_LIST_KEY[x.dataset.advRemove];
+    const list = advList(key).filter((v) => String(v) !== x.dataset.v);
+    advSave({ [key]: list }, t('Removed'));
+  });
+  $('adv-reset') && $('adv-reset').addEventListener('click', () => {
+    const keys = ADV_TAB_KEYS[advTab];
+    if (!keys) return;
+    const patch = {};
+    keys.forEach((k) => { patch[k] = ADV_DEFAULTS[k]; });
+    openActionMenu({
+      title: advTab === 'filter' ? t('Filtering') : t('DNS'),
+      sub: advTab === 'filter'
+        ? t('Reset the Filtering settings on this tab to their defaults? Your added entries are kept.')
+        : t('Reset the DNS settings on this tab to their defaults? Your added entries are kept.'),
+      items: [{ icon: AM_ICO.reset, danger: true, label: t('Reset advanced settings'), run: () => advSave(patch, t('Advanced settings reset')) }],
+    });
+  });
+
+  // ---- Debug tools (v1.0.143): runtime only, never saved in the config.
+  var dbgTimer = null;
+  function dbgLeft(secs) {
+    const m = Math.max(1, Math.round(secs / 60));
+    return t('turns off in {n} min', { n: m });
+  }
+  function dbgRenderStatus(st) {
+    $('dbg-har').checked = !!st.har;
+    $('dbg-pages').checked = !!st.pages_on;
+    $('dbg-har-status').textContent = (st.har ? `${t('Recording')} · ${dbgLeft(st.har_left_secs)} · ` : '') + t('{n} requests recorded', { n: st.requests || 0 });
+    $('dbg-pages-status').textContent = (st.pages_on ? `${t('Logging')} · ${dbgLeft(st.pages_left_secs)} · ` : '') + t('{n} pages logged', { n: st.pages || 0 });
+    $('dbg-har-save').disabled = !st.requests;
+  }
+  function dbgShortUrl(u) {
+    try { const x = new URL(u); return x.hostname + (x.pathname.length > 1 ? x.pathname.slice(0, 40) : ''); } catch { return u.slice(0, 60); }
+  }
+  function dbgRenderPages(list) {
+    const box = $('dbg-page-list');
+    if (!list.length) { box.innerHTML = `<span class="muted small adv-empty">${esc(t('Open a page in an HTTPS-filtered browser, then come back here.'))}</span>`; return; }
+    const open = new Set([...box.querySelectorAll('details[open]')].map((d) => d.dataset.k));
+    box.innerHTML = list.slice(0, 50).map((p) => {
+      const k = `${p.at_ms}|${p.url}`;
+      const errs = (p.errors || []).length;
+      const chips = [
+        `<span class="dbg-chip">${esc(t('{n} scriptlets', { n: (p.scriptlets || []).length }))}</span>`,
+        `<span class="dbg-chip">${esc(t('{n} rules', { n: p.hide_rules || 0 }))}</span>`,
+        p.hidden == null ? '' : `<span class="dbg-chip dbg-chip-ok">${esc(t('{n} hidden', { n: p.hidden }))}</span>`,
+        errs ? `<span class="dbg-chip dbg-chip-err">${esc(t('{n} failed', { n: errs }))}</span>` : '',
+      ].join('');
+      const sl = (p.scriptlets || []).map((x) => `<li><code>${esc(x)}</code></li>`).join('');
+      const top = (p.top_selectors || []).map(([sel, n]) => `<li><code>${esc(sel)}</code> <span class="muted">×${n}</span></li>`).join('');
+      const er = (p.errors || []).map((x) => `<li class="dbg-err"><code>${esc(x)}</code></li>`).join('');
+      return `<details class="dbg-page" data-k="${esc(k)}"${open.has(k) ? ' open' : ''}><summary><span class="dbg-url" dir="ltr">${esc(dbgShortUrl(p.url))}</span><span class="dbg-chips">${chips}</span></summary>`
+        + (sl ? `<h4>${esc(t('Scriptlets'))}</h4><ul>${sl}</ul>` : '')
+        + (top ? `<h4>${esc(t('Most hidden'))}</h4><ul>${top}</ul>` : '')
+        + (er ? `<h4>${esc(t('Errors'))}</h4><ul>${er}</ul>` : '')
+        + (!sl && !top && !er ? `<p class="muted small">${esc(t('Nothing ran on this page.'))}</p>` : '')
+        + '</details>';
+    }).join('');
+  }
+  async function dbgRefresh() {
+    try {
+      const st = await api('/api/debug', { timeout: 6000 });
+      dbgRenderStatus(st);
+      if (st.pages || st.pages_on) dbgRenderPages((await api('/api/debug/pages', { timeout: 6000 })).pages || []);
+      else dbgRenderPages([]);
+    } catch {}
+  }
+  function dbgStart() { dbgRefresh(); clearInterval(dbgTimer); dbgTimer = setInterval(() => { if (document.hidden || $('category-sheet').classList.contains('hidden')) return dbgStop(); dbgRefresh(); }, 3000); }
+  function dbgStop() { clearInterval(dbgTimer); dbgTimer = null; }
+  async function dbgSet(body, msg) {
+    try { dbgRenderStatus(await api('/api/debug', { method: 'POST', body })); if (msg) toast(msg); } catch (err) { toast(t('Save failed: {msg}', { msg: err.message })); }
+    dbgRefresh();
+  }
+  $('dbg-har') && $('dbg-har').addEventListener('change', (e) => dbgSet({ har: e.target.checked }, e.target.checked ? t('Recording started') : t('Recording stopped')));
+  $('dbg-pages') && $('dbg-pages').addEventListener('change', (e) => dbgSet({ pages: e.target.checked }, e.target.checked ? t('Page log started') : t('Page log stopped')));
+  $('dbg-clear') && $('dbg-clear').addEventListener('click', () => dbgSet({ clear: true }, t('Cleared')));
+  $('dbg-har-save') && $('dbg-har-save').addEventListener('click', async () => {
+    const b = $('dbg-har-save');
+    b.disabled = true;
+    try {
+      const r = await api('/api/debug/har/save', { method: 'POST', timeout: 20000 });
+      toast(r.ok ? t('Saved {n} requests to {path}', { n: r.entries, path: r.path }) : t('Save failed: {msg}', { msg: r.error }));
+    } catch (err) {
+      toast(t('Save failed: {msg}', { msg: err.message }));
+    } finally {
+      b.disabled = false;
+    }
+  });
+
+  // ---- Trusted Wi-Fi: pause chosen protections on the user's own networks ----
+  var TW_DEFAULTS = { ssids: [], pause_dns: true, pause_https: true, pause_firewall: false, pause_vpn: false, bind_bssid: false, bssids: {} };
+  var TW_SWITCHES = [['tw-pause-dns', 'pause_dns'], ['tw-pause-https', 'pause_https'], ['tw-pause-fw', 'pause_firewall'], ['tw-pause-vpn', 'pause_vpn']];
+  var TW_PART_LABEL = { dns: 'DNS', https: 'HTTPS', fw: 'Firewall', vpn: 'VPN' };
+  state.twCurrent = undefined;
+  state.twCurrentBssid = undefined;
+  function twCfg() {
+    const c = Object.assign({}, TW_DEFAULTS, (state.config && state.config.trusted_wifi) || {});
+    if (!c.bssids || typeof c.bssids !== 'object') c.bssids = {};
+    return c;
+  }
+  // With access point binding on, a saved name only counts on an access point saved for it.
+  function twApSaved(cfg, name, bssid) {
+    return !cfg.bind_bssid || (!!bssid && (cfg.bssids[name] || []).includes(bssid));
+  }
+  // Saved access points with `bssid` added for `name` (unchanged when none is known).
+  function twWithAp(cfg, name, bssid) {
+    const out = Object.assign({}, cfg.bssids);
+    if (!bssid) return out;
+    const list = out[name] || [];
+    if (!list.includes(bssid)) out[name] = list.concat([bssid]);
+    return out;
+  }
+  function twCurBssid(st) { return state.twCurrentBssid !== undefined ? state.twCurrentBssid : (st.bssid || null); }
+  function renderTrustedWifi() {
+    if (!$('sheet-trusted-wifi') || !TW_SWITCHES) return;
+    const cfg = twCfg();
+    const st = (state.status && state.status.trusted_wifi) || {};
+    TW_SWITCHES.forEach(([id, key]) => { const el = $(id); if (el) el.checked = !!cfg[key]; });
+    if ($('tw-bind-bssid')) $('tw-bind-bssid').checked = !!cfg.bind_bssid;
+    const list = $('tw-list');
+    list.innerHTML = cfg.ssids.map((n) => `<span class="adv-tag"><span dir="auto">${esc(n)}</span>`
+      + `<button type="button" class="adv-tag-x" data-tw-remove="${esc(n)}" aria-label="${esc(t('Remove'))}">✕</button></span>`).join('');
+    $('tw-empty').classList.toggle('hidden', cfg.ssids.length > 0);
+    const cur = state.twCurrent !== undefined ? state.twCurrent : (st.ssid || null);
+    $('tw-current').textContent = cur || t('Not on Wi-Fi');
+    const named = !!cur && cfg.ssids.includes(cur);
+    const curB = twCurBssid(st);
+    // Saved name, but this access point is not saved yet (binding on).
+    const otherAp = named && !twApSaved(cfg, cur, curB);
+    const trusted = named && !otherAp;
+    const add = $('tw-add-current');
+    add.disabled = !cur || (otherAp && !curB);
+    add.textContent = otherAp ? t('Trust this access point') : trusted ? t('Stop trusting this network') : t('Trust this network');
+    add.classList.toggle('btn-primary', !trusted);
+    add.classList.toggle('btn-subtle', trusted);
+    const badge = $('tw-state');
+    const parts = (st.paused || []).map((p) => t(TW_PART_LABEL[p] || p));
+    if (st.active && parts.length) {
+      badge.textContent = t('Paused: {list}', { list: parts.join(', ') });
+      badge.className = 'badge badge-glow';
+    } else if (trusted) {
+      badge.textContent = t('Trusted');
+      badge.className = 'badge badge-allowed';
+    } else if (otherAp) {
+      badge.textContent = t('Other access point');
+      badge.className = 'badge';
+    } else {
+      badge.className = 'badge hidden';
+    }
+    const pill = $('tw-pill');
+    if (pill) {
+      if (st.active) { pill.textContent = t('Paused here'); pill.className = 'badge badge-glow'; }
+      else if (cfg.ssids.length) { pill.textContent = t('{n} networks', { n: cfg.ssids.length }); pill.className = 'badge'; }
+      else pill.className = 'badge hidden';
+    }
+  }
+  async function loadTrustedWifiCurrent() {
+    try {
+      const r = await api('/api/trusted_wifi/current');
+      state.twCurrent = r.ssid || null;
+      state.twCurrentBssid = r.bssid || null;
+    } catch { /* keep the last known name */ }
+    renderTrustedWifi();
+  }
+  async function twSave(patch, okMsg) {
+    let ok = false;
+    try {
+      await savePartialConfig({ trusted_wifi: patch }, okMsg || t('Saved'));
+      ok = true;
+      // The daemon applies the change within a few seconds.
+      setTimeout(() => refreshDashboard().then(renderTrustedWifi).catch(() => {}), 3000);
+    } catch (err) {
+      toast(t('Save failed: {msg}', { msg: err.message }));
+    }
+    renderTrustedWifi();
+    return ok;
+  }
+  async function twAddName(name, bssid) {
+    const n = String(name || '');
+    if (!n.trim()) return false;
+    // The limit is 32 bytes: fewer characters in non-Latin scripts.
+    let bytes = 33;
+    try { bytes = encodeURIComponent(n).replace(/%[0-9A-F]{2}/gi, 'x').length; } catch {}
+    if (bytes > 32) {
+      toast(t('A Wi-Fi name can have at most 32 bytes'));
+      return false;
+    }
+    const cfg = twCfg();
+    const ssids = cfg.ssids;
+    if (ssids.includes(n)) {
+      toast(t('Already added'));
+      return false;
+    }
+    const patch = { ssids: ssids.concat([n]) };
+    // The current network's access point is saved with it when binding is on.
+    if (cfg.bind_bssid && bssid) patch.bssids = twWithAp(cfg, n, bssid);
+    return twSave(patch);
+  }
+  if ($('sheet-trusted-wifi')) {
+    TW_SWITCHES.forEach(([id, key]) => $(id).addEventListener('change', (e) => twSave({ [key]: e.target.checked })));
+    $('tw-add').addEventListener('click', async () => {
+      // Cleared only once saved, so a rejected name can be corrected.
+      if (await twAddName($('tw-input').value)) $('tw-input').value = '';
+    });
+    $('tw-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('tw-add').click(); } });
+    $('tw-add-current').addEventListener('click', () => {
+      const cur = state.twCurrent;
+      if (!cur) return;
+      const cfg = twCfg();
+      const curB = twCurBssid((state.status && state.status.trusted_wifi) || {});
+      if (cfg.ssids.includes(cur) && !twApSaved(cfg, cur, curB)) {
+        if (curB) twSave({ bssids: twWithAp(cfg, cur, curB) });
+      } else if (cfg.ssids.includes(cur)) twSave({ ssids: cfg.ssids.filter((x) => x !== cur) });
+      else twAddName(cur, curB);
+    });
+    $('tw-bind-bssid').addEventListener('change', (e) => {
+      const on = e.target.checked;
+      const cfg = twCfg();
+      const patch = { bind_bssid: on };
+      // Turning it on while connected to a trusted network keeps that network trusted.
+      const cur = state.twCurrent;
+      const curB = twCurBssid((state.status && state.status.trusted_wifi) || {});
+      if (on && cur && curB && cfg.ssids.includes(cur)) patch.bssids = twWithAp(cfg, cur, curB);
+      twSave(patch);
+    });
+    $('tw-list').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-tw-remove]');
+      if (b) twSave({ ssids: twCfg().ssids.filter((x) => x !== b.dataset.twRemove) });
+    });
+  }
+
+  // Backup parts: every config key belongs to one part; keys not listed are "general".
+  const BACKUP_PARTS = {
+    rules: ['custom_block', 'custom_allow', 'filter_lists', 'known_preset_lists', 'list_update_interval_hours', 'list_update_time',
+      'list_update_wifi_only', 'list_download_concurrency', 'app_rules', 'web_filters_migrated', 'dns_block_mode',
+      'collapse_empty_ads', 'cookie_auto_reject', 'scam_warning_page', 'anti_adblock_enabled', 'element_picker_enabled', 'strip_tracking_params'],
+    apps: ['firewall_rules', 'fw_new_apps_wifi', 'fw_new_apps_mobile', 'excluded_uids', 'gaming_uids', 'dns_direct_uids',
+      'https_uids', 'https_uids_customized', 'https_skip_domains', 'quic_allowed_uids'],
+    dns: ['upstream_dns', 'upstream_mode', 'fallback_dns', 'cache_size', 'dns_rebinding_protection', 'strict_encrypted_dns',
+      'block_doh_bypass', 'safe_search_enabled', 'privacy_shield_enabled', 'tuning', 'sni_block', 'sni_block_port',
+      'sni_proxy_rules', 'sni_spoof_rules', 'blocked_ttl', 'block_ip4', 'block_ip6', 'bootstrap_dns', 'fallback_domains',
+      'local_names_to_network', 'block_ech', 'validate_upstream', 'https_extra_ports', 'never_filter_ranges', 'trusted_wifi'],
+    vpn: ['proxy', 'proxy_profiles', 'active_proxy_id'],
+    userscripts: ['userscripts', 'userscript_values'],
+  };
+  function backupPartOf(key) {
+    for (const [part, keys] of Object.entries(BACKUP_PARTS)) if (keys.includes(key)) return part;
+    return 'general';
+  }
+  function backupPartsChosen() {
+    const on = new Set();
+    document.querySelectorAll('#backup-parts [data-backup-part]').forEach((c) => { if (c.checked) on.add(c.dataset.backupPart); });
+    return on;
+  }
+  // Keeps only the keys of the chosen parts.
+  function pickBackupParts(obj, parts) {
+    const out = {};
+    Object.keys(obj).forEach((k) => { if (parts.has(backupPartOf(k))) out[k] = obj[k]; });
+    return out;
+  }
+
   $('btn-export-backup')?.addEventListener('click', async () => {
     try {
-      const cfg = await api('/api/config');
+      const parts = backupPartsChosen();
+      if (!parts.size) { toast(t('Choose at least one part')); return; }
+      const full = await api('/api/config');
       // Saved values of userscripts (GM_setValue) travel with the backup.
-      try {
-        const v = await api('/api/userscripts/values');
-        if (v && v.values && Object.keys(v.values).length) cfg.userscript_values = v.values;
-      } catch {}
+      if (parts.has('userscripts')) {
+        try {
+          const v = await api('/api/userscripts/values');
+          if (v && v.values && Object.keys(v.values).length) full.userscript_values = v.values;
+        } catch {}
+      }
+      const cfg = pickBackupParts(full, parts);
       const jsonStr = JSON.stringify(cfg, null, 2);
       if (/PrivateKey\s*=/i.test(jsonStr)
-        && !window.confirm(t('This backup contains your VPN private keys. Anyone with the file can use your VPN. Keep it private. Continue?'))) return;
+        && !await askSheet({ title: t('Export Backup (.json)'), sub: t('This backup contains your VPN private keys. Anyone with the file can use your VPN. Keep it private. Continue?'), label: t('Export Backup (.json)'), icon: AM_ICO.copy })) return;
       const copied = await copyText(jsonStr);
       try {
         const blob = new Blob([jsonStr], { type: 'application/json' });
@@ -5244,7 +6995,10 @@
   });
 
   // Restore a backup: userscript values go to their own store, the rest to the config.
-  async function restoreBackup(parsed) {
+  async function restoreBackup(all) {
+    const parts = backupPartsChosen();
+    const parsed = pickBackupParts(all, parts);
+    if (!Object.keys(parsed).length) throw new Error(t('The backup has none of the chosen parts'));
     const values = parsed.userscript_values;
     delete parsed.userscript_values;
     await savePartialConfig(parsed, t('Backup restored & applied'));
@@ -5285,20 +7039,200 @@
     e.target.value = '';
   });
 
+  // Only store stable page IDs. Titles and icons come from the current locale.
+  const pinKey = 'ihateads_home_pins';
+  const pageRows = new Map([...document.querySelectorAll('.cat-row[data-open-sheet]')]
+    .map(row => [row.dataset.openSheet, row]));
+  const pins = new Set();
+  try {
+    const saved = JSON.parse(localStorage.getItem(pinKey) || '[]');
+    if (Array.isArray(saved)) saved.forEach(id => { if (pageRows.has(id)) pins.add(id); });
+  } catch { /* Storage is optional in embedded WebViews. */ }
+
+  function renderPins() {
+    const strip = $('home-pins');
+    strip.replaceChildren();
+    for (const id of pins) {
+      const row = pageRows.get(id);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.pinnedSheet = id;
+      const icon = row.querySelector('.cat-ico');
+      if (icon) button.append(icon.cloneNode(true));
+      button.append(row.querySelector('strong')?.textContent || row.dataset.sheetTitle);
+      button.addEventListener('click', () => openSheet(id, row.dataset.sheetTitle));
+      strip.append(button);
+    }
+  }
+  function syncPin(id) {
+    const btn = $('btn-pin-sheet');
+    btn.classList.toggle('hidden', !pageRows.has(id));
+    btn.dataset.page = id;
+    btn.setAttribute('aria-pressed', String(pins.has(id)));
+    // A fixed name; aria-pressed tells whether the page is pinned.
+    btn.setAttribute('aria-label', t('Pin {page} to Home', { page: $('category-sheet-title').textContent }));
+  }
+  $('btn-pin-sheet').addEventListener('click', () => {
+    const id = $('btn-pin-sheet').dataset.page;
+    if (!pageRows.has(id)) return;
+    if (pins.has(id)) pins.delete(id);
+    else pins.add(id);
+    try { localStorage.setItem(pinKey, JSON.stringify([...pins])); } catch {}
+    syncPin(id);
+    renderPins();
+    toast((pins.has(id) ? '★ ' : '☆ ') + t('Home') + ' · ' + $('category-sheet-title').textContent);
+  });
+  renderPins();
+
+  const swissPopups = () => document.documentElement.dataset.uiTheme === 'editorial';
+  // Reuse the translated tab labels and handlers, including the version-specific
+  // Advanced tabs. The shortcuts never toggle a setting themselves.
+  for (const id of ['dns', 'sni', 'vpn', 'advanced']) {
+    const row = pageRows.get(id);
+    const tabs = document.querySelectorAll('#sheet-' + id + ' > [role="tablist"] > button');
+    if (!row || !tabs.length) continue;
+    const strip = document.createElement('div');
+    strip.className = 'sheet-shortcuts';
+    strip.setAttribute('role', 'group');
+    strip.setAttribute('aria-label', row.dataset.sheetTitle);
+    for (const tab of tabs) {
+      const shortcut = document.createElement('button');
+      shortcut.type = 'button';
+      shortcut.textContent = (tab.querySelector('[data-i18n]') || tab).textContent.trim();
+      shortcut.setAttribute('aria-haspopup', 'dialog');
+      shortcut.addEventListener('click', () => {
+        openSheet(id, row.dataset.sheetTitle);
+        tab.click();
+      });
+      strip.append(shortcut);
+    }
+    row.classList.add('has-shortcuts');
+    row.after(strip);
+  }
+
+  // Android hides native scrollbars at rest. Keep a slim position indicator
+  // outside the scrolling content so it stays visible as panels change size.
+  const sheetBody = $('category-sheet-body');
+  if (sheetBody && window.ResizeObserver) {
+    const rail = document.createElement('div');
+    rail.className = 'sheet-rail';
+    rail.setAttribute('aria-hidden', 'true');
+    const thumb = document.createElement('span');
+    rail.append(thumb);
+    sheetBody.after(rail);
+    function updateRail() {
+      const height = sheetBody.clientHeight;
+      const range = sheetBody.scrollHeight - height;
+      rail.hidden = range <= 1 || height < 48;
+      if (rail.hidden) return;
+      const track = height - 28;
+      const size = Math.min(track, Math.max(20, track * height / sheetBody.scrollHeight));
+      const progress = Math.max(0, Math.min(1, sheetBody.scrollTop / range));
+      rail.style.height = track + 'px';
+      thumb.style.height = size + 'px';
+      thumb.style.transform = 'translateY(' + (track - size) * progress + 'px)';
+    }
+    const observer = new ResizeObserver(updateRail);
+    observer.observe(sheetBody);
+    for (const panel of sheetBody.children) observer.observe(panel);
+    sheetBody.addEventListener('scroll', updateRail, { passive: true });
+    sheetBody.classList.add('has-rail');
+    updateRail();
+  }
+
+  // Navigate only between views. Radio groups, update channels and app
+  // scopes can change saved settings, so never infer targets from role alone.
+  function swipeView(target, step) {
+    const panel = swipePanel();
+    let buttons;
+    if (panel) {
+      if (!target.closest('#category-sheet-card')) return;
+      const tabs = [...panel.querySelectorAll('[data-dns-tab], [data-us-tab], [data-adv-tab], [data-sni-tab], [data-vpn-tab], [data-fcat]')]
+        .filter(btn => !btn.closest('.hidden'));
+      const at = tabs.findIndex(btn => btn.matches('.active, [aria-pressed="true"], [aria-selected="true"]'));
+      // Inside a card the swipe walks its tabs; past the first or last tab it goes on to the
+      // previous or next card, like a swipe on the card's header.
+      if (tabs.length > 1 && !target.closest('.sheet-header') && at >= 0 && tabs[at + step]) {
+        buttons = tabs;
+      } else {
+        const row = pageRows.get(panel.dataset.sheetPanel);
+        if (!row) return;
+        const rows = [...row.closest('.tab').querySelectorAll('.cat-row[data-open-sheet]')];
+        const next = rows[rows.indexOf(row) + step];
+        if (next) next.click();
+        return;
+      }
+    } else if (target.closest('#settings-filters')) {
+      buttons = [...settingsFilters.children];
+    } else if (target.closest('[data-app-filter]')) {
+      buttons = [...document.querySelectorAll('[data-app-filter]')];
+    } else if (state.tab === 'applog' || target.closest('.log-filters')) {
+      buttons = [...document.querySelectorAll('.tab.active .log-filters button')];
+    } else {
+      buttons = [...document.querySelectorAll('.nav-btn[data-tab]')];
+    }
+    const index = buttons.findIndex(btn => btn.matches('.active, [aria-pressed="true"]'));
+    const next = buttons[index + step];
+    if (index < 0 || !next || next.disabled) return;
+    next.click();
+    if (panel) sheetBody.scrollTop = 0;
+  }
+
+  const swipePanel = () => document.querySelector('#category-sheet:not(.hidden) .sheet-panel.active');
+  let swipeStart = null;
+  const swipeBlocked = () => document.querySelector('dialog[open], .modal-backdrop:not(.hidden), .am-backdrop:not(.hidden), .report-overlay:not(.hidden)');
+  document.addEventListener('touchstart', event => {
+    swipeStart = null;
+    if (event.touches.length !== 1 || swipeBlocked() ||
+        event.target.closest('.bottom-nav, input, textarea, select, [contenteditable], [role="slider"], .switch, #home-pins, .list-preview-sample')) return;
+    const touch = event.touches[0];
+    swipeStart = { x: touch.clientX, y: touch.clientY, tab: state.tab, panel: swipePanel(), time: event.timeStamp };
+  }, { passive: true });
+  document.addEventListener('touchmove', event => {
+    if (!swipeStart) return;
+    const touch = event.touches[0];
+    const dy = Math.abs(touch.clientY - swipeStart.y);
+    if (dy > 12 && dy > Math.abs(touch.clientX - swipeStart.x)) swipeStart = null;
+  }, { passive: true });
+  document.addEventListener('touchcancel', () => { swipeStart = null; }, { passive: true });
+  document.addEventListener('touchend', event => {
+    const start = swipeStart;
+    swipeStart = null;
+    if (!start || event.touches.length || event.timeStamp - start.time > 800 ||
+        start.tab !== state.tab || start.panel !== swipePanel() || swipeBlocked()) return;
+    const touch = event.changedTouches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    if (Math.abs(dx) < 48 || Math.abs(dx) < Math.abs(dy) * 1.65) return;
+    if (event.cancelable) event.preventDefault();
+    const rtl = document.documentElement.dir === 'rtl';
+    swipeView(event.target, (dx < 0) !== rtl ? 1 : -1);
+  }, { passive: false });
+
   function openSheet(panelId, title) {
     const sheet = $('category-sheet');
     if (!sheet) return;
     $('category-sheet-title').textContent = title || t('Settings');
+    syncPin(panelId);
     document.querySelectorAll('#category-sheet-body .sheet-panel').forEach((p) =>
       p.classList.toggle('active', p.dataset.sheetPanel === panelId)
     );
     const body = $('category-sheet-body');
-    if (body) body.scrollTop = 0;
     if (panelId === 'dns') setDnsSubTab('server');
-    if (panelId === 'userscripts') setUsSubTab('installed');
+    if (panelId === 'userscripts') {
+      setUsSubTab('installed');
+      if (state.usStale) syncUserScripts();
+    }
     if (panelId === 'filter-lists' || panelId === 'list-updates') loadListSchedule();
     if (panelId === 'certs') { resetCertAdd(); loadCerts(); }
+    if (panelId === 'trusted-wifi') loadTrustedWifiCurrent();
+    if (panelId === 'advanced') {
+      setAdvTab('dns');
+      renderAdvanced();
+      if (!state.apps) loadApps().then(renderAdvanced).catch(() => {});
+    }
     sheet.classList.remove('hidden');
+    if (body) body.scrollTop = 0;
     if (panelId === 'vpn' && !state.apps) {
       loadApps().catch(() => {});
     }
@@ -5313,6 +7247,12 @@
     const sheet = $('category-sheet');
     if (!sheet || sheet.classList.contains('hidden')) return;
     sheet.classList.add('hidden');
+    // Closing a sheet drops its unsaved edits, so it reopens showing the saved values.
+    const sheetForms = ['rules', 'dns', 'proxy', 'tuning'].filter((f) => dirtyForms.has(f));
+    if (sheetForms.length && state.config) {
+      sheetForms.forEach((f) => dirtyForms.delete(f));
+      applyConfigUI(state.config);
+    } else if (state.config && typeof renderAdvanced === 'function') renderAdvanced();
     if (!fromPop) {
       try {
         if (history.state && history.state.ihSheet) {
@@ -5326,29 +7266,221 @@
   document.querySelectorAll('[data-open-sheet]').forEach((btn) =>
     btn.addEventListener('click', () => openSheet(btn.dataset.openSheet, btn.dataset.sheetTitle || btn.textContent.trim()))
   );
+
+  // ---- Settings search: every category and the settings inside its sheet ---------------
+  let settingsIndex = null;
+  const normText = (x) => String(x || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+  function buildSettingsIndex(includeFilters = false) {
+    const out = [];
+    const rows = '#tab-settings .cat-row[data-open-sheet]';
+    document.querySelectorAll(includeFilters ? rows + ', #tab-filters .cat-row[data-open-sheet]' : rows).forEach((row) => {
+      const sheet = row.dataset.openSheet;
+      const sheetTitle = row.dataset.sheetTitle || row.querySelector('strong')?.textContent.trim() || '';
+      const desc = row.querySelector('.cat-row-text .muted')?.textContent.trim() || '';
+      out.push({ sheet, sheetTitle, label: sheetTitle, hint: desc, el: null, key: normText(`${sheetTitle} ${desc}`) });
+      const panel = document.querySelector(`#category-sheet-body .sheet-panel[data-sheet-panel="${sheet}"]`);
+      if (!panel) return;
+      const seen = new Set([normText(sheetTitle)]);
+      panel.querySelectorAll('strong, h2, h3, h4, .sub-label, label, .setting-title, .subrow-title, .dns-card-title').forEach((el) => {
+        if (el.closest('select, option, button.chip')) return;
+        const label = el.textContent.replace(/\s+/g, ' ').trim();
+        const k = normText(label);
+        if (!label || label.length > 80 || seen.has(k)) return;
+        seen.add(k);
+        const near = el.closest('.card-title-block, .row-between, .field, .setting-row, .sheet-subcard')?.querySelector('.muted, .field-hint, .setting-desc');
+        const hint = near && near !== el ? near.textContent.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+        out.push({ sheet, sheetTitle, label, hint, el, key: normText(`${label} ${hint}`) });
+      });
+    });
+    return out;
+  }
+  // Filter the directory without changing the existing cross-category search.
+  const settingsSections = [...document.querySelectorAll('#tab-settings > .cat-section-label')];
+  const settingsFilters = $('settings-filters');
+  function selectSettingsSection(selected) {
+    settingsSections.forEach((heading) => {
+      const excluded = !!selected && heading !== selected;
+      heading.classList.toggle('outside-section', excluded);
+      heading.nextElementSibling.classList.toggle('outside-section', excluded);
+    });
+    [...settingsFilters.children].forEach((btn, i) => {
+      btn.setAttribute('aria-pressed', String(settingsSections[i - 1] === selected));
+    });
+  }
+  [undefined, ...settingsSections].forEach((heading) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = heading ? heading.textContent : t('All');
+    btn.addEventListener('click', () => selectSettingsSection(heading));
+    settingsFilters.appendChild(btn);
+  });
+  selectSettingsSection();
+
+  function runSettingsSearch() {
+    const q = normText($('settings-search').value);
+    settingsFilters.classList.toggle('hidden', !!q);
+    if (q) selectSettingsSection();
+    const box = $('settings-search-results');
+    const groups = document.querySelectorAll('#tab-settings > .cat-section-label, #tab-settings > .cat-group-card:not(#settings-search-results)');
+    groups.forEach((g) => g.classList.toggle('hidden', !!q));
+    box.classList.toggle('hidden', !q);
+    if (!q) { box.innerHTML = ''; settingsIndex = null; return; }
+    // Built when a search starts, so it follows the current UI language.
+    if (!settingsIndex) settingsIndex = buildSettingsIndex();
+    const words = q.split(' ');
+    const hits = settingsIndex.filter((e) => words.every((w) => e.key.includes(w))).slice(0, 30);
+    state.settingsHits = hits;
+    box.innerHTML = hits.length
+      ? hits.map((h, i) => `<button type="button" class="cat-row settings-hit" data-settings-hit="${i}">
+          <span class="cat-row-text">
+            <strong>${esc(h.label)}</strong>
+            <span class="muted">${esc(h.el ? `${h.sheetTitle}${h.hint ? ` · ${h.hint}` : ''}` : h.hint)}</span>
+          </span>
+          <svg class="cat-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
+        </button>`).join('')
+      : `<p class="empty">${esc(t('No setting matches “{q}”', { q: $('settings-search').value.trim() }))}</p>`;
+  }
+  $('settings-search')?.addEventListener('input', debounce(runSettingsSearch, 80));
+  $('settings-search-results')?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-settings-hit]');
+    if (!b) return;
+    const h = (state.settingsHits || [])[Number(b.dataset.settingsHit)];
+    goToSetting(h);
+  });
+
+  function goToSetting(h) {
+    if (!h) return;
+    const current = document.querySelector('#category-sheet:not(.hidden) .sheet-panel.active');
+    if (current?.dataset.sheetPanel !== h.sheet) {
+      if (current?.dataset.sheetPanel === 'advanced') dbgStop();
+      openSheet(h.sheet, h.sheetTitle);
+    }
+    if (!h.el) return;
+    // A setting on another sub-tab of the sheet: switch to that sub-tab first.
+    for (let n = h.el.parentElement; n && !n.classList.contains('sheet-panel'); n = n.parentElement) {
+      const m = /^([a-z]+)-panel-([a-z-]+)$/.exec(n.id || '');
+      if (m && n.classList.contains('hidden')) document.querySelector(`[data-${m[1]}-tab="${m[2]}"]`)?.click();
+      if (n.dataset.dnsPanel && !n.classList.contains('active')) setDnsSubTab(n.dataset.dnsPanel);
+      if (n.dataset.usPanel && !n.classList.contains('active')) setUsSubTab(n.dataset.usPanel);
+      if (n.dataset.advPanel && !n.classList.contains('active')) setAdvTab(n.dataset.advPanel);
+    }
+    setTimeout(() => {
+      if (!h.el.offsetParent) return;
+      const target = h.el.closest('.adv-field, .adv-label, .setting-subrow, .setting-row, .row-between, .field') || h.el;
+      const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      target.scrollIntoView({ block: 'center', behavior: reduced ? 'auto' : 'smooth' });
+      target.classList.remove('search-flash');
+      void target.offsetWidth;
+      target.classList.add('search-flash');
+      setTimeout(() => target.classList.remove('search-flash'), 2800);
+    }, 220);
+  }
+
+  // Search from any Swiss OLED detail page without replacing it until a result is chosen.
+  const finder = $('sheet-finder');
+  const query = $('sheet-query');
+  const results = $('sheet-results');
+  let directory = [];
+  let matches = [];
+
+  function renderFinder() {
+    const words = normText(query.value).split(/\s+/).filter(Boolean);
+    matches = directory.filter((item) => words.length
+      ? words.every(word => item.key.includes(word))
+      : !item.el).slice(0, 40);
+    results.replaceChildren();
+    for (const [index, item] of matches.entries()) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.dataset.result = String(index);
+      const icon = document.querySelector('.cat-row[data-open-sheet="' + item.sheet + '"] .cat-ico');
+      if (icon) row.append(icon.cloneNode(true));
+      const text = document.createElement('span');
+      text.textContent = item.label;
+      if (item.el) {
+        const parent = document.createElement('small');
+        parent.textContent = item.sheetTitle;
+        text.append(parent);
+      }
+      row.append(text);
+      results.append(row);
+    }
+    if (!matches.length) {
+      const empty = document.createElement('p');
+      empty.className = 'empty';
+      empty.textContent = t('No setting matches “{q}”', { q: query.value.trim() });
+      results.append(empty);
+    }
+    results.scrollTop = 0;
+  }
+  $('btn-sheet-find').addEventListener('click', () => {
+    directory = buildSettingsIndex(true);
+    query.value = '';
+    renderFinder();
+    finder.showModal();
+    query.focus();
+  });
+  query.addEventListener('input', renderFinder);
+  $('btn-finder-close').addEventListener('click', () => finder.close());
+  finder.addEventListener('close', () => {
+    query.value = '';
+    directory = [];
+    matches = [];
+    results.replaceChildren();
+  });
+  results.addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-result]');
+    if (!btn) return;
+    const hit = matches[Number(btn.dataset.result)];
+    finder.close();
+    goToSetting(hit);
+  });
+
+  // A sticky section switch should always reveal the start of the new panel.
+  $('category-sheet-body').addEventListener('click', (event) => {
+    if (document.documentElement.dataset.uiTheme !== 'editorial') return;
+    if (event.target.closest('.sheet-panel > [role="tablist"] > button')) {
+      event.currentTarget.scrollTop = 0;
+    }
+  });
   $('btn-sheet-back')?.addEventListener('click', () => closeSheet());
   $('btn-sheet-close')?.addEventListener('click', () => closeSheet());
   $('category-sheet')?.addEventListener('click', (e) => {
     if (e.target === $('category-sheet')) closeSheet();
   });
+  // Escape closes only the top-most overlay.
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && $('category-sheet') && !$('category-sheet').classList.contains('hidden')) {
-      closeSheet();
-    }
+    if (e.key !== 'Escape') return;
+    if (!$('report-overlay').classList.contains('hidden')) return closeReport();
+    if (!$('action-menu').classList.contains('hidden')) return closeActionMenu();
+    if (!$('update-modal').classList.contains('hidden')) return closeUpdateModal();
+    if (finder.open) return;
+    if ($('category-sheet') && !$('category-sheet').classList.contains('hidden')) closeSheet();
   });
   window.addEventListener('popstate', () => {
     if (suppressPopCount > 0) {
       suppressPopCount--;
+      popWaiters.splice(0).forEach((resolve) => resolve());
       return;
     }
-    const sheet = $('category-sheet');
-    if (sheet && !sheet.classList.contains('hidden')) {
-      closeSheet(true);
+    // Top-most overlay first: report, action menu, update popup, then the sheet.
+    if (!$('report-overlay').classList.contains('hidden')) {
+      closeReport(true);
+      return;
+    }
+    if (!$('action-menu').classList.contains('hidden')) {
+      closeActionMenu(true);
       return;
     }
     const modal = $('update-modal');
     if (modal && !modal.classList.contains('hidden')) {
       closeUpdateModal(false, true);
+      return;
+    }
+    const sheet = $('category-sheet');
+    if (sheet && !sheet.classList.contains('hidden')) {
+      if (finder.open) finder.close();
+      closeSheet(true);
       return;
     }
     if (state.tab === 'applog') {
@@ -5380,7 +7512,7 @@
     el.innerHTML = filtered
       .slice(0, 80)
       .map((a) => `<label class="sni-app-item">
-        <input type="checkbox" data-sni-uid="${a.uid}" ${state.sniSelectedUids.has(a.uid) ? 'checked' : ''}>
+        <input type="checkbox" data-sni-uid="${Number(a.uid)}" ${state.sniSelectedUids.has(a.uid) ? 'checked' : ''}>
         ${renderAppIconHTML(a)}
       </label>`)
       .join('');
@@ -5426,6 +7558,49 @@
     if (seg) seg.setAttribute('aria-busy', saving ? 'true' : 'false');
   }
 
+  // ---- Public proxy in use: liveness, last automatic switch, manual refresh ----
+  async function loadPublicProxyStatus() {
+    const box = $('public-proxy-status');
+    if (!box) return;
+    let r;
+    try { r = await api('/api/proxy/public/status'); } catch { return; }
+    const id = r.active_public_id || r.selected_public_id;
+    box.classList.toggle('hidden', !id);
+    if (!id) return;
+    const st = r.status || {};
+    const prof = ((state.config && state.config.proxy_profiles) || []).find((p) => p.id === id);
+    $('pp-name').textContent = prof ? (prof.name || id) : id;
+    const badge = $('pp-state');
+    if (!r.active_public_id) { badge.textContent = t('Off'); badge.className = 'badge'; }
+    else if (!st.last_check) { badge.textContent = t('Checking…'); badge.className = 'badge'; }
+    else if (st.last_ok) { badge.textContent = t('Working'); badge.className = 'badge badge-allowed'; }
+    else { badge.textContent = t('Not responding'); badge.className = 'badge badge-glow'; }
+    $('pp-check').textContent = st.last_check
+      ? (st.last_ok
+        ? t('Last check {when}: answered in {ms} ms', { when: fmtRelative(st.last_check), ms: st.last_latency_ms })
+        : t('Last check {when}: no answer ({n} in a row)', { when: fmtRelative(st.last_check), n: st.failures || 1 }))
+      : t('Not checked yet');
+    const sw = $('pp-switch');
+    sw.classList.toggle('hidden', !st.last_switch);
+    if (st.last_switch) sw.textContent = t('Switched to a faster proxy {when}', { when: fmtRelative(st.last_switch) });
+  }
+  $('btn-pp-refresh')?.addEventListener('click', async () => {
+    const b = $('btn-pp-refresh');
+    b.disabled = true;
+    try {
+      const r = await api('/api/proxy/public/refresh', { method: 'POST' });
+      if (!r.ok) toast(t('No working proxy found: {msg}', { msg: r.error || '' }));
+      else if (r.switched) toast(t('Switched to a working proxy'));
+      else toast(t('The proxy works ({ms} ms)', { ms: r.latency_ms || 0 }));
+      await loadConfig().catch(() => {});
+    } catch (err) {
+      toast(t('Check failed: {msg}', { msg: err.message }));
+    } finally {
+      b.disabled = false;
+      loadPublicProxyStatus();
+    }
+  });
+
   $('vpn-subtab-bar')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-vpn-tab]');
     if (!btn) return;
@@ -5435,6 +7610,7 @@
     );
     $('vpn-panel-profiles')?.classList.toggle('hidden', tab !== 'profiles');
     $('vpn-panel-discover')?.classList.toggle('hidden', tab !== 'discover');
+    if (tab === 'discover') loadPublicProxyStatus();
     $('vpn-panel-options')?.classList.toggle('hidden', tab !== 'options');
   });
 
@@ -5478,7 +7654,7 @@
     el.innerHTML = filtered
       .slice(0, 80)
       .map((a) => `<label class="sni-app-item">
-        <input type="checkbox" data-sni-proxy-uid="${a.uid}" ${state.sniProxySelectedUids.has(a.uid) ? 'checked' : ''}>
+        <input type="checkbox" data-sni-proxy-uid="${Number(a.uid)}" ${state.sniProxySelectedUids.has(a.uid) ? 'checked' : ''}>
         ${renderAppIconHTML(a)}
       </label>`)
       .join('');
@@ -5550,7 +7726,7 @@
     const activeCnt =
       proxyRules.filter((r) => r.enabled !== false).length +
       spoofRules.filter((r) => r.enabled !== false).length;
-    pill.textContent = total ? `${activeCnt}/${total} active` : '0 rules';
+    pill.textContent = total ? t('{on}/{total} active', { on: activeCnt, total }) : t('{n} rules', { n: 0 });
     pill.className = activeCnt ? 'badge badge-glow' : 'badge';
   }
 
@@ -5581,9 +7757,9 @@
         const doms = Array.isArray(r.domains) ? r.domains : [];
         const domChips = doms.slice(0, 3).map((d) => `<span class="badge">${esc(d)}</span>`).join('') +
           (doms.length > 3 ? `<span class="badge">+${doms.length - 3}</span>` : '');
-        return `<div class="sni-rule-card">
+        return `<div class="sni-rule-card${on ? '' : ' off'}">
           <div class="sni-rule-left">
-            <span class="sni-dot${on ? ' on' : ''}"></span>
+            <span class="sni-dot${on ? ' on' : ''}" aria-hidden="true"></span>
             <div class="list-info">
               <div class="sni-rule-flow">
                 <span>${esc(label)}</span>
@@ -5596,8 +7772,8 @@
             </div>
           </div>
           <div class="list-controls">
-            <label class="switch switch-sm" aria-label="${esc(t('Toggle SNI proxy rule'))}">
-              <input type="checkbox" data-sni-proxy-toggle="${idx}" ${on ? 'checked' : ''}>
+            <label class="switch switch-sm">
+              <input type="checkbox" role="switch" aria-label="${esc(t('Toggle SNI proxy rule'))}" data-sni-proxy-toggle="${idx}" ${on ? 'checked' : ''}>
               <span class="slider"></span>
             </label>
             <button type="button" class="btn-trash" data-sni-proxy-del="${idx}" aria-label="${esc(t('Delete SNI proxy rule'))}">${TRASH_SVG}</button>
@@ -5708,13 +7884,13 @@
       .map((p, idx) => {
         const flag = countryFlag(p.country);
         const loc = [p.city, p.country].filter(Boolean).join(', ') || t('Public');
-        const spd = p.speed_kbps ? `${p.speed_kbps} KB/s` : '';
+        const spd = p.speed_kbps ? fmtUnit(p.speed_kbps, 'kilobyte-per-second') : '';
         return `<div class="discover-row">
             <div class="discover-info">
-              <div class="discover-addr">${flag} ${esc(p.ip)}:${p.port || 443}</div>
+              <div class="discover-addr">${flag} ${esc(p.ip)}:${esc(p.port || 443)}</div>
               <div class="discover-meta">
                 <span>${esc(loc)}</span>
-                <span class="badge ${pingBadgeClass(p.ping_ms)}">${p.ping_ms} ms</span>
+                <span class="badge ${pingBadgeClass(p.ping_ms)}">${fmtUnit(p.ping_ms, 'millisecond')}</span>
                 ${spd ? `<span>${esc(spd)}</span>` : ''}
               </div>
             </div>
@@ -5728,12 +7904,12 @@
     return items
       .map((p, idx) => {
         const flag = countryFlag(p.country);
-        const spd = p.speed_kbps ? `${p.speed_kbps} KB/s` : '';
+        const spd = p.speed_kbps ? fmtUnit(p.speed_kbps, 'kilobyte-per-second') : '';
         return `<div class="discover-row">
             <div class="discover-info">
-              <div class="discover-addr">${flag} ${esc(p.ip)}:${p.port}</div>
+              <div class="discover-addr">${flag} ${esc(p.ip)}:${esc(p.port)}</div>
               <div class="discover-meta">
-                <span class="badge ${pingBadgeClass(p.ping_ms)}">${p.ping_ms} ms</span>
+                <span class="badge ${pingBadgeClass(p.ping_ms)}">${fmtUnit(p.ping_ms, 'millisecond')}</span>
                 ${spd ? `<span>${esc(spd)}</span>` : ''}
                 ${p.source ? `<span class="badge">${esc(p.source)}</span>` : ''}
               </div>
@@ -5986,9 +8162,9 @@
             scopeTxt = t('{n} apps', { n: r.uids.length });
           }
         }
-        return `<div class="sni-rule-card">
+        return `<div class="sni-rule-card${on ? '' : ' off'}">
           <div class="sni-rule-left">
-            <span class="sni-dot${on ? ' on' : ''}"></span>
+            <span class="sni-dot${on ? ' on' : ''}" aria-hidden="true"></span>
             <div class="list-info">
               <div class="sni-rule-flow">
                 <span>${esc(r.domain)}</span>
@@ -6001,8 +8177,8 @@
             </div>
           </div>
           <div class="list-controls">
-            <label class="switch switch-sm" aria-label="${esc(t('Toggle SNI rule'))}">
-              <input type="checkbox" data-sni-toggle="${idx}" ${on ? 'checked' : ''}>
+            <label class="switch switch-sm">
+              <input type="checkbox" role="switch" aria-label="${esc(t('Toggle SNI rule'))}" data-sni-toggle="${idx}" ${on ? 'checked' : ''}>
               <span class="slider"></span>
             </label>
             <button type="button" class="btn-trash" data-sni-del="${idx}" aria-label="${esc(t('Delete SNI rule'))}">${TRASH_SVG}</button>
@@ -6069,10 +8245,23 @@
 
   document.querySelectorAll('[data-jump-tab]').forEach((el) =>
     el.addEventListener('click', () => {
-      switchTab(el.dataset.jumpTab);
-      if (el.dataset.jumpSheet) {
-        const targetCard = document.querySelector(`[data-open-sheet="${el.dataset.jumpSheet}"]`);
-        openSheet(el.dataset.jumpSheet, targetCard?.dataset.sheetTitle || el.dataset.jumpSheet.toUpperCase());
+      if (el.dataset.historyFilter) {
+        $('log-search').value = '';
+        state.logApp = '';
+        syncLogAppFilter();
+        if (state.logSelect) setLogSelect(false);
+        document.querySelector('[data-log-filter="' + el.dataset.historyFilter + '"]').click();
+        $('log-list').scrollTop = 0;
+      }
+      const popup = el.dataset.jumpSheet || (swissPopups() && el.dataset.swissPopup);
+      if (state.tab !== el.dataset.jumpTab && !(popup && swissPopups())) switchTab(el.dataset.jumpTab);
+      if (el.dataset.historyFilter) {
+        window.scrollTo(0, 0);
+        updateLogsScrollPause();
+      }
+      if (popup) {
+        openSheet(popup, pageRows.get(popup)?.dataset.sheetTitle || popup.toUpperCase());
+        if (el.dataset.dnsSection) setDnsSubTab(el.dataset.dnsSection);
       }
     })
   );
@@ -6125,46 +8314,79 @@
     return { uid: Number(uid), label, package: pkg.startsWith('uid.') ? '' : pkg };
   }
 
+  // An app icon that cannot load gives way to its letter avatar (the next element). One
+  // capture listener instead of inline onerror attributes, which the page's CSP blocks.
+  // The icons are loading="lazy", so they only load (and fail) once they are in the page.
+  document.addEventListener('error', (e) => {
+    const img = e.target;
+    if (!img || img.tagName !== 'IMG' || !img.hasAttribute('data-ico-fallback')) return;
+    img.classList.add('hidden');
+    if (img.nextElementSibling) img.nextElementSibling.classList.remove('hidden');
+  }, true);
+
   // `iv` = icon source version: bumped when the daemon's icons change (#25: icons now come
   // from Android's PackageManager), so the WebView does not keep a cached wrong image.
+  // `k` = the daemon's icon key (from /api/status or /api/apps): icon URLs never carry the API
+  // token, and the cached icons stay valid when the token changes. The token is the fallback
+  // until the key is known.
   function appIconUrl(pkg) {
-    return `${API_BASE}/api/app-icon?pkg=${encodeURIComponent(pkg)}&iv=2&t=${encodeURIComponent(window.__WEBUI_TOKEN || '')}`;
+    const auth = state.iconKey ? `k=${encodeURIComponent(state.iconKey)}` : `t=${encodeURIComponent(window.__WEBUI_TOKEN || '')}`;
+    return `${API_BASE}/api/app-icon?pkg=${encodeURIComponent(pkg)}&iv=2&${auth}`;
   }
 
   function appIconHtml(info, cls = 'top-app-ico') {
     const hue = appAvatarHue(info.package || String(info.uid));
     const initial = esc((info.label.trim()[0] || '?').toUpperCase());
-    if (!info.package) return `<span class="${cls} letter" style="background:hsl(${hue},58%,42%)">${initial}</span>`;
+    if (!info.package) return `<span class="${cls} letter" style="background:hsl(${hue},58%,32%)">${initial}</span>`;
     const url = appIconUrl(info.package);
-    return `<img class="${cls}" loading="lazy" src="${url}" alt="" onerror="this.classList.add('hidden');this.nextElementSibling.classList.remove('hidden')"><span class="${cls} letter hidden" style="background:hsl(${hue},58%,42%)">${initial}</span>`;
+    return `<img class="${cls}" loading="lazy" src="${url}" alt="" data-ico-fallback><span class="${cls} letter hidden" style="background:hsl(${hue},58%,32%)">${initial}</span>`;
   }
 
   // ---- generic action menu -------------------------------------------------
   let amItems = [];
   function openActionMenu({ title, sub, iconHtml, items }) {
-    amItems = items.filter(Boolean);
+    amDismissed();
     $('am-title').textContent = title || '';
-    $('am-sub').textContent = sub || '';
     $('am-icon').innerHTML = iconHtml || '';
     $('am-icon').classList.toggle('hidden', !iconHtml);
+    refreshActionMenu({ sub, items });
+    $('action-menu').classList.remove('hidden');
+    overlayPush('am');
+  }
+  // New text and actions for the open menu (no new history entry).
+  function refreshActionMenu({ sub, items }) {
+    amItems = items.filter(Boolean);
+    $('am-sub').textContent = sub || '';
     $('am-list').innerHTML = amItems
       .map((it, i) => `<button type="button" class="am-item${it.danger ? ' am-danger' : ''}${it.tone ? ` am-${it.tone}` : ''}" data-am="${i}">
           <span class="am-ico">${it.icon || ''}</span>
           <span class="am-text"><span class="am-label">${esc(it.label)}</span>${it.hint ? `<span class="am-hint">${esc(it.hint)}</span>` : ''}</span>
         </button>`)
       .join('');
-    $('action-menu').classList.remove('hidden');
   }
-  function closeActionMenu() {
+  // A question asked with askSheet() resolves false when the sheet closes without its action.
+  let amOnDismiss = null;
+  function amDismissed() { const f = amOnDismiss; amOnDismiss = null; if (f) f(); }
+  function askSheet({ title, sub, label, icon, danger }) {
+    return new Promise((resolve) => {
+      openActionMenu({ title, sub, items: [{ icon: icon || AM_ICO.reset, danger: !!danger, label, run: () => resolve(true) }] });
+      amOnDismiss = () => resolve(false);
+    });
+  }
+  function closeActionMenu(fromPop = false) {
+    amDismissed();
+    const wasOpen = !$('action-menu').classList.contains('hidden');
     $('action-menu').classList.add('hidden');
     amItems = [];
+    return wasOpen && fromPop !== true ? overlayPop('am') : Promise.resolve();
   }
   $('action-menu').addEventListener('click', async (e) => {
-    if (e.target === $('action-menu')) return closeActionMenu();
+    if (e.target === $('action-menu')) return void closeActionMenu();
     const b = e.target.closest('[data-am]');
     if (!b) return;
     const it = amItems[Number(b.dataset.am)];
-    closeActionMenu();
+    if (it) amOnDismiss = null;
+    await closeActionMenu();
     if (!it || !it.run) return;
     try {
       await it.run();
@@ -6172,10 +8394,11 @@
       toast(t('Action failed: {msg}', { msg: err.message }));
     }
   });
-  $('am-cancel').addEventListener('click', closeActionMenu);
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !$('action-menu').classList.contains('hidden')) closeActionMenu();
-  });
+  $('am-cancel').addEventListener('click', () => closeActionMenu());
+  // One-tap deletes ask first in the in-app sheet (title names the item; Cancel closes).
+  function confirmDanger(title, label, run) {
+    openActionMenu({ title, items: [{ icon: AM_ICO.reset, danger: true, label, run }] });
+  }
 
   async function configOps(ops, okMsg) {
     await savePartialConfig(ops, okMsg);
@@ -6185,19 +8408,42 @@
   async function openDomainMenu(domain, ctx = {}) {
     domain = String(domain || '').trim().toLowerCase().replace(/\.$/, '');
     if (!domain) return;
-    if (!state.config) await loadConfig().catch(() => {});
+    // Repeat taps before the menu is on screen would open several menus in a row.
+    if (state.domainMenuBusy) return;
+    state.domainMenuBusy = true;
+    let shown;
+    try {
+      // Saved rules are read once; a slow first config load does not hold the menu back long.
+      if (!state.config) await Promise.race([loadConfig().catch(() => {}), new Promise((r) => setTimeout(r, 800))]);
+      // The menu opens at once ("Checking…") from the saved rules and is filled in when the lookup answers.
+      const first = domainMenuModel(domain, ctx, null, true);
+      openActionMenu({ title: domain, sub: first.sub, items: first.items });
+      shown = amItems;
+    } finally {
+      state.domainMenuBusy = false;
+    }
     let info = null;
     try { info = await api(`/api/domain_info?domain=${encodeURIComponent(domain)}`); } catch {}
+    // Only while this same menu is still open (closing it or opening another drops the late answer).
+    if (amItems !== shown || $('action-menu').classList.contains('hidden')) return;
+    const next = domainMenuModel(domain, ctx, info, false);
+    refreshActionMenu({ sub: next.sub, items: next.items });
+  }
+  function domainMenuModel(domain, ctx, info, checking) {
     const app = ctx.uid ? appInfo(ctx.uid) : null;
     const appRules = (info && info.app_rules) || [];
     const myRule = app ? appRules.find((r) => Number(r.uid) === app.uid) : null;
-    const inBlock = !!(info && info.custom_block);
-    const inAllow = !!(info && info.custom_allow);
+    // Without an answer, the saved rules decide which actions make sense.
+    const normRule = (r) => String(r).trim().replace(/^@@/, '').replace(/^\|\|/, '').replace(/\^$/, '').replace(/\.$/, '').toLowerCase();
+    const hasLocal = (k) => ((state.config && state.config[k]) || []).some((r) => normRule(r) === domain);
+    const inBlock = info ? !!info.custom_block : hasLocal('custom_block');
+    const inAllow = info ? !!info.custom_allow : hasLocal('custom_allow');
     const parts = [];
     if (info) {
       parts.push(info.blocked_now ? t('Blocked now') : t('Allowed now'));
       if (info.apps && info.apps.length) parts.push(t('{n} apps', { n: info.apps.length }));
-    }
+    } else if (checking) parts.push(t('Checking…'));
+    else parts.push(t('Offline'));
     const items = [];
     if (inAllow) items.push({ icon: AM_ICO.undo, label: t('Remove from allowlist'), run: () => quickRule(domain, 'unallow') });
     else items.push({ icon: AM_ICO.allow, tone: 'good', label: t('Allow (add to allowlist)'), hint: t('For all apps'), run: () => quickRule(domain, 'allow') });
@@ -6228,7 +8474,7 @@
         },
       });
     }
-    openActionMenu({ title: domain, sub: parts.join(' · '), items });
+    return { sub: parts.join(' · '), items };
   }
 
   // ---- app menu --------------------------------------------------------------
@@ -6242,13 +8488,20 @@
     const excluded = (cfg.excluded_uids || []).map(Number).includes(uid);
     const dnsDirect = (cfg.dns_direct_uids || []).map(Number).includes(uid);
     const fw = (cfg.firewall_rules || []).find((r) => Number(r.uid) === uid) || {};
-    const setFw = (wifi, mobile, msg) => configOps({ firewall_set: { uid, block_wifi: wifi, block_mobile: mobile } }, msg);
+    const setFw = (wifi, mobile, msg) => configOps({ firewall_set: { ...fw, uid, block_wifi: wifi, block_mobile: mobile } }, msg);
     openActionMenu({
       title: app.label,
       sub: app.package || `UID ${uid}`,
       iconHtml: appIconHtml(app, 'am-app-ico'),
       items: [
-        { icon: AM_ICO.filter, label: t('Show only this app in Logs'), run: () => { state.logApp = String(uid); switchTab('logs'); syncLogAppFilter(); lastLogsSig = ''; refreshLogs().catch(() => {}); } },
+        { icon: AM_ICO.filter, label: t('Show only this app in Logs'), run: () => {
+          state.logApp = String(uid);
+          $('log-search').value = '';
+          if (state.logSelect) setLogSelect(false);
+          document.querySelector('[data-log-filter="all"]').click();
+          syncLogAppFilter();
+          switchTab('logs');
+        } },
         excluded
           ? { icon: AM_ICO.shield, label: t('Remove from Bypass'), hint: t('IHateAds filters this app again'), run: () => configOps({ excluded_remove: uid }, t('{app} removed from Bypass', { app: app.label })) }
           : { icon: AM_ICO.shield, tone: 'warn', label: t('Add to Bypass'), hint: t('This app skips all IHateAds filtering'), run: () => configOps({ excluded_add: uid }, t('{app} added to Bypass', { app: app.label })) },
@@ -6281,13 +8534,16 @@
     state.appLogUid = uid;
     state.appLog = null;
     state.alFilter = 'all';
-    document.querySelectorAll('[data-al-filter]').forEach((b) => b.classList.toggle('active', b.dataset.alFilter === 'all'));
+    document.querySelectorAll('[data-al-filter]').forEach((b) => { b.classList.toggle('active', b.dataset.alFilter === 'all'); b.setAttribute('aria-pressed', String(b.dataset.alFilter === 'all')); });
     $('app-log-search').value = '';
     $('app-log-head').innerHTML = '';
+    appLogHeadHtml = null;
+    appLogHtml = null;
     $('app-log-list').innerHTML = `<p class="empty">${esc(t('Loading…'))}</p>`;
     $('applog-title').textContent = app.label;
     const sheet = $('category-sheet');
     if (sheet && !sheet.classList.contains('hidden')) {
+      if (finder.open) finder.close();
       closeSheet(true);
       state.appReplaceHistory = true;
     }
@@ -6296,6 +8552,7 @@
       await loadAppLog(uid);
     } catch (err) {
       if (state.appLogUid === uid && !state.appLog) {
+        appLogHtml = null;
         $('app-log-list').innerHTML = `<p class="empty">${esc(err?.message || t('Failed to load'))}</p>`;
       }
     }
@@ -6314,7 +8571,7 @@
     if (data.block_mobile) chips.push(`<span class="badge badge-rose">${esc(t('Mobile blocked'))}</span>`);
     (data.app_rules || []).forEach((r) => chips.push(`<span class="badge">${r.action === 'block' ? '⛔' : '✅'} ${esc(r.domain)}</span>`));
     const pct = data.total ? Math.round((data.blocked / data.total) * 100) : 0;
-    $('app-log-head').innerHTML = `<div class="al-top">
+    const headHtml = `<div class="al-top">
         ${appIconHtml(app, 'al-ico')}
         <div class="al-id"><strong>${esc(app.label)}</strong><span class="muted">${esc(app.package || `UID ${uid}`)}</span></div>
       </div>
@@ -6322,12 +8579,25 @@
         <div><b>${fmt(data.total || 0)}</b><span>${esc(t('Requests'))}</span></div>
         <div class="al-bad"><b>${fmt(data.blocked || 0)}</b><span>${esc(t('Blocked'))}</span></div>
         <div><b>${fmt((data.domains || []).length)}</b><span>${esc(t('Domains'))}</span></div>
-        <div><b>${pct}%</b><span>${esc(t('Block rate'))}</span></div>
+        <div><b>${window.I18N ? window.I18N.pct(pct, 0) : `${pct}%`}</b><span>${esc(t('Block rate'))}</span></div>
       </div>
       ${chips.length ? `<div class="al-chips">${chips.join('')}</div>` : ''}`;
+    if (headHtml !== appLogHeadHtml) {
+      appLogHeadHtml = headHtml;
+      $('app-log-head').innerHTML = headHtml;
+    }
     renderAppLog();
   }
 
+  // Last HTML written to the app page list: the 5 s refresh leaves the rows alone when nothing
+  // changed (no row swapped under the finger, focus kept).
+  let appLogHtml = null;
+  let appLogHeadHtml = null;
+  function setAppLogHtml(el, html) {
+    if (html === appLogHtml) return;
+    appLogHtml = html;
+    el.innerHTML = html;
+  }
   function renderAppLog() {
     const data = state.appLog;
     const el = $('app-log-list');
@@ -6343,14 +8613,14 @@
       return !q || r.domain.includes(q);
     });
     if (!list.length) {
-      el.innerHTML = `<p class="empty">${esc(rows.length ? t('No entries match this filter.') : t('No DNS requests recorded for this app yet. Use the app, then pull to refresh.'))}</p>`;
+      setAppLogHtml(el, `<p class="empty">${esc(rows.length ? t('No entries match this filter.') : t('No DNS requests recorded for this app yet. Use the app, then pull to refresh.'))}</p>`);
       return;
     }
-    el.innerHTML = list.slice(0, 300).map((r) => {
+    setAppLogHtml(el, list.slice(0, 300).map((r) => {
       const st = r.last_blocked ? 'blocked' : 'allowed';
       const mixed = r.blocked > 0 && r.blocked < r.total;
-      const reason = r.last_blocked && r.reason ? `<span class="lg-reason">${esc(String(r.reason).replace(/_/g, ' '))}</span>` : '';
-      return `<div class="lg-row lgr-${st} lg-tap" data-domain-menu="${esc(r.domain)}" data-uid="${data.uid}">
+      const reason = r.last_blocked && r.reason ? `<span class="lg-reason">${esc(reasonLabel(r.reason))}</span>` : '';
+      return `<div class="lg-row lgr-${st} lg-tap" data-domain-menu="${esc(r.domain)}" data-uid="${esc(data.uid)}">
           <span class="lg-dot" aria-hidden="true"></span>
           <div class="lg-main">
             <div class="lg-top"><span class="lg-domain">${esc(r.domain)}</span><span class="lg-count">×${fmt(r.total)}</span></div>
@@ -6363,12 +8633,12 @@
           </div>
           <span class="lg-chev" aria-hidden="true">›</span>
         </div>`;
-    }).join('');
+    }).join(''));
   }
 
   document.querySelectorAll('[data-al-filter]').forEach((b) => b.addEventListener('click', () => {
     state.alFilter = b.dataset.alFilter;
-    document.querySelectorAll('[data-al-filter]').forEach((x) => x.classList.toggle('active', x === b));
+    document.querySelectorAll('[data-al-filter]').forEach((x) => { x.classList.toggle('active', x === b); x.setAttribute('aria-pressed', String(x === b)); });
     renderAppLog();
   }));
   $('app-log-search').addEventListener('input', renderAppLog);
@@ -6378,8 +8648,20 @@
   });
   $('applog-more').addEventListener('click', () => { if (state.appLogUid) openAppMenu(state.appLogUid).catch(() => {}); });
   $('applog-refresh').addEventListener('click', () => { if (state.appLogUid) loadAppLog(state.appLogUid).then(() => toast(t('Refreshed'))).catch(() => toast(t('Refresh failed'))); });
-  // Keep the open app page current (same 5 s rhythm as the live log), only while it is visible.
+  // Keep the open app page current (same 5 s rhythm as the live log), only while it is visible
+  // and not while a finger is on the list (a row is about to be tapped or scrolled).
+  let alTouching = false;
+  let alTouchUntil = 0;
+  const alList = $('app-log-list');
+  if (alList) {
+    ['touchstart', 'pointerdown'].forEach((ev) => alList.addEventListener(ev, () => { alTouching = true; }, { passive: true }));
+    ['touchend', 'touchcancel', 'pointerup', 'pointercancel'].forEach((ev) => alList.addEventListener(ev, () => {
+      alTouching = false;
+      alTouchUntil = Date.now() + 1500;
+    }, { passive: true }));
+  }
   setInterval(() => {
+    if (alTouching || Date.now() < alTouchUntil) return;
     if (state.tab === 'applog' && state.appLogUid && !document.hidden && $('action-menu').classList.contains('hidden')) {
       loadAppLog(state.appLogUid).catch(() => {});
     }
@@ -6403,7 +8685,7 @@
     (d.apps || []).forEach((a) => { if (a.app) state.logApps[String(a.uid)] = a.app; });
     const apps = (d.apps || []).map((a) => {
       const info = appInfo(a.uid);
-      return `<div class="lg-row lg-tap" data-app-page="${a.uid}">
+      return `<div class="lg-row lg-tap" data-app-page="${Number(a.uid)}">
           ${appIconHtml(info, 'al-row-ico')}
           <div class="lg-main"><div class="lg-top"><span class="lg-domain lg-app-name">${esc(info.label)}</span><span class="lg-count">×${fmt(a.total)}</span></div>
           <div class="lg-meta">${a.blocked ? `<span class="lg-st lg-bad">${esc(t('{n} blocked', { n: a.blocked }))}</span>` : `<span class="lg-st">${esc(t('Allowed'))}</span>`}</div></div>
@@ -6423,7 +8705,7 @@
     }).join('');
     $('domain-log-body').innerHTML = `<div class="al-head">
         <div class="al-top"><div class="al-id"><strong class="mono">${esc(d.domain)}</strong>
-          <span class="${d.blocked_now ? 'lg-bad' : 'lg-good'}">${esc(d.blocked_now ? t('Blocked now') : t('Allowed now'))}${d.blocked_now && d.reason ? ` · ${esc(String(d.reason).replace(/_/g, ' '))}` : ''}</span></div>
+          <span class="${d.blocked_now ? 'lg-bad' : 'lg-good'}">${esc(d.blocked_now ? t('Blocked now') : t('Allowed now'))}${d.blocked_now && d.reason ? ` · ${esc(reasonLabel(d.reason))}` : ''}</span></div>
           <button type="button" class="btn btn-xs" id="dl-more" aria-label="${esc(t('Actions'))}">⋯</button></div>
         ${rules.length ? `<div class="al-chips">${rules.join('')}</div>` : ''}
       </div>
@@ -6453,6 +8735,61 @@
     }
   });
 
+  // ---- logs tab: select several domains, then block or allow them at once ------
+  state.logSel = new Set();
+  function updateLogBulk() {
+    const on = !!state.logSelect;
+    $('log-bulk')?.classList.toggle('hidden', !on);
+    $('log-select-toggle')?.setAttribute('aria-pressed', String(on));
+    $('log-select-toggle')?.classList.toggle('active', on);
+    if ($('log-bulk-count')) $('log-bulk-count').textContent = t('{n} selected', { n: state.logSel.size });
+    ['log-bulk-block', 'log-bulk-allow'].forEach((id) => { if ($(id)) $(id).disabled = !state.logSel.size; });
+    lastLogsSig = '';
+    renderLogs();
+  }
+  function setLogSelect(on) {
+    state.logSelect = on;
+    state.logSel = new Set();
+    updateLogBulk();
+  }
+  $('log-select-toggle')?.addEventListener('click', () => setLogSelect(!state.logSelect));
+  $('log-bulk-cancel')?.addEventListener('click', () => setLogSelect(false));
+  $('log-bulk-all')?.addEventListener('click', () => {
+    renderLogs();
+    const vis = state.logVisibleDomains || [];
+    const all = vis.length && vis.every((d) => state.logSel.has(d));
+    state.logSel = all ? new Set() : new Set(vis);
+    updateLogBulk();
+  });
+  async function logBulkApply(action) {
+    const list = [...state.logSel];
+    if (!list.length) return;
+    const ops = action === 'block'
+      ? { custom_block_add: list, custom_allow_remove: list }
+      : { custom_allow_add: list, custom_block_remove: list };
+    try {
+      await savePartialConfig(ops, action === 'block'
+        ? t('Blocked {n} domains', { n: list.length })
+        : t('Allowed {n} domains', { n: list.length }));
+      setLogSelect(false);
+    } catch (err) {
+      toast(t('Rule failed: {msg}', { msg: err.message }));
+    }
+  }
+  $('log-bulk-block')?.addEventListener('click', () => logBulkApply('block'));
+  $('log-bulk-allow')?.addEventListener('click', () => logBulkApply('allow'));
+  // In select mode a tap on a row picks it instead of opening its menu.
+  $('log-list').addEventListener('click', (e) => {
+    if (!state.logSelect) return;
+    const row = e.target.closest('[data-domain-menu]');
+    if (!row) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const d = row.dataset.domainMenu;
+    if (state.logSel.has(d)) state.logSel.delete(d); else state.logSel.add(d);
+    updateLogBulk();
+  }, true);
+
   // ---- logs tab: app filter + merge toggle ------------------------------------
   function syncLogAppFilter() {
     const sel = $('log-app-filter');
@@ -6470,7 +8807,7 @@
   }
   $('log-app-filter').addEventListener('change', (e) => {
     state.logApp = e.target.value;
-    lastLogsSig = '';
+    setLogSelect(false);
     refreshLogs().catch(() => {});
   });
   function syncGroupBtn() {
@@ -6488,8 +8825,12 @@
   syncGroupBtn();
 
   // ---- stats card: reset + retention -----------------------------------------
-  $('btn-reset-stats').addEventListener('click', async () => {
-    if (!window.confirm(t('Reset the statistics (totals, 24 h chart, top blocked domains, active apps)? The query log and your rules are kept.'))) return;
+  $('btn-reset-stats').addEventListener('click', () => openActionMenu({
+    title: t('Reset stats'),
+    sub: t('Reset the statistics (totals, 24 h chart, top blocked domains, active apps)? The query log and your rules are kept.'),
+    items: [{ icon: AM_ICO.reset, danger: true, label: t('Reset stats'), run: resetStats }],
+  }));
+  async function resetStats() {
     try {
       await api('/api/stats/reset', { method: 'POST', body: {} });
       lastTopSig = '';
@@ -6499,7 +8840,7 @@
     } catch (err) {
       toast(t('Reset failed: {msg}', { msg: err.message }));
     }
-  });
+  }
   $('set-webui-idle')?.addEventListener('change', async (e) => {
     const min = Number(e.target.value);
     try {
@@ -6519,7 +8860,9 @@
 
   // Initial load
   try { applyUiTheme(localStorage.getItem('ihateads_ui_theme') || 'spatial'); } catch { applyUiTheme('spatial'); }
+  applySwissMode(swissModePref(), false);
   try { applyAccent(localStorage.getItem('ihateads_accent') || 'emerald'); } catch { applyAccent('emerald'); }
+  moveNavIndicator();
   try {
     const savedLive = localStorage.getItem('ihateads_logs_live');
     if (savedLive !== null && $('logs-autorefresh')) $('logs-autorefresh').checked = savedLive !== '0';
@@ -6530,4 +8873,100 @@
   Promise.all([refreshDashboard(), loadConfig()]).catch(() => {});
   // Every WebUI open: one fresh update check (daemon cache <= 2 min); popup if one is available.
   checkForUpdates(false, true);
+  // An update that was still downloading or installing when the WebUI closed: follow it.
+  api('/api/update/status', { timeout: 5000 })
+    .then((job) => {
+      if (job && ['checking', 'downloading', 'installing'].includes(job.state)) applyUpdate(true);
+      // A failure that happened while the WebUI was closed (e.g. an interrupted install) is
+      // told once, not on every open.
+      else if (job && job.state === 'failed' && !updateFailSeen(job)) {
+        toast(/interrupted/i.test(job.message || '') ? t('The update was interrupted while installing. Please try again.')
+          : t('Update failed: {msg}', { msg: job.message || t('unknown error') }), 5000);
+      }
+    })
+    .catch(() => {});
+})();
+
+// Modal focus handling for the custom (non-<dialog>) overlays: move focus in on open,
+// keep the page behind out of reach (inert), and give focus back to the opener on close.
+(() => {
+  const modals = [...document.querySelectorAll('[role="dialog"][aria-modal="true"]')].filter((m) => m.tagName !== 'DIALOG');
+  if (!modals.length || typeof MutationObserver === 'undefined') return;
+  const isOpen = (m) => !m.classList.contains('hidden');
+  const stack = [];
+  const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  const visible = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  function syncInert() {
+    const top = stack[stack.length - 1]?.modal;
+    for (const el of document.body.children) {
+      if (el.tagName === 'SCRIPT' || el.id === 'toast') continue;
+      if (top && el !== top) el.setAttribute('inert', '');
+      else el.removeAttribute('inert');
+    }
+  }
+  function focusInto(m) {
+    if (m.contains(document.activeElement)) return;
+    const titleId = m.getAttribute('aria-labelledby');
+    const title = titleId && document.getElementById(titleId);
+    if (title && visible(title)) {
+      if (!title.hasAttribute('tabindex')) title.setAttribute('tabindex', '-1');
+      title.focus({ preventScroll: true });
+      return;
+    }
+    const first = [...m.querySelectorAll(FOCUSABLE)].find(visible);
+    if (first) first.focus({ preventScroll: true });
+  }
+  function onChange(m) {
+    const idx = stack.findIndex((s) => s.modal === m);
+    if (isOpen(m) && idx < 0) {
+      stack.push({ modal: m, opener: document.activeElement });
+      syncInert();
+      focusInto(m);
+    } else if (!isOpen(m) && idx >= 0) {
+      const [{ opener }] = stack.splice(idx, 1);
+      syncInert();
+      const next = stack[stack.length - 1];
+      if (opener && opener.isConnected && !opener.closest('[inert]') && visible(opener)) opener.focus({ preventScroll: true });
+      else if (next) focusInto(next.modal);
+    }
+  }
+  const mo = new MutationObserver((recs) => recs.forEach((r) => onChange(r.target)));
+  modals.forEach((m) => mo.observe(m, { attributes: true, attributeFilter: ['class'] }));
+  // Keep Tab inside the top-most modal even where inert is not supported.
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab' || !stack.length) return;
+    const m = stack[stack.length - 1].modal;
+    const items = [...m.querySelectorAll(FOCUSABLE)].filter(visible);
+    if (!items.length) { e.preventDefault(); return; }
+    const first = items[0], last = items[items.length - 1];
+    if (!m.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+    else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+})();
+
+// Tappable rows rendered as <div>/<span> (domain and app rows): make them reachable and
+// usable from the keyboard, switch access and screen readers.
+(() => {
+  const SEL = '[data-domain-menu]:not(button):not(a), [data-app-page]:not(button):not(a)';
+  const enhance = (root) => {
+    const els = root.matches?.(SEL) ? [root] : [];
+    root.querySelectorAll?.(SEL).forEach((el) => els.push(el));
+    els.forEach((el) => {
+      if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '0');
+      if (!el.hasAttribute('role')) el.setAttribute('role', 'button');
+    });
+  };
+  enhance(document.body);
+  if (typeof MutationObserver !== 'undefined') {
+    new MutationObserver((recs) => recs.forEach((r) => r.addedNodes.forEach((n) => n.nodeType === 1 && enhance(n))))
+      .observe(document.body, { childList: true, subtree: true });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const el = e.target;
+    if (!(el instanceof Element) || !el.matches(SEL)) return;
+    e.preventDefault();
+    el.click();
+  });
 })();
