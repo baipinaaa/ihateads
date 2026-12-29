@@ -19,7 +19,7 @@
 [![MIT License](https://img.shields.io/badge/license-MIT-8250df?style=flat)](../LICENSE)
 [![Total downloads](https://img.shields.io/github/downloads/baipinaaa/ihateads/total?style=flat&color=0e7490&label=downloads)](https://github.com/baipinaaa/ihateads/releases)
 
-[安装](#install) · [功能](#features) · [对比](#compare) · [常见问题](#faq)
+[安装](#install) · [功能](#features) · [对比](#compare) · [常见问题](#faq) · [故障排除](#troubleshooting) · [卸载](#uninstall)
 
 </div>
 
@@ -32,6 +32,22 @@
 3. 完成。保护约 2 秒后即生效，**无需重启**。
 
 **打开 WebUI**：在 KernelSU 或 APatch 中点按 IHateAds 旁边的 **WebUI**。使用 Magisk 时，请通过 KsuWebUI 或 MMRL 打开。
+
+<a name="verify"></a>
+<details>
+<summary><b>校验下载（可选）</b></summary>
+
+每个版本都附带 `SHA256SUMS.txt` 及其 Ed25519 签名 `SHA256SUMS.txt.sig`。把两者放在 ZIP 旁边，然后运行：
+
+```bash
+sha256sum -c SHA256SUMS.txt
+printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3PT21foeARpvIgxNYB/1s+NymufED7kKouBKeg4bv8U=\n-----END PUBLIC KEY-----\n' > ihateads.pub
+openssl pkeyutl -verify -pubin -inkey ihateads.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+```
+
+应看到 `ihateads-v…-universal.zip: OK` 和 `Signature Verified Successfully`（需要 OpenSSL 3.0 或更新版本）。应用内更新在安装更新前也会做同样的校验。
+
+</details>
 
 ## <a name="features"></a>功能
 
@@ -148,9 +164,18 @@
 
 四套截然不同的设计，而不只是换个强调色，在 **Settings → Appearance** 中一键切换。适配 AMOLED，支持 **16 种语言**，完整支持 RTL。
 
+<div align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/home-dark.webp"><img src="../.github/assets/screens/home-light.webp" width="24%" alt="首页：防护状态、拦截比例和最近 24 小时"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/filters-dark.webp"><img src="../.github/assets/screens/filters-light.webp" width="24%" alt="过滤列表：DNS 列表及其规则数和上次更新时间"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/logs-dark.webp"><img src="../.github/assets/screens/logs-light.webp" width="24%" alt="实时 DNS 日志：每条查询及其应用、已拦截或已放行，一键放行或拦截"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/settings-dark.webp"><img src="../.github/assets/screens/settings-light.webp" width="24%" alt="设置：DNS 服务器、HTTPS 过滤、证书和隐私"></picture>
+</div>
+
+<div align="center"><sub>首页 · 过滤列表 · 实时查询日志 · 设置，Swiss OLED 主题（浅色或深色，跟随你的 GitHub 主题）。示例数据。</sub></div>
+
 <div align="center"><img src="../.github/assets/design/themes.svg" width="640" alt="以色块展示的四款 WebUI 主题：Spatial Glass、Swiss OLED、Material Expressive 和 Aurora Alive。"></div>
 
-<sub>色块均采用 WebUI 中各主题自身的配色。标签页：<b>Dashboard</b> · <b>Filters</b> · <b>HTTPS</b> · <b>Logs</b> · <b>Settings</b></sub>
+<sub>色块均采用 WebUI 中各主题自身的配色。标签页：<b>首页</b> · <b>过滤</b> · <b>应用</b> · <b>日志</b> · <b>设置</b></sub>
 
 <details>
 <summary><b>4 款主题与 16 种语言</b></summary>
@@ -264,14 +289,29 @@ cd module && zip -r -9 ../ihateads-universal.zip .
 
 </details>
 
-<details>
-<summary><b>有功能不正常，我该怎么办？</b></summary>
+## <a name="troubleshooting"></a>故障排除
 
-1. 打开 WebUI，确认保护状态为 **On**。
-2. 点按模块的 **Action** 按钮刷新过滤列表。
-3. 仍未解决？将保护切换为 **Off**（网络仍可正常使用），然后[提交 issue](https://github.com/baipinaaa/ihateads/issues)，并附上你的手机型号、Android 版本和 root 管理器。
+- **网站或应用异常。** 在 **日志** 中找到被拦截的条目并点 **放行**。如果只是某个网站在已过滤的浏览器中异常，把它加到 **设置 → 防护 → HTTPS 过滤与绕过 → 绕过的域名**。如果某个应用在开启 HTTPS 过滤后异常，在 **应用 → HTTPS** 中关闭它并点 **保存应用**；想让某个应用完全不被过滤，把它加到 **应用 → 绕过 / VPN**。
+- **仍然有广告。** 确认防护已开启（**首页**），并点模块的 **Action** 按钮更新过滤列表。如果 Android 的私人 DNS 设成了主机名，请改为 **关闭** 或 **自动**。
+- **Magisk 上没有 WebUI 按钮。** 点模块的 **Action** 按钮：它会更新列表并在浏览器中打开 WebUI。KsuWebUI 和 MMRL 也可以。如果 WebUI 提示已锁定，请从 root 管理器重新打开。
+- **只要 DNS 拦截。** 关闭 **设置 → 防护 → HTTPS 过滤与绕过 → 在系统中安装根证书**：不会安装任何证书，HTTPS 过滤暂停（见[常见问题](#faq)）。
+- **日志。** IHateAds 不写日志文件，日志只保存在内存中。**日志** 显示每条查询及其应用。页面出问题时，**设置 → 高级设置 → 调试** 会记录被过滤的请求（**保存 HAR 文件** 把文件存到 Download）和每个页面的日志。
+- **报告问题。** 请[提交错误报告](https://github.com/baipinaaa/ihateads/issues/new/choose)，写明手机、Android 版本、root 管理器和 IHateAds 版本。附上 HAR 文件或 **日志** 截图会很有帮助；请先删除个人信息。等待期间关闭防护，网络仍可正常使用。
 
-</details>
+## <a name="uninstall"></a>卸载
+
+在 root 管理器（**模块**）中移除 IHateAds。清理会在管理器移除模块时运行，大多数管理器是在下次重启时。
+
+**会移除：**
+- 重定向和防火墙规则（iptables / ip6tables）、WireGuard 接口及其路由；
+- IHateAds Root CA 以及你通过 IHateAds 添加的 CA 证书，从系统和用户证书库中移除（其他 CA 证书保留）；Certificate Transparency 恢复默认；
+- 数据目录 `/data/adb/ihateads/`（设置、已下载的列表、统计）。
+
+**会保留：**
+- 一个备份 `/data/adb/ihateads-backup-<日期>.tar.gz`（仅 root 可读）：设置和自定义规则、WireGuard 配置（含密钥）、用户脚本、你自己的 CA 证书和 IHateAds Root CA。重新安装 IHateAds 后，首次启动时自动恢复。只保留最新的一个备份，超过 30 天的备份会被删除而不会恢复。
+- 如果无法写入该备份，你的设置会保留在 `/data/adb/ihateads/`（只删除列表和运行时文件）。
+
+要彻底删除，请同时删除备份：`su -c 'rm -f /data/adb/ihateads-backup-*.tar.gz'`。
 
 <a name="-if-ihateads-made-your-android-cleaner-and-faster-give-it-a-star"></a>
 <div align="center"><sub>使用 Rust 构建 · <a href="../LICENSE">MIT</a> · <a href="../CHANGELOG.md">更新日志</a> · <a href="https://github.com/baipinaaa/ihateads/issues">报告问题</a><br>如果 IHateAds 让你的手机更清爽，点一个 ⭐ 能帮助更多人发现它。</sub></div>

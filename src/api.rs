@@ -34,8 +34,6 @@ static UID_APP_CACHE: OnceLock<Mutex<HashMap<u32, (String, String)>>> = OnceLock
 type CachedIcon = Option<(Vec<u8>, &'static str)>;
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, CachedIcon>>> = OnceLock::new();
 static UPDATE_CACHE: OnceLock<Mutex<Option<(Instant, String, UpdateInfo)>>> = OnceLock::new();
-#[allow(dead_code)]
-static UPDATE_JOB: OnceLock<Mutex<serde_json::Value>> = OnceLock::new();
 
 #[derive(Debug, Serialize)]
 struct AppInfo {
@@ -657,6 +655,7 @@ async fn handle_connection(
                 "config_rev": crate::config::config_rev(),
             });
             let mut payload = payload;
+            payload["profile_mode"] = json!(crate::profiles::mode(&cfg));
             payload["trust_user_certs"] = json!(cfg.trust_user_certs);
             payload["web_filter"] = json!(filter.web().info());
             // First start: the WebUI shows the list download instead of a near-empty rule count.
@@ -667,6 +666,10 @@ async fn handle_connection(
                 "total": lists_total,
                 "initial": filter.needs_initial_download(&cfg),
             });
+            write_json(&mut stream, 200, &payload).await?;
+        }
+        ("GET", "/api/network/activity") => {
+            let payload = crate::network_tools::activity(&config).await;
             write_json(&mut stream, 200, &payload).await?;
         }
         ("GET", "/api/stats") => {
@@ -848,6 +851,17 @@ async fn handle_connection(
             )
             .await?;
         }
+        ("POST", "/api/companion") => {
+            let (code, payload) = crate::tile_pause::apply(&config, body).await;
+            write_json(&mut stream, code, &payload).await?;
+        }
+        ("GET" | "POST", "/api/temporary") => {
+            let (code, result) = match crate::temporary::api((method == "POST").then_some(body)) {
+                Ok(v) => (200, v),
+                Err(error) => (400, json!({"ok":false,"error":error})),
+            };
+            write_json(&mut stream, code, &result).await?;
+        }
         ("GET", "/api/config") => {
             let cfg = config.read().await.clone();
             write_json(&mut stream, 200, &cfg).await?;
@@ -960,7 +974,9 @@ async fn handle_connection(
                         filter.wake_auto_update();
                     }
                     if val.get("tuning").is_some() {
-                        crate::config::apply_network_tuning(&updated.tuning);
+                        let tuning = updated.tuning.clone();
+                        let apply = move || crate::config::apply_network_tuning(&tuning);
+                        let _ = tokio::task::spawn_blocking(apply).await;
                     }
                     if val.get("trusted_wifi").is_some() {
                         crate::trusted_wifi::request_recheck();
@@ -1094,7 +1110,9 @@ async fn handle_connection(
                     .await
                     .unwrap_or_else(|_| filter.stats())
             };
-            crate::config::apply_network_tuning(&updated.tuning);
+            let tuning = updated.tuning.clone();
+            let apply = move || crate::config::apply_network_tuning(&tuning);
+            let _ = tokio::task::spawn_blocking(apply).await;
             filter.wake_auto_update();
             crate::config::update_module_prop_status(
                 true,
@@ -1117,6 +1135,7 @@ async fn handle_connection(
             let (was_enabled, enabled, https_mitm) = {
                 let mut cfg = config.write().await;
                 let prev = cfg.enabled;
+                crate::tile_pause::cancel(&mut cfg, None);
                 cfg.enabled = requested.unwrap_or(!cfg.enabled);
                 let _ = cfg.save();
                 (prev, cfg.enabled, cfg.https_mitm_effective())
@@ -1239,6 +1258,14 @@ async fn handle_connection(
             write_json(&mut stream, 200, &json!({ "ok": true })).await?;
         }
         // v1.0.127: Settings -> Certificates (custom CAs + user-certificate trust).
+        ("GET", "/api/certs/export") => {
+            let which = parse_query_str(query, "which").unwrap_or_default();
+            let (code, payload) =
+                tokio::task::spawn_blocking(move || crate::certs_api::export(&which))
+                    .await
+                    .unwrap_or_else(|_| (500, json!({ "ok": false, "error": "internal error" })));
+            write_json(&mut stream, code, &payload).await?;
+        }
         ("GET", "/api/certs") => {
             let payload = {
                 let cfg = config.read().await.clone();
@@ -1265,6 +1292,10 @@ async fn handle_connection(
         ("POST", "/api/certs/apply") => {
             crate::certs_api::request_sync();
             write_json(&mut stream, 200, &json!({ "ok": true, "started": true })).await?;
+        }
+        ("POST", "/api/packs/preview") => {
+            let payload = crate::filter::packs::preview(&config, &stats, body).await;
+            write_json(&mut stream, 200, &payload).await?;
         }
         ("GET", "/api/lists/schedule") => {
             // Issue #26: update schedule, last and next automatic update.
@@ -1348,6 +1379,10 @@ async fn handle_connection(
                 }
             }
         }
+        ("GET", "/api/dns/selection") => {
+            let report = auto_dns::info(&*config.read().await);
+            write_json(&mut stream, 200, &report).await?;
+        }
         ("POST", "/api/dns/benchmark") => {
             let requested_mode = serde_json::from_slice::<serde_json::Value>(body)
                 .ok()
@@ -1360,7 +1395,7 @@ async fn handle_connection(
                 Some("doh") | Some("dot") | Some("plain") => requested_mode.unwrap(),
                 _ => config.read().await.upstream_mode.to_ascii_lowercase(),
             };
-            let results = run_dns_benchmark(&mode).await;
+            let results = run_dns_benchmark(&mode, None).await;
             write_json(
                 &mut stream,
                 200,
@@ -1939,8 +1974,12 @@ async fn handle_connection(
                 && parse_query_str(query, "t")
                     .map(|t| token_eq(&t, &crate::config::webui_token()))
                     .unwrap_or(false);
-            let may_inject_token = query_token_ok || peer_may_receive_token(peer, local);
-            serve_static(&mut stream, path, may_inject_token).await?;
+            let token = TokenCheck {
+                query_token_ok,
+                peer,
+                local,
+            };
+            serve_static(&mut stream, path, token).await?;
         }
         _ => {
             write_json(
@@ -1997,8 +2036,9 @@ fn apply_config_post(
     val: &serde_json::Value,
     ops: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
-    cfg.merge_json(val)?;
+    crate::profiles::apply(cfg, val)?;
     apply_config_ops(cfg, ops)?;
+    crate::tile_pause::changed(cfg, val, ops);
     if val.get("https_uids").is_some() || val.get("https_mitm_enabled").is_some() {
         cfg.https_uids_customized = true;
     }
@@ -2374,6 +2414,16 @@ pub(crate) fn apply_ca_trust_change(enabled: bool) {
     });
 }
 
+/// Forgets the cached app names, so the next lookup reads the app list again (called when
+/// `packages.list` changed: an uninstalled app's uid can be reused by another app).
+pub fn invalidate_app_cache() {
+    if let Some(cache) = UID_APP_CACHE.get() {
+        if let Ok(mut map) = cache.lock() {
+            map.clear();
+        }
+    }
+}
+
 /// `uid -> {package, label}` for the given app UIDs (issue #15). Unknown UIDs get "UID n".
 async fn app_labels(uids: &[u32]) -> serde_json::Map<String, serde_json::Value> {
     let mut out = serde_json::Map::new();
@@ -2575,7 +2625,8 @@ async fn list_android_apps(cfg: &Config) -> Vec<AppInfo> {
         let ucache = UID_APP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(mut map) = ucache.lock() {
             for (u, pkg, lbl) in uid_updates {
-                map.entry(u).or_insert((pkg, lbl));
+                // Newest scan wins: Android reuses the uid of an uninstalled app.
+                map.insert(u, (pkg, lbl));
             }
         }
     }
@@ -2631,7 +2682,30 @@ const TOKEN_TRUSTED_PACKAGES: &[&str] = &[
     "com.dergoogler.mmrl.wx",
 ];
 
+/// UIDs of the trusted manager apps, re-read only when `packages.list` changes. Blocking.
 fn trusted_manager_uids() -> HashSet<u32> {
+    type Cached = Option<(std::time::SystemTime, HashSet<u32>)>;
+    static CACHE: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
+    let mtime = std::fs::metadata("/data/system/packages.list")
+        .and_then(|m| m.modified())
+        .ok();
+    if let (Some(mtime), Ok(guard)) = (mtime, CACHE.lock()) {
+        if let Some((at, uids)) = guard.as_ref() {
+            if *at == mtime {
+                return uids.clone();
+            }
+        }
+    }
+    let uids = read_trusted_manager_uids();
+    if let (Some(mtime), Ok(mut guard)) = (mtime, CACHE.lock()) {
+        if !uids.is_empty() {
+            *guard = Some((mtime, uids.clone()));
+        }
+    }
+    uids
+}
+
+fn read_trusted_manager_uids() -> HashSet<u32> {
     let mut uids = HashSet::new();
     if let Ok(list) = std::fs::read_to_string("/data/system/packages.list") {
         for line in list.lines() {
@@ -2657,7 +2731,7 @@ fn trusted_manager_uids() -> HashSet<u32> {
 /// certainty (no exact socket row, unreadable `/proc`, unreadable `packages.list`)
 /// the page is served without the token. It only ever withholds the token; it never
 /// blocks the page, DNS or any traffic, so it cannot cut the device's internet.
-fn peer_may_receive_token(
+async fn peer_may_receive_token(
     peer: Option<std::net::SocketAddr>,
     local: Option<std::net::SocketAddr>,
 ) -> bool {
@@ -2668,10 +2742,16 @@ fn peer_may_receive_token(
     let (Some(peer), Some(local)) = (peer, local) else {
         return false;
     };
-    match lookup_client_socket_uid(peer, local) {
-        None => false,
-        Some(uid) => uid_may_receive_token(uid, &trusted_manager_uids()),
+    // The client's socket: local end = `peer`, remote end = our listener address.
+    let Some(uid) = crate::sockdiag::tcp_uid_async(peer, local).await else {
+        return false;
+    };
+    if uid_may_receive_token(uid, &HashSet::new()) {
+        return true;
     }
+    tokio::task::spawn_blocking(move || uid_may_receive_token(uid, &trusted_manager_uids()))
+        .await
+        .unwrap_or(false)
 }
 
 fn uid_may_receive_token(uid: u32, trusted: &HashSet<u32>) -> bool {
@@ -2683,88 +2763,6 @@ fn uid_may_receive_token(uid: u32, trusted: &HashSet<u32>) -> bool {
     trusted.contains(&uid)
 }
 
-/// Format an address the way `/proc/net/tcp{,6}` prints it: each 32-bit word of the
-/// address in host byte order as `%08X`, then `:%04X` port.
-fn proc_net_addr_hex(addr: std::net::SocketAddr) -> String {
-    match addr.ip() {
-        IpAddr::V4(v4) => format!(
-            "{:08X}:{:04X}",
-            u32::from_ne_bytes(v4.octets()),
-            addr.port()
-        ),
-        IpAddr::V6(v6) => {
-            let o = v6.octets();
-            let mut s = String::with_capacity(37);
-            for w in o.as_chunks::<4>().0 {
-                s.push_str(&format!(
-                    "{:08X}",
-                    u32::from_ne_bytes([w[0], w[1], w[2], w[3]])
-                ));
-            }
-            s.push_str(&format!(":{:04X}", addr.port()));
-            s
-        }
-    }
-}
-
-/// UID that owns the *client* end of an accepted API connection. Matches the exact
-/// 4-tuple (row local = client ip:port, row remote = our ip:port), so a client that
-/// binds another 127/8 address to the API port can no longer be confused with the
-/// daemon's own sockets. Any live state counts (a half-closed client sits in
-/// FIN_WAIT1/2), but LISTEN, TIME_WAIT, CLOSE and orphaned rows (inode 0, which the
-/// kernel prints with uid 0) are ignored.
-fn lookup_client_socket_uid(
-    peer: std::net::SocketAddr,
-    local: std::net::SocketAddr,
-) -> Option<u32> {
-    let as_v4 = |a: std::net::SocketAddr| match a.ip() {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(|v4| std::net::SocketAddr::new(IpAddr::V4(v4), a.port())),
-        IpAddr::V4(_) => Some(a),
-    };
-    if let (Some(p4), Some(l4)) = (as_v4(peer), as_v4(local)) {
-        if let Ok(c) = std::fs::read_to_string("/proc/net/tcp") {
-            if let Some(uid) =
-                parse_proc_net_exact_uid(&c, &proc_net_addr_hex(p4), &proc_net_addr_hex(l4))
-            {
-                return Some(uid);
-            }
-        }
-    }
-    if peer.is_ipv6() {
-        let c = std::fs::read_to_string("/proc/net/tcp6").ok()?;
-        return parse_proc_net_exact_uid(&c, &proc_net_addr_hex(peer), &proc_net_addr_hex(local));
-    }
-    None
-}
-
-fn parse_proc_net_exact_uid(content: &str, local_hex: &str, remote_hex: &str) -> Option<u32> {
-    let mut found: Option<u32> = None;
-    for line in content.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 10 {
-            continue;
-        }
-        let (local, rem, st, uid_s, inode) = (cols[1], cols[2], cols[3], cols[7], cols[9]);
-        // 0A LISTEN, 06 TIME_WAIT, 07 CLOSE never belong to a live client socket.
-        if matches!(st, "0A" | "06" | "07") || inode == "0" {
-            continue;
-        }
-        if !local.eq_ignore_ascii_case(local_hex) || !rem.eq_ignore_ascii_case(remote_hex) {
-            continue;
-        }
-        let uid = uid_s.parse::<u32>().ok()?;
-        match found {
-            // Two live sockets cannot share a 4-tuple; if the table says otherwise,
-            // refuse to attribute.
-            Some(prev) if prev != uid => return None,
-            _ => found = Some(uid),
-        }
-    }
-    found
-}
-
 /// Constant-time comparison for the WebUI token.
 fn token_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -2774,10 +2772,23 @@ fn token_eq(a: &str, b: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// What decides whether a served page may carry the WebUI token. Checked only for HTML.
+struct TokenCheck {
+    query_token_ok: bool,
+    peer: Option<std::net::SocketAddr>,
+    local: Option<std::net::SocketAddr>,
+}
+
+impl TokenCheck {
+    async fn allowed(&self) -> bool {
+        self.query_token_ok || peer_may_receive_token(self.peer, self.local).await
+    }
+}
+
 async fn serve_static(
     stream: &mut ApiStream,
     req_path: &str,
-    may_inject_token: bool,
+    token: TokenCheck,
 ) -> std::io::Result<()> {
     let rel = if req_path == "/" || req_path.is_empty() {
         "index.html"
@@ -2801,9 +2812,10 @@ async fn serve_static(
     match tokio::fs::read(&full).await {
         Ok(bytes) => {
             let mime = guess_mime(&full);
-            if mime.starts_with("text/html") && !may_inject_token {
+            let is_html = mime.starts_with("text/html");
+            if is_html && !token.allowed().await {
                 write_raw(stream, 200, mime, &bytes).await
-            } else if mime.starts_with("text/html") {
+            } else if is_html {
                 let html = inject_webui_token(
                     &String::from_utf8_lossy(&bytes),
                     &crate::config::webui_token(),
@@ -2967,6 +2979,7 @@ const API_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize)]
 struct BenchmarkResult {
+    samples: usize,
     id: String,
     name: String,
     endpoint: String,
@@ -3089,11 +3102,16 @@ fn make_tls_connector() -> TlsConnector {
     TlsConnector::from(Arc::new(tls_cfg))
 }
 
-async fn run_dns_benchmark(mode: &str) -> Vec<BenchmarkResult> {
+#[path = "auto_dns.rs"]
+pub(crate) mod auto_dns;
+async fn run_dns_benchmark(mode: &str, only: Option<&[String]>) -> Vec<BenchmarkResult> {
     let connector = make_tls_connector();
     let mut handles = Vec::new();
 
     for p in BENCH_PROVIDERS {
+        if only.is_some_and(|ids| !ids.iter().any(|id| id == p.id)) {
+            continue;
+        }
         let endpoint = match mode {
             "dot" => p.dot_endpoint.to_string(),
             "plain" => match p.plain_endpoint {
@@ -3118,6 +3136,7 @@ async fn run_dns_benchmark(mode: &str) -> Vec<BenchmarkResult> {
             };
             if samples.is_empty() {
                 BenchmarkResult {
+                    samples: samples.len(),
                     id: id.to_string(),
                     name: name.to_string(),
                     endpoint,
@@ -3133,6 +3152,7 @@ async fn run_dns_benchmark(mode: &str) -> Vec<BenchmarkResult> {
                 let min_ms = *samples.iter().min().unwrap_or(&0);
                 let max_ms = *samples.iter().max().unwrap_or(&0);
                 BenchmarkResult {
+                    samples: samples.len(),
                     id: id.to_string(),
                     name: name.to_string(),
                     endpoint,
@@ -3931,7 +3951,7 @@ fn extract_best_icon_across_apks(apk_paths: &[String]) -> Option<(Vec<u8>, &'sta
     best.map(|(_, bytes, mime)| (bytes, mime))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn extract_apk_icon(apk_path: &Path) -> Option<(Vec<u8>, &'static str)> {
     extract_apk_icon_scored(apk_path).map(|(_, bytes, mime)| (bytes, mime))
 }
@@ -5466,6 +5486,22 @@ pub(crate) mod fuzz_hooks {
 }
 
 #[cfg(test)]
+mod app_cache_tests {
+    use super::*;
+
+    #[test]
+    fn app_cache_is_dropped_when_the_app_list_changes() {
+        let cache = UID_APP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        cache
+            .lock()
+            .unwrap()
+            .insert(19_999, ("com.old".into(), "Old".into()));
+        invalidate_app_cache();
+        assert!(!cache.lock().unwrap().contains_key(&19_999));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn webui_token_is_a_meta_tag_not_a_script() {
@@ -5732,7 +5768,7 @@ mod tests {
         c.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
         c.shutdown(std::net::Shutdown::Write).unwrap();
         std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(lookup_client_socket_uid(peer, srv), Some(me));
+        assert_eq!(crate::sockdiag::tcp_uid(peer, srv), Some(me));
 
         // 2) client bound to 127.0.0.2:<srv port>
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
@@ -5769,11 +5805,11 @@ mod tests {
         let _c2 = unsafe { std::net::TcpStream::from_raw_fd(fd) };
         let (_s2, peer2) = listener.accept().unwrap();
         assert_eq!(peer2.port(), srv.port());
-        assert_eq!(lookup_client_socket_uid(peer2, srv), Some(me));
+        assert_eq!(crate::sockdiag::tcp_uid(peer2, srv), Some(me));
         // The server end of that connection (local = srv) is never the answer for a
         // tuple nobody owns.
         let ghost: std::net::SocketAddr = format!("127.0.0.3:{}", srv.port()).parse().unwrap();
-        assert_eq!(lookup_client_socket_uid(ghost, srv), None);
+        assert_eq!(crate::sockdiag::tcp_uid(ghost, srv), None);
     }
 
     const PROC_HDR: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
@@ -5782,12 +5818,12 @@ mod tests {
     fn fix_proc_net_addr_hex_matches_kernel_format() {
         let a: std::net::SocketAddr = "127.0.0.1:15380".parse().unwrap();
         if cfg!(target_endian = "little") {
-            assert_eq!(proc_net_addr_hex(a), "0100007F:3C14");
+            assert_eq!(crate::sockdiag::proc_net_addr_hex(a), "0100007F:3C14");
             let b: std::net::SocketAddr = "127.0.0.2:15380".parse().unwrap();
-            assert_eq!(proc_net_addr_hex(b), "0200007F:3C14");
+            assert_eq!(crate::sockdiag::proc_net_addr_hex(b), "0200007F:3C14");
             let v6: std::net::SocketAddr = "[::1]:80".parse().unwrap();
             assert_eq!(
-                proc_net_addr_hex(v6),
+                crate::sockdiag::proc_net_addr_hex(v6),
                 "00000000000000000000000001000000:0050"
             );
         }
@@ -5802,7 +5838,7 @@ mod tests {
         let t = format!("{}{}", t,
             "   2: 0100007F:3C14 0100007F:9C40 08 00000000:00000000 00:00000000 00000000     0        0 202 1\n");
         assert_eq!(
-            parse_proc_net_exact_uid(&t, "0100007F:9C40", "0100007F:3C14"),
+            crate::sockdiag::proc_tcp_uid_in(&t, "0100007F:9C40", "0100007F:3C14"),
             Some(10123)
         );
         assert!(!uid_may_receive_token(10123, &HashSet::new()));
@@ -5817,12 +5853,12 @@ mod tests {
             "   1: 0100007F:3C14 0200007F:3C14 01 00000000:00000000 00:00000000 00000000     0        0 301 1\n",
             "   2: 0200007F:3C14 0100007F:3C14 01 00000000:00000000 00:00000000 00000000 10456        0 302 1\n");
         assert_eq!(
-            parse_proc_net_exact_uid(&t, "0200007F:3C14", "0100007F:3C14"),
+            crate::sockdiag::proc_tcp_uid_in(&t, "0200007F:3C14", "0100007F:3C14"),
             Some(10456)
         );
         // Unknown tuple -> None (token withheld).
         assert_eq!(
-            parse_proc_net_exact_uid(&t, "0300007F:3C14", "0100007F:3C14"),
+            crate::sockdiag::proc_tcp_uid_in(&t, "0300007F:3C14", "0100007F:3C14"),
             None
         );
     }
@@ -5834,14 +5870,14 @@ mod tests {
             "   0: 0100007F:9C40 0100007F:3C14 05 00000000:00000000 00:00000000 00000000     0        0 0 1\n",
             "   1: 0100007F:9C40 0100007F:3C14 06 00000000:00000000 00:00000000 00000000     0        0 0 1\n");
         assert_eq!(
-            parse_proc_net_exact_uid(&t, "0100007F:9C40", "0100007F:3C14"),
+            crate::sockdiag::proc_tcp_uid_in(&t, "0100007F:9C40", "0100007F:3C14"),
             None
         );
         let c = format!("{}{}{}", PROC_HDR,
             "   0: 0100007F:9C40 0100007F:3C14 01 00000000:00000000 00:00000000 00000000 10001        0 5 1\n",
             "   1: 0100007F:9C40 0100007F:3C14 01 00000000:00000000 00:00000000 00000000     0        0 6 1\n");
         assert_eq!(
-            parse_proc_net_exact_uid(&c, "0100007F:9C40", "0100007F:3C14"),
+            crate::sockdiag::proc_tcp_uid_in(&c, "0100007F:9C40", "0100007F:3C14"),
             None
         );
     }

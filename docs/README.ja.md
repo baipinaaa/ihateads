@@ -19,7 +19,7 @@ KernelSU・Magisk・APatch 向けの root モジュールです。DNS フィル�
 [![MIT License](https://img.shields.io/badge/license-MIT-8250df?style=flat)](../LICENSE)
 [![Total downloads](https://img.shields.io/github/downloads/baipinaaa/ihateads/total?style=flat&color=0e7490&label=downloads)](https://github.com/baipinaaa/ihateads/releases)
 
-[インストール](#install) · [機能](#features) · [比較](#compare) · [FAQ](#faq)
+[インストール](#install) · [機能](#features) · [比較](#compare) · [FAQ](#faq) · [トラブルシューティング](#troubleshooting) · [アンインストール](#uninstall)
 
 </div>
 
@@ -32,6 +32,22 @@ KernelSU・Magisk・APatch 向けの root モジュールです。DNS フィル�
 3. これで完了です。**再起動なし**で、約 2 秒後に保護が始まります。
 
 **WebUI を開く：** KernelSU または APatch で、IHateAds の横にある **WebUI** をタップします。Magisk の場合は KsuWebUI か MMRL を使います。
+
+<a name="verify"></a>
+<details>
+<summary><b>ダウンロードの検証（任意）</b></summary>
+
+各リリースには `SHA256SUMS.txt` とその Ed25519 署名 `SHA256SUMS.txt.sig` があります。両方を ZIP と同じ場所に置いて実行します：
+
+```bash
+sha256sum -c SHA256SUMS.txt
+printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3PT21foeARpvIgxNYB/1s+NymufED7kKouBKeg4bv8U=\n-----END PUBLIC KEY-----\n' > ihateads.pub
+openssl pkeyutl -verify -pubin -inkey ihateads.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+```
+
+`ihateads-v…-universal.zip: OK` と `Signature Verified Successfully` が表示されれば OK です（OpenSSL 3.0 以降が必要）。アプリ内のアップデーターも、更新をインストールする前に同じ検証を行います。
+
+</details>
 
 ## <a name="features"></a>機能
 
@@ -148,9 +164,18 @@ IHateAds は 8 項目すべてに対応し、MIT ライセンスで無料です�
 
 アクセントカラーの違いにとどまらない 4 つの独立したデザインを、**Settings → Appearance** からワンタップで切り替えられます。AMOLED に最適化され、完全な RTL 対応の **16 言語**で利用できます。
 
+<div align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/home-dark.webp"><img src="../.github/assets/screens/home-light.webp" width="24%" alt="ホーム：保護の状態、ブロック率、直近 24 時間"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/filters-dark.webp"><img src="../.github/assets/screens/filters-light.webp" width="24%" alt="フィルターリスト：ルール数と最終更新つきの DNS リスト"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/logs-dark.webp"><img src="../.github/assets/screens/logs-light.webp" width="24%" alt="ライブ DNS ログ：各クエリとそのアプリ、ブロックか許可か、ワンタップで許可またはブロック"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/settings-dark.webp"><img src="../.github/assets/screens/settings-light.webp" width="24%" alt="設定：DNS サーバー、HTTPS フィルタリング、証明書、プライバシー"></picture>
+</div>
+
+<div align="center"><sub>ホーム · フィルターリスト · ライブ クエリログ · 設定（Swiss OLED テーマ、GitHub のテーマに合わせてライトまたはダーク）。サンプルデータです。</sub></div>
+
 <div align="center"><img src="../.github/assets/design/themes.svg" width="640" alt="WebUI の 4 つのテーマのカラースウォッチ：Spatial Glass、Swiss OLED、Material Expressive、Aurora Alive。"></div>
 
-<sub>スウォッチには、WebUI の各テーマ固有の色を使用しています。タブ：<b>Dashboard</b> · <b>Filters</b> · <b>HTTPS</b> · <b>Logs</b> · <b>Settings</b></sub>
+<sub>スウォッチには、WebUI の各テーマ固有の色を使用しています。タブ：<b>ホーム</b> · <b>フィルター</b> · <b>アプリ</b> · <b>ログ</b> · <b>設定</b></sub>
 
 <details>
 <summary><b>4 つのテーマと 16 の言語</b></summary>
@@ -264,14 +289,29 @@ cd module && zip -r -9 ../ihateads-universal.zip .
 
 </details>
 
-<details>
-<summary><b>うまく動作しません。何を試せばよいですか？</b></summary>
+## <a name="troubleshooting"></a>トラブルシューティング
 
-1. WebUI を開き、保護が **On** になっているか確認します。
-2. モジュールの **Action** ボタンをタップして、フィルターリストを更新します。
-3. それでも解決しない場合は、保護を **Off** にして（インターネットは引き続き使えます）、端末の機種、Android のバージョン、root マネージャーを添えて [Issue を作成](https://github.com/baipinaaa/ihateads/issues)してください。
+- **サイトやアプリが正しく動かない。** **ログ** でブロックされた項目を探し、**許可** をタップします。フィルタリング中のブラウザーで特定のサイトだけ動かない場合は、**設定 → 保護 → HTTPS フィルタリングとバイパス → バイパスするドメイン** に追加します。HTTPS フィルタリングをオンにしたアプリが動かなくなった場合は、**アプリ → HTTPS** でオフにして **アプリを保存** をタップします。アプリをまったくフィルタリングしないなら **アプリ → バイパス / VPN** に追加します。
+- **まだ広告が表示される。** 保護がオンか確認し（**ホーム**）、モジュールの **Action** ボタンでフィルターリストを更新します。Android のプライベート DNS にホスト名が設定されている場合は、**オフ** または **自動** にします。
+- **Magisk に WebUI ボタンがない。** モジュールの **Action** ボタンをタップすると、リストを更新してブラウザーで WebUI を開きます。KsuWebUI や MMRL でも使えます。WebUI がロックされていると表示されたら、root マネージャーから開き直してください。
+- **DNS ブロックだけ使いたい。** **設定 → 保護 → HTTPS フィルタリングとバイパス → システムにルート CA をインストール** をオフにします。証明書はインストールされず、HTTPS フィルタリングは一時停止します（[FAQ](#faq) を参照）。
+- **ログ。** IHateAds はログファイルを書きません。ログは RAM にのみ保持されます。**ログ** には各クエリとそのアプリが表示されます。ページの問題は **設定 → 詳細設定 → デバッグ** で、フィルタリングしたリクエスト（**HARファイルを保存** でファイルを Download に保存）とページごとのログを記録できます。
+- **問題を報告する。** スマートフォン、Android のバージョン、root マネージャー、IHateAds のバージョンを添えて[バグ報告を作成](https://github.com/baipinaaa/ihateads/issues/new/choose)してください。HAR ファイルや **ログ** のスクリーンショットがあると助かります。個人情報は先に削除してください。保護をオフにしても、その間インターネットは使えます。
 
-</details>
+## <a name="uninstall"></a>アンインストール
+
+root マネージャー（**モジュール**）で IHateAds を削除します。後片付けはマネージャーがモジュールを削除するときに実行され、多くのマネージャーでは次回の再起動時です。
+
+**削除されるもの：**
+- リダイレクトとファイアウォールのルール（iptables / ip6tables）、WireGuard インターフェースとそのルート
+- IHateAds Root CA と、IHateAds で追加した CA 証明書（システムとユーザーのストアから。ほかの CA 証明書は残ります）。Certificate Transparency は既定に戻ります
+- データフォルダー `/data/adb/ihateads/`（設定、ダウンロードしたリスト、統計）
+
+**残るもの：**
+- バックアップ 1 つ `/data/adb/ihateads-backup-<日付>.tar.gz`（root のみ読み取り可）：設定と独自ルール、WireGuard プロファイル（鍵を含む）、ユーザースクリプト、自分で追加した CA 証明書、IHateAds Root CA。IHateAds を再インストールすると、初回起動時に復元されます。最新のバックアップだけが残り、30 日より古いものは復元されずに削除されます。
+- このバックアップを書き込めなかった場合、設定は `/data/adb/ihateads/` に残ります（リストと実行時ファイルのみ削除）。
+
+すべて削除するには、バックアップも消してください：`su -c 'rm -f /data/adb/ihateads-backup-*.tar.gz'`
 
 <a name="-if-ihateads-made-your-android-cleaner-and-faster-give-it-a-star"></a>
 <div align="center"><sub>Rust 製 · <a href="../LICENSE">MIT</a> · <a href="../CHANGELOG.md">変更履歴</a> · <a href="https://github.com/baipinaaa/ihateads/issues">問題を報告</a><br>IHateAds でスマホがすっきりしたら、⭐ を付けて、ほかの人が見つけやすくなるよう応援してください。</sub></div>

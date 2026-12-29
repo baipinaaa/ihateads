@@ -1,3 +1,6 @@
+#[path = "site_controls.rs"]
+mod site_controls;
+
 use crate::ca::CaAuthority;
 use crate::config::{SharedConfig, SniProxyRule, SniSpoofRule, UserScript};
 use crate::filter::FilterEngine;
@@ -1009,7 +1012,7 @@ async fn serve_scam_page<S: AsyncRead + AsyncWrite + Unpin>(
         crate::scam::note_page_shown();
         stats.record_https_for(
             host,
-            Some(&redact_url_for_log(&full_url)),
+            logged_url(stats, &full_url).as_deref(),
             true,
             Some("scam_page"),
             0,
@@ -1024,7 +1027,7 @@ async fn serve_scam_page<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         stats.record_https_for(
             host,
-            Some(&redact_url_for_log(&full_url)),
+            logged_url(stats, &full_url).as_deref(),
             true,
             Some("scam_list"),
             0,
@@ -2065,6 +2068,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ConnBuf<S> {
     }
 }
 
+/// [`redact_url_for_log`] only when the query log is on (it is the URL's only reader), so a
+/// forwarded request costs no URL copy with logging off.
+fn logged_url(stats: &Stats, url: &str) -> Option<String> {
+    if stats.is_logging_enabled() {
+        Some(redact_url_for_log(url))
+    } else {
+        None
+    }
+}
+
 /// URL as written to the query log / `stats.json`: scheme, host and path only. The query string
 /// and fragment (OAuth codes, reset tokens, searches, session ids) are dropped and very long
 /// paths are cut, so decrypted secrets never reach flash (finding 5).
@@ -2965,42 +2978,52 @@ where
             fb_desktop_ua,
             us_desktop,
             mut matched_scripts,
+            site,
         ) = {
             let cfg = config.read().await;
-            let matched = if match_html_scripts && cfg.enabled && !domain.is_empty() {
-                matching_userscripts(&cfg.userscripts, &domain)
-                    .into_iter()
-                    .filter(|s| {
-                        (!is_yt && !is_reddit)
-                            || (s.id != "adguard-extra" && s.id != "adguard-popup-blocker")
-                    })
-                    // Only pages the script can run on get its `<script src>` (the in-page
-                    // guard still has the final word).
-                    .filter(|s| userscript_may_run(s, &full_url))
-                    // `@noframes` scripts are not added to iframe documents.
-                    .filter(|s| !(is_frame_request && userscript_noframes(s)))
-                    .cloned()
-                    .collect::<Vec<_>>()
+            let site = if cfg.enabled && !domain.is_empty() {
+                site_controls::Controls::read(cfg.extra.get("site_controls"), &domain)
             } else {
-                Vec::new()
+                site_controls::Controls::default()
             };
+            let matched =
+                if match_html_scripts && cfg.enabled && !domain.is_empty() && !site.skip_scripts {
+                    matching_userscripts(&cfg.userscripts, &domain)
+                        .into_iter()
+                        .filter(|s| {
+                            (!is_yt && !is_reddit)
+                                || (s.id != "adguard-extra" && s.id != "adguard-popup-blocker")
+                        })
+                        // Only pages the script can run on get its `<script src>` (the in-page
+                        // guard still has the final word).
+                        .filter(|s| userscript_may_run(s, &full_url))
+                        // `@noframes` scripts are not added to iframe documents.
+                        .filter(|s| !(is_frame_request && userscript_noframes(s)))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
             let fb_ua = cfg.enabled
+                && !site.skip_scripts
                 && !domain.is_empty()
                 && should_rewrite_fb_desktop_ua(&domain, &target, &cfg.userscripts);
             let us_desktop = cfg.enabled
+                && !site.skip_scripts
                 && !domain.is_empty()
                 && userscript_desktop_site(&cfg.userscripts, &domain);
             (
                 cfg.enabled,
-                cfg.anti_adblock_enabled,
+                cfg.anti_adblock_enabled && !site.skip_ads,
                 cfg.privacy_shield_enabled,
-                cfg.strip_tracking_params,
-                cfg.element_picker_enabled,
-                cfg.collapse_empty_ads,
-                cfg.cookie_auto_reject,
+                cfg.strip_tracking_params && !site.skip_links,
+                cfg.element_picker_enabled && !site.pause,
+                cfg.collapse_empty_ads && !site.skip_ads,
+                cfg.cookie_auto_reject && !site.skip_cookies,
                 fb_ua,
                 us_desktop,
                 matched,
+                site,
             )
         };
         let picker_cache_bypass = picker_cache_bypass_now(enabled && element_picker_enabled);
@@ -3482,7 +3505,7 @@ where
                 let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
                 stats.record_https_for(
                     &domain,
-                    Some(&redact_url_for_log(&full_url)),
+                    logged_url(stats, &full_url).as_deref(),
                     true,
                     Some("anti-adblock-loader"),
                     latency_ms,
@@ -3547,7 +3570,7 @@ where
                 let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
                 stats.record_https_for(
                     &domain,
-                    Some(&redact_url_for_log(&full_url)),
+                    logged_url(stats, &full_url).as_deref(),
                     true,
                     decision.reason,
                     latency_ms,
@@ -3557,7 +3580,7 @@ where
                     crate::debuglog::record_request(crate::debuglog::HarEntry {
                         started_ms: 0,
                         method: method.clone(),
-                        url: full_url.clone(),
+                        url: crate::debuglog::clean_url(&full_url),
                         status: 0,
                         status_text: "Blocked".to_string(),
                         req_headers: crate::debuglog::clean_headers(&req.headers),
@@ -3576,7 +3599,7 @@ where
                 let req_close = req.wants_close();
                 let req_chunked = req.is_chunked();
                 let req_content_len = req.content_length().unwrap_or(0);
-                let mut can_keepalive = !req_close && !req_chunked && req_content_len <= 64 * 1024;
+                let can_keepalive = !req_close && !req_chunked && req_content_len <= 64 * 1024;
                 if can_keepalive && req_content_len > 0 {
                     client.set_timeout(Some(BODY_IDLE_TIMEOUT));
                     if client.read_exact_vec(req_content_len).await.is_err() {
@@ -3586,21 +3609,19 @@ where
                 // Blocked ad iframe documents get a tiny stub that tells the parent page
                 // (collapse-ads scriptlet) to collapse the now-empty frame box.
                 let resp = if let Some(r) = &web_redirect {
-                    can_keepalive = false;
                     build_redirect_response(r)
                 } else if collapse_empty_ads && is_frame_document_request(req.get("sec-fetch-dest"))
                 {
-                    can_keepalive = false;
                     build_blocked_frame_response()
                 } else {
-                    let r = build_blocked_response(&target, accept, eff_anti_adblock);
-                    if can_keepalive && r.starts_with(b"HTTP/1.1 204 No Content") {
-                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\nX-Blocked-By: IHateAds\r\n\r\n"
-                            .to_vec()
-                    } else {
-                        can_keepalive = false;
-                        r
-                    }
+                    build_blocked_response(&target, accept, eff_anti_adblock)
+                };
+                // Every stub has an exact length, so the connection stays open for the next
+                // request (no new local and upstream handshake per blocked request).
+                let resp = if can_keepalive {
+                    keep_alive_stub(resp, is_head)
+                } else {
+                    resp
                 };
                 client.inner.write_all(&resp).await?;
                 client.inner.flush().await?;
@@ -3664,11 +3685,26 @@ where
             && !domain.is_empty()
             && !filter.is_collapse_exempt_site(&domain);
         let is_us_store = enabled && !domain.is_empty() && is_userscript_store_domain(&domain);
-        // Web filters (cosmetic filters + scriptlets of the HTTPS filter engine) for this page.
-        let mut web_page = if inject_candidate && web_filters_allowed(&domain, filter) {
+        // An exception is for document changes only. DNS, request blocking, fraud warnings
+        // and privacy headers remain active even while cosmetic filtering is paused.
+        let page_filters =
+            inject_candidate && !site.skip_ads && web_filters_allowed(&domain, filter);
+        let focus = if inject_candidate
+            && !is_frame_request
+            && site.mask != 0
+            && !filter.is_collapse_exempt_site(&domain)
+            && web_scripts_allowed(&domain, &target)
+        {
+            site.mask
+        } else {
+            0
+        };
+        let mut web_page = if page_filters || focus != 0 {
             Some(WebPage {
                 url: full_url.clone(),
-                scripts: web_scripts_allowed(&domain, &target),
+                scripts: page_filters && web_scripts_allowed(&domain, &target),
+                page_filters,
+                focus,
             })
         } else {
             None
@@ -3687,7 +3723,7 @@ where
         // Cosmetic CSS is built only for responses that may get injected, and only once the
         // response is known to be injectable, unless it alone decides whether to inject
         // (net-mitm audit F9). It is cached per host for a minute.
-        let css_wanted = inject_candidate && !domain.is_empty();
+        let css_wanted = inject_candidate && !domain.is_empty() && !site.skip_ads;
         let mut cosmetic_css: Option<Arc<str>> = None;
         let mut css_computed = false;
         if css_wanted && !other_payload {
@@ -3786,7 +3822,7 @@ where
         if !domain.is_empty() {
             stats.record_https_for(
                 &domain,
-                Some(&redact_url_for_log(&full_url)),
+                logged_url(stats, &full_url).as_deref(),
                 false,
                 None,
                 latency_ms,
@@ -3797,7 +3833,7 @@ where
             crate::debuglog::record_request(crate::debuglog::HarEntry {
                 started_ms: 0,
                 method: method.clone(),
-                url: full_url.clone(),
+                url: crate::debuglog::clean_url(&full_url),
                 status,
                 status_text: resp_hdrs
                     .first_line
@@ -3990,7 +4026,9 @@ where
                             || is_us_store
                             || has_userscripts
                             || us_desktop_page
-                            || web_page.as_ref().is_some_and(|w| w.scripts));
+                            || web_page
+                                .as_ref()
+                                .is_some_and(|w| w.scripts || (styles_ok && w.focus != 0)));
                     let has_styles =
                         styles_ok && (pipe_css.is_some() || eff_picker || web_page.is_some());
                     let out = run_html_pipeline_offloaded(HtmlPipelineInput {
@@ -4001,7 +4039,7 @@ where
                         decode_limit,
                         domain: domain.clone(),
                         filter: filter.clone(),
-                        strip_scripts: enabled,
+                        strip_scripts: enabled && !site.skip_ads,
                         collapse: eff_collapse && scripts_ok,
                         cookie_reject: eff_cookie && scripts_ok,
                         clean_links: eff_clean_links && scripts_ok,
@@ -4020,6 +4058,7 @@ where
                         meta_csp_styles: has_styles,
                         web: web_page.take().map(|w| WebPage {
                             scripts: w.scripts && scripts_ok,
+                            focus: if scripts_ok && styles_ok { w.focus } else { 0 },
                             ..w
                         }),
                         web_styles: styles_ok,
@@ -4195,6 +4234,10 @@ const DIRECT_PASSTHROUGH_DOMAINS: &[&str] = &[
     "ubldigital.com",
     "nayapay.com",
     "sadapay.pk",
+    "gcash.com",
+    "mynt.xyz",
+    "alipay.com",
+    "alipayplus.com",
     "skatteverket.se",
     "irs.gov",
     "gov.uk",
@@ -4733,10 +4776,10 @@ const TRANSPARENT_GIF_1X1: &[u8] = &[
     0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
 ];
 
-const JS_BAIT_STUB: &[u8] = b"/* ihateads */ window.canRunAds=true;window.isAdBlockActive=false;";
-const CSS_BAIT_STUB: &[u8] = b"/* ihateads */";
+const JS_BAIT_STUB: &[u8] = b"window.canRunAds=true;window.isAdBlockActive=false;";
+const CSS_BAIT_STUB: &[u8] = b"";
 
-const ANTI_ADBLOCK_SCRIPTLET: &str = r#"<script data-ihateads="anti-adblock">(function(){try{window.canRunAds=true;window.isAdBlockActive=false;window.adBlockDetected=false;window.adblock=false;window.adsbygoogle=window.adsbygoogle||[];window.googlefc=window.googlefc||{callbackQueue:[]};window.admiral=window.admiral||function(){};if(typeof window.__tcfapi!=='function'){window.__tcfapi=function(c,v,cb){try{if(typeof cb==='function')cb({gdprApplies:false,cmpLoaded:true,cmpStatus:'loaded',eventStatus:'tcloaded',tcString:''},true);}catch(e){}};}var b={on:function(){return this},onDetected:function(){return this},onNotDetected:function(f){try{if(f)f()}catch(e){}return this},check:function(){return false}};window.blockAdBlock=b;window.fuckAdBlock=b;window.sniffAdBlock=b;var mediaRe=/\.(m3u8|ts|mp4|m4s|webm|vtt|srt|woff2?)(\?|$)/i;var baitRe=/(whos\.amung\.us|monetag|adsterra|propellerads|hilltopads|exoclick|clickadu|popcash|adcash|googlesyndication|doubleclick|adservice|histats|popads|adsbygoogle|pagead|prebid|\/ads?\.js(\?|$)|blockadblock|fuckadblock|adblock[-_]?detect|detect[-_]?adblock|btloader\.com|error-report\.com|fundingchoicesmessages\.google\.com|ad-delivery\.net|getadmiral\.com|html-load\.com|css-load\.com|js-load\.com|ad-shield\.(?:io|team)|content-loader\.com)/i;var legitPopRe=/(accounts\.google\.com|appleid\.apple\.com|login\.microsoftonline\.com|github\.com|discord\.com|paypal\.com|stripe\.com|\/oauth|\/auth|\/login|\/signin|\/checkout)/i;var popRe=/(monetag|adsterra|propeller|hilltop|exoclick|clickadu|popcash|adcash|popads|popunder|doubleclick|googlesyndication)/i;var re=/ad\s*block(?:er|ing)?\s*(?:detected|enabled|is\s+attempting)|using\s+an?\s+ad\s*block(?:er)?|(?:disable|turn\s+off|pause)\s+(?:your\s+|my\s+)?ad\s*block(?:er)?|(?:please\s+)?allow\s+ads\s+(?:on\s+this\s+site|to\s+continue)|supported\s+by\s+ads|(?:add\s+us\s+to|whitelist)\s+(?:your\s+)?(?:ad\s*block(?:er)?(?:'s)?\s*)?(?:allowlist|whitelist|this\s+site)|dns[- ]based\s*ad\s*blocker|error-report\.com/i;if(typeof window.alert==='function'){var _al=window.alert.bind(window);window.alert=function(m){try{if(re.test(String(m||'')))return;}catch(e){}return _al(m);};}if(typeof window.confirm==='function'){var _cf=window.confirm.bind(window);window.confirm=function(m){try{if(re.test(String(m||'')))return false;}catch(e){}return _cf(m);};}var lastGesture=0;if(typeof document==='object'&&document&&typeof document.addEventListener==='function'){var markG=function(){lastGesture=Date.now();};document.addEventListener('pointerdown',markG,true);document.addEventListener('touchstart',markG,true);document.addEventListener('keydown',markG,true);}function hasGesture(){return Date.now()-lastGesture<1500;}function isBait(u){var s=String(u||'');return s.length>0&&!mediaRe.test(s)&&baitRe.test(s);}function isCrossOrigin(u){try{var loc=typeof location!=='undefined'?location:null;var base=loc&&loc.href?loc.href:'https://localhost/';var parsed=new URL(u,base);return!!(loc&&loc.hostname&&parsed.hostname&&parsed.hostname!==loc.hostname);}catch(e){return false;}}if(typeof window.open==='function'){var _wo=window.open.bind(window);window.open=function(u,t,f){try{var s=String(u||'').trim();if(!s||s==='about:blank'){return{closed:false,close:function(){this.closed=true;},focus:function(){},blur:function(){},postMessage:function(){},location:{href:s},document:{open:function(){},write:function(){},writeln:function(){},close:function(){}}};}if(isCrossOrigin(s)&&!legitPopRe.test(s)&&(isBait(s)||popRe.test(s)||!hasGesture())){return{closed:false,close:function(){this.closed=true;},focus:function(){},blur:function(){},postMessage:function(){},location:{href:s},document:{open:function(){},write:function(){},writeln:function(){},close:function(){}}};}}catch(e){}return _wo(u,t,f);};}if(typeof HTMLAnchorElement==='function'&&HTMLAnchorElement.prototype&&typeof HTMLAnchorElement.prototype.click==='function'){var _ac=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){try{var tgt=String(this.target||'').toLowerCase();var href=String(this.href||'');if((tgt==='_blank'||this.isConnected===false)&&href&&isCrossOrigin(href)&&!legitPopRe.test(href)&&(isBait(href)||popRe.test(href)||!hasGesture())){return;}}catch(e){}return _ac.apply(this,arguments);};}if(typeof window.fetch==='function'){var _f=window.fetch.bind(window);window.fetch=function(inp,init){var u='';try{u=typeof inp==='string'?inp:(inp&&inp.url?inp.url:String(inp||''));if(isBait(u)){return Promise.resolve(new Response('/* ihateads */',{status:200,statusText:'OK',headers:{'Content-Type':'application/javascript'}}));}}catch(e){}var noCors=!!((init&&init.mode==='no-cors')||(inp&&typeof inp==='object'&&inp.mode==='no-cors'));var p=_f(inp,init);if(noCors&&isCrossOrigin(u)){return p.catch(function(){return new Response('',{status:200,statusText:'OK'});});}return p;};}if(typeof navigator==='object'&&navigator&&typeof navigator.sendBeacon==='function'){var _sb=navigator.sendBeacon.bind(navigator);navigator.sendBeacon=function(u,d){try{if(isBait(u))return true;}catch(e){}return _sb(u,d);};}if(typeof XMLHttpRequest==='function'){var _xo=XMLHttpRequest.prototype.open,_xs=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){try{this._ihaBait=isBait(u);}catch(e){}return _xo.apply(this,arguments);};XMLHttpRequest.prototype.send=function(){if(this._ihaBait){var x=this;try{['readyState','status','statusText','responseText','response'].forEach(function(k,i){Object.defineProperty(x,k,{configurable:true,get:function(){return[4,200,'OK','/* ihateads */','/* ihateads */'][i];}});});}catch(e){}setTimeout(function(){try{if(typeof x.onreadystatechange==='function')x.onreadystatechange();if(typeof x.onload==='function')x.onload(new Event('load'));if(typeof x.onloadend==='function')x.onloadend(new Event('loadend'));x.dispatchEvent(new Event('load'));}catch(e){}},0);return;}return _xs.apply(this,arguments);};}if(typeof HTMLImageElement==='function'){var idesc=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'src');if(idesc&&idesc.set){Object.defineProperty(HTMLImageElement.prototype,'src',{configurable:true,get:function(){return idesc.get?idesc.get.call(this):'';},set:function(v){if(isBait(v)){var img=this;try{Object.defineProperty(img,'naturalWidth',{configurable:true,get:function(){return 1;}});Object.defineProperty(img,'naturalHeight',{configurable:true,get:function(){return 1;}});Object.defineProperty(img,'width',{configurable:true,get:function(){return 1;}});Object.defineProperty(img,'height',{configurable:true,get:function(){return 1;}});Object.defineProperty(img,'complete',{configurable:true,get:function(){return true;}});}catch(e){}setTimeout(function(){try{if(typeof img.onload==='function')img.onload(new Event('load'));img.dispatchEvent(new Event('load'));}catch(e){}},0);return;}return idesc.set.call(this,v);}});}}function hookInsert(orig){return function(n){try{if(n&&n.tagName==='SCRIPT'&&n.src&&isBait(n.src)){n.removeAttribute('src');var r=orig.apply(this,arguments);setTimeout(function(){try{if(typeof n.onload==='function')n.onload(new Event('load'));n.dispatchEvent(new Event('load'));}catch(e){}},0);return r;}}catch(e){}return orig.apply(this,arguments);};}if(typeof Node==='function'){Node.prototype.appendChild=hookInsert(Node.prototype.appendChild);Node.prototype.insertBefore=hookInsert(Node.prototype.insertBefore);}var _srMap=new WeakMap();if(typeof Element==='function'&&Element.prototype&&typeof Element.prototype.attachShadow==='function'){var _as=Element.prototype.attachShadow;Element.prototype.attachShadow=function(init){var sr=_as.call(this,init);try{if(!(this.getAttribute&&this.getAttribute('data-ihateads'))){_srMap.set(this,sr);}}catch(e){}return sr;};}var tm=0;var safeTxtRe=/\b(terms\s+and\s+conditions|terms\s+of\s+service|terms\s+of\s+use|user\s+agreement|create\s+account|sign\s+in|log\s+in|sign\s+up|verify\s+you\s+are\s+human|captcha|cloudflare)\b/i;var protectSel='article,main,video,input,textarea,select,[contenteditable="true"],form[role="search"],[role="search"],[role="combobox"],iframe[src*="challenges.cloudflare.com"],iframe[src*="hcaptcha"],iframe[src*="recaptcha"],.cf-turnstile,.g-recaptcha,.h-captcha';function isGoogleSearch(){try{var lh=(location&&location.hostname)?location.hostname.toLowerCase():'';var lp=(location&&location.pathname)?location.pathname:'';return/(^|\.)google\.[a-z.]+$/i.test(lh)&&(lp==='/'||lp.indexOf('/search')===0);}catch(e){return false;}}function isShell(el){if(el.getAttribute&&el.getAttribute('data-ihateads'))return true;var tn=(el.tagName||'').toUpperCase(),id=(el.id||'').toLowerCase();return tn==='HTML'||tn==='BODY'||tn==='MAIN'||tn==='FORM'||tn==='INPUT'||tn==='TEXTAREA'||tn==='SELECT'||tn==='SHREDDIT-APP'||id==='screen-root'||id==='root'||id==='__next'||(el.matches&&el.matches(protectSel))||!!(el.querySelector&&el.querySelector(protectSel));}function txtOf(el){var sr=el.shadowRoot||_srMap.get(el);return((sr?sr.textContent:el.innerText)||'').slice(0,1200);}function hideWall(el,sr){try{if(el._ihaHid&&el.style&&el.style.display==='none')return;el._ihaHid=true;if(el.style){el.style.setProperty('display','none','important');el.style.setProperty('visibility','hidden','important');el.style.setProperty('opacity','0','important');el.style.setProperty('pointer-events','none','important');el.style.setProperty('width','0','important');el.style.setProperty('height','0','important');}if(sr&&!sr._ihaCss){sr._ihaCss=true;var st=document.createElement('style');st.textContent=':host,*{display:none!important;visibility:hidden!important;pointer-events:none!important;opacity:0!important;}';sr.appendChild(st);}}catch(e){}}function unblurAndUnlock(){try{if(document.documentElement){if(document.documentElement.style.overflow)document.documentElement.style.removeProperty('overflow');if(document.documentElement.style.position)document.documentElement.style.removeProperty('position');}if(document.body){if(document.body.style.overflow)document.body.style.removeProperty('overflow');if(document.body.style.position)document.body.style.removeProperty('position');var bc=document.body.children;for(var j=0;j<bc.length;j++){if(bc[j].style&&bc[j].style.filter!=='none'&&getComputedStyle(bc[j]).filter!=='none')bc[j].style.setProperty('filter','none','important');}}}catch(e){}}function sweep(){tm=0;try{if(isGoogleSearch())return;var els=Array.prototype.slice.call(document.querySelectorAll('div,section,aside,dialog,[role="dialog"],[role="alertdialog"]'));if(document.documentElement){var dc=document.documentElement.children;for(var d=0;d<dc.length;d++){if(els.indexOf(dc[d])===-1)els.push(dc[d]);}}if(document.body){var bc=document.body.children;for(var k=0;k<bc.length;k++){if(els.indexOf(bc[k])===-1)els.push(bc[k]);}}var vw=window.innerWidth||0,vh=window.innerHeight||0;for(var i=0;i<els.length;i++){var el=els[i];if(isShell(el))continue;var sr=el.shadowRoot||_srMap.get(el);if(sr){var stxt=txtOf(el);if(!safeTxtRe.test(stxt)&&re.test(stxt)){hideWall(el,sr);unblurAndUnlock();continue;}}var st=getComputedStyle(el),pos=st.position;if((pos==='fixed'||pos==='sticky'||pos==='absolute')&&el.offsetWidth>=vw*0.5&&el.offsetHeight>=vh*0.3){var t=txtOf(el);if(!safeTxtRe.test(t)&&re.test(t)){hideWall(el,sr);unblurAndUnlock();continue;}}}}catch(e){}}function sched(){if(!tm)tm=setTimeout(sweep,200)}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',sched,{once:true})}else{sched()}new MutationObserver(sched).observe(document.documentElement||document,{childList:true,subtree:true});}catch(e){}})();</script>"#;
+const ANTI_ADBLOCK_SCRIPTLET: &str = r#"<script data-ihateads="anti-adblock">(function(){try{window.canRunAds=true;window.isAdBlockActive=false;window.adBlockDetected=false;window.adblock=false;window.adsbygoogle=window.adsbygoogle||[];window.googlefc=window.googlefc||{callbackQueue:[]};window.admiral=window.admiral||function(){};if(typeof window.__tcfapi!=='function'){window.__tcfapi=function(c,v,cb){try{if(typeof cb==='function')cb({gdprApplies:false,cmpLoaded:true,cmpStatus:'loaded',eventStatus:'tcloaded',tcString:''},true);}catch(e){}};}var b={on:function(){return this},onDetected:function(){return this},onNotDetected:function(f){try{if(f)f()}catch(e){}return this},check:function(){return false}};window.blockAdBlock=b;window.fuckAdBlock=b;window.sniffAdBlock=b;var mediaRe=/\.(m3u8|ts|mp4|m4s|webm|vtt|srt|woff2?)(\?|$)/i;var baitRe=/(whos\.amung\.us|monetag|adsterra|propellerads|hilltopads|exoclick|clickadu|popcash|adcash|googlesyndication|doubleclick|adservice|histats|popads|adsbygoogle|pagead|prebid|\/ads?\.js(\?|$)|blockadblock|fuckadblock|adblock[-_]?detect|detect[-_]?adblock|btloader\.com|error-report\.com|fundingchoicesmessages\.google\.com|ad-delivery\.net|getadmiral\.com|html-load\.com|css-load\.com|js-load\.com|ad-shield\.(?:io|team)|content-loader\.com)/i;var legitPopRe=/(accounts\.google\.com|appleid\.apple\.com|login\.microsoftonline\.com|github\.com|discord\.com|paypal\.com|stripe\.com|\/oauth|\/auth|\/login|\/signin|\/checkout)/i;var popRe=/(monetag|adsterra|propeller|hilltop|exoclick|clickadu|popcash|adcash|popads|popunder|doubleclick|googlesyndication)/i;var re=/ad\s*block(?:er|ing)?\s*(?:detected|enabled|is\s+attempting)|using\s+an?\s+ad\s*block(?:er)?|(?:disable|turn\s+off|pause)\s+(?:your\s+|my\s+)?ad\s*block(?:er)?|(?:please\s+)?allow\s+ads\s+(?:on\s+this\s+site|to\s+continue)|supported\s+by\s+ads|(?:add\s+us\s+to|whitelist)\s+(?:your\s+)?(?:ad\s*block(?:er)?(?:'s)?\s*)?(?:allowlist|whitelist|this\s+site)|dns[- ]based\s*ad\s*blocker|error-report\.com/i;if(typeof window.alert==='function'){var _al=window.alert.bind(window);window.alert=function(m){try{if(re.test(String(m||'')))return;}catch(e){}return _al(m);};}if(typeof window.confirm==='function'){var _cf=window.confirm.bind(window);window.confirm=function(m){try{if(re.test(String(m||'')))return false;}catch(e){}return _cf(m);};}var lastGesture=0;if(typeof document==='object'&&document&&typeof document.addEventListener==='function'){var markG=function(){lastGesture=Date.now();};document.addEventListener('pointerdown',markG,true);document.addEventListener('touchstart',markG,true);document.addEventListener('keydown',markG,true);}function hasGesture(){return Date.now()-lastGesture<1500;}function isBait(u){var s=String(u||'');return s.length>0&&!mediaRe.test(s)&&baitRe.test(s);}function isCrossOrigin(u){try{var loc=typeof location!=='undefined'?location:null;var base=loc&&loc.href?loc.href:'https://localhost/';var parsed=new URL(u,base);return!!(loc&&loc.hostname&&parsed.hostname&&parsed.hostname!==loc.hostname);}catch(e){return false;}}if(typeof window.open==='function'){var _wo=window.open.bind(window);window.open=function(u,t,f){try{var s=String(u||'').trim();if(!s||s==='about:blank'){return{closed:false,close:function(){this.closed=true;},focus:function(){},blur:function(){},postMessage:function(){},location:{href:s},document:{open:function(){},write:function(){},writeln:function(){},close:function(){}}};}if(isCrossOrigin(s)&&!legitPopRe.test(s)&&(isBait(s)||popRe.test(s)||!hasGesture())){return{closed:false,close:function(){this.closed=true;},focus:function(){},blur:function(){},postMessage:function(){},location:{href:s},document:{open:function(){},write:function(){},writeln:function(){},close:function(){}}};}}catch(e){}return _wo(u,t,f);};}if(typeof HTMLAnchorElement==='function'&&HTMLAnchorElement.prototype&&typeof HTMLAnchorElement.prototype.click==='function'){var _ac=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){try{var tgt=String(this.target||'').toLowerCase();var href=String(this.href||'');if((tgt==='_blank'||this.isConnected===false)&&href&&isCrossOrigin(href)&&!legitPopRe.test(href)&&(isBait(href)||popRe.test(href)||!hasGesture())){return;}}catch(e){}return _ac.apply(this,arguments);};}if(typeof window.fetch==='function'){var _f=window.fetch.bind(window);window.fetch=function(inp,init){var u='';try{u=typeof inp==='string'?inp:(inp&&inp.url?inp.url:String(inp||''));if(isBait(u)){return Promise.resolve(new Response('',{status:200,statusText:'OK',headers:{'Content-Type':'application/javascript'}}));}}catch(e){}var noCors=!!((init&&init.mode==='no-cors')||(inp&&typeof inp==='object'&&inp.mode==='no-cors'));var p=_f(inp,init);if(noCors&&isCrossOrigin(u)){return p.catch(function(){return new Response('',{status:200,statusText:'OK'});});}return p;};}if(typeof navigator==='object'&&navigator&&typeof navigator.sendBeacon==='function'){var _sb=navigator.sendBeacon.bind(navigator);navigator.sendBeacon=function(u,d){try{if(isBait(u))return true;}catch(e){}return _sb(u,d);};}if(typeof XMLHttpRequest==='function'){var _xo=XMLHttpRequest.prototype.open,_xs=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){try{this._ihaBait=isBait(u);}catch(e){}return _xo.apply(this,arguments);};XMLHttpRequest.prototype.send=function(){if(this._ihaBait){var x=this;try{['readyState','status','statusText','responseText','response'].forEach(function(k,i){Object.defineProperty(x,k,{configurable:true,get:function(){return[4,200,'OK','',''][i];}});});}catch(e){}setTimeout(function(){try{if(typeof x.onreadystatechange==='function')x.onreadystatechange();if(typeof x.onload==='function')x.onload(new Event('load'));if(typeof x.onloadend==='function')x.onloadend(new Event('loadend'));x.dispatchEvent(new Event('load'));}catch(e){}},0);return;}return _xs.apply(this,arguments);};}if(typeof HTMLImageElement==='function'){var idesc=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'src');if(idesc&&idesc.set){Object.defineProperty(HTMLImageElement.prototype,'src',{configurable:true,get:function(){return idesc.get?idesc.get.call(this):'';},set:function(v){if(isBait(v)){var img=this;try{Object.defineProperty(img,'naturalWidth',{configurable:true,get:function(){return 1;}});Object.defineProperty(img,'naturalHeight',{configurable:true,get:function(){return 1;}});Object.defineProperty(img,'width',{configurable:true,get:function(){return 1;}});Object.defineProperty(img,'height',{configurable:true,get:function(){return 1;}});Object.defineProperty(img,'complete',{configurable:true,get:function(){return true;}});}catch(e){}setTimeout(function(){try{if(typeof img.onload==='function')img.onload(new Event('load'));img.dispatchEvent(new Event('load'));}catch(e){}},0);return;}return idesc.set.call(this,v);}});}}function hookInsert(orig){return function(n){try{if(n&&n.tagName==='SCRIPT'&&n.src&&isBait(n.src)){n.removeAttribute('src');var r=orig.apply(this,arguments);setTimeout(function(){try{if(typeof n.onload==='function')n.onload(new Event('load'));n.dispatchEvent(new Event('load'));}catch(e){}},0);return r;}}catch(e){}return orig.apply(this,arguments);};}if(typeof Node==='function'){Node.prototype.appendChild=hookInsert(Node.prototype.appendChild);Node.prototype.insertBefore=hookInsert(Node.prototype.insertBefore);}var _srMap=new WeakMap();if(typeof Element==='function'&&Element.prototype&&typeof Element.prototype.attachShadow==='function'){var _as=Element.prototype.attachShadow;Element.prototype.attachShadow=function(init){var sr=_as.call(this,init);try{if(!(this.getAttribute&&this.getAttribute('data-ihateads'))){_srMap.set(this,sr);}}catch(e){}return sr;};}var tm=0;var safeTxtRe=/\b(terms\s+and\s+conditions|terms\s+of\s+service|terms\s+of\s+use|user\s+agreement|create\s+account|sign\s+in|log\s+in|sign\s+up|verify\s+you\s+are\s+human|captcha|cloudflare)\b/i;var protectSel='article,main,video,input,textarea,select,[contenteditable="true"],form[role="search"],[role="search"],[role="combobox"],iframe[src*="challenges.cloudflare.com"],iframe[src*="hcaptcha"],iframe[src*="recaptcha"],.cf-turnstile,.g-recaptcha,.h-captcha';function isGoogleSearch(){try{var lh=(location&&location.hostname)?location.hostname.toLowerCase():'';var lp=(location&&location.pathname)?location.pathname:'';return/(^|\.)google\.[a-z.]+$/i.test(lh)&&(lp==='/'||lp.indexOf('/search')===0);}catch(e){return false;}}function isShell(el){if(el.getAttribute&&el.getAttribute('data-ihateads'))return true;var tn=(el.tagName||'').toUpperCase(),id=(el.id||'').toLowerCase();return tn==='HTML'||tn==='BODY'||tn==='MAIN'||tn==='FORM'||tn==='INPUT'||tn==='TEXTAREA'||tn==='SELECT'||tn==='SHREDDIT-APP'||id==='screen-root'||id==='root'||id==='__next'||(el.matches&&el.matches(protectSel))||!!(el.querySelector&&el.querySelector(protectSel));}function txtOf(el){var sr=el.shadowRoot||_srMap.get(el);return((sr?sr.textContent:el.innerText)||'').slice(0,1200);}function hideWall(el,sr){try{if(el._ihaHid&&el.style&&el.style.display==='none')return;el._ihaHid=true;if(el.style){el.style.setProperty('display','none','important');el.style.setProperty('visibility','hidden','important');el.style.setProperty('opacity','0','important');el.style.setProperty('pointer-events','none','important');el.style.setProperty('width','0','important');el.style.setProperty('height','0','important');}if(sr&&!sr._ihaCss){sr._ihaCss=true;var st=document.createElement('style');st.textContent=':host,*{display:none!important;visibility:hidden!important;pointer-events:none!important;opacity:0!important;}';sr.appendChild(st);}}catch(e){}}function unblurAndUnlock(){try{if(document.documentElement){if(document.documentElement.style.overflow)document.documentElement.style.removeProperty('overflow');if(document.documentElement.style.position)document.documentElement.style.removeProperty('position');}if(document.body){if(document.body.style.overflow)document.body.style.removeProperty('overflow');if(document.body.style.position)document.body.style.removeProperty('position');var bc=document.body.children;for(var j=0;j<bc.length;j++){if(bc[j].style&&bc[j].style.filter!=='none'&&getComputedStyle(bc[j]).filter!=='none')bc[j].style.setProperty('filter','none','important');}}}catch(e){}}function sweep(){tm=0;try{if(isGoogleSearch())return;var els=Array.prototype.slice.call(document.querySelectorAll('div,section,aside,dialog,[role="dialog"],[role="alertdialog"]'));if(document.documentElement){var dc=document.documentElement.children;for(var d=0;d<dc.length;d++){if(els.indexOf(dc[d])===-1)els.push(dc[d]);}}if(document.body){var bc=document.body.children;for(var k=0;k<bc.length;k++){if(els.indexOf(bc[k])===-1)els.push(bc[k]);}}var vw=window.innerWidth||0,vh=window.innerHeight||0;for(var i=0;i<els.length;i++){var el=els[i];if(isShell(el))continue;var sr=el.shadowRoot||_srMap.get(el);if(sr){var stxt=txtOf(el);if(!safeTxtRe.test(stxt)&&re.test(stxt)){hideWall(el,sr);unblurAndUnlock();continue;}}var st=getComputedStyle(el),pos=st.position;if((pos==='fixed'||pos==='sticky'||pos==='absolute')&&el.offsetWidth>=vw*0.5&&el.offsetHeight>=vh*0.3){var t=txtOf(el);if(!safeTxtRe.test(t)&&re.test(t)){hideWall(el,sr);unblurAndUnlock();continue;}}}}catch(e){}}function sched(){if(!tm)tm=setTimeout(sweep,200)}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',sched,{once:true})}else{sched()}new MutationObserver(sched).observe(document.documentElement||document,{childList:true,subtree:true});}catch(e){}})();</script>"#;
 
 const BAIT_CSS_TOKENS: &[&str] = &[
     "adsbox",
@@ -4833,7 +4876,7 @@ pub fn build_blocked_response(target: &str, accept: Option<&str>, anti_adblock: 
             || acc.contains("ecmascript")
         {
             let mut out = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nX-Blocked-By: IHateAds\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                 JS_BAIT_STUB.len()
             )
             .into_bytes();
@@ -4843,7 +4886,7 @@ pub fn build_blocked_response(target: &str, accept: Option<&str>, anti_adblock: 
 
         if path.ends_with(".css") || acc.contains("text/css") {
             let mut out = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/css; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nX-Blocked-By: IHateAds\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/css; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                 CSS_BAIT_STUB.len()
             )
             .into_bytes();
@@ -4860,7 +4903,7 @@ pub fn build_blocked_response(target: &str, accept: Option<&str>, anti_adblock: 
         let is_img_accept = acc.starts_with("image/") && !acc.contains("text/html");
         if is_img_ext || is_img_accept {
             let mut out = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nX-Blocked-By: IHateAds\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                 TRANSPARENT_GIF_1X1.len()
             )
             .into_bytes();
@@ -4869,14 +4912,35 @@ pub fn build_blocked_response(target: &str, accept: Option<&str>, anti_adblock: 
         }
     }
 
-    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\nX-Blocked-By: IHateAds\r\n\r\n"
-        .to_vec()
+    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+}
+
+/// A stub block response made reusable on a kept-alive connection: `Connection: keep-alive`
+/// instead of `close`, and no body for a HEAD request (its headers still give the length).
+fn keep_alive_stub(mut resp: Vec<u8>, is_head: bool) -> Vec<u8> {
+    const CLOSE: &[u8] = b"\r\nConnection: close\r\n";
+    const KEEP: &[u8] = b"\r\nConnection: keep-alive\r\n";
+    let Some(end) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return resp;
+    };
+    if is_head {
+        resp.truncate(end + 4);
+    }
+    let head = &resp[..end + 2];
+    let Some(i) = head.windows(CLOSE.len()).position(|w| w == CLOSE) else {
+        return resp;
+    };
+    let mut out = Vec::with_capacity(resp.len() + KEEP.len() - CLOSE.len());
+    out.extend_from_slice(&resp[..i]);
+    out.extend_from_slice(KEEP);
+    out.extend_from_slice(&resp[i + CLOSE.len()..]);
+    out
 }
 
 /// Response for a request a web filter rule redirects to a stand-in resource (`$redirect`).
 pub fn build_redirect_response(r: &crate::webfilter::Redirect) -> Vec<u8> {
     let mut out = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nX-Blocked-By: IHateAds\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         r.mime,
         r.body.len()
     )
@@ -5035,6 +5099,8 @@ struct WebPage {
     url: String,
     /// Scriptlets may run on it (not a sign-in page, the CSP allows our scripts).
     scripts: bool,
+    page_filters: bool,
+    focus: u8,
 }
 
 /// Strips known tracking query parameters from an HTTP request target (`path?query#frag` or full URL)
@@ -5165,24 +5231,6 @@ fn userscript_domain_matches(domain: &str, pattern: &str) -> bool {
         return true;
     }
     domain.ends_with(&format!(".{}", pat))
-}
-
-fn escape_userscript_code(code: &str) -> String {
-    // Prevent `</script>` inside user JS from closing the outer `<script>` tag.
-    let mut out = String::with_capacity(code.len());
-    let bytes = code.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 8 <= bytes.len() && bytes[i..i + 8].eq_ignore_ascii_case(b"</script") {
-            out.push_str("<\\/script");
-            i += 8;
-        } else {
-            let ch = code[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
 }
 
 /// Which kind of inline element a CSP check is about.
@@ -6027,7 +6075,7 @@ pub fn parse_and_validate_picker_body(body: &[u8], host: &str) -> Result<String,
 
 /// Injects `<style data-ihateads="1">...</style>` before `</head>` (case-insensitive),
 /// falling back to before `<body` or `</html>`. Leaves non-HTML fragments untouched.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn inject_cosmetic_css(html: &[u8], css: &str) -> Vec<u8> {
     inject_html_payload(
         html,
@@ -6439,13 +6487,14 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
     // Web filters: their stylesheet joins the page's `<style>`; their scriptlets go first.
     let mut web_payload = web
         .as_ref()
+        .filter(|w| w.page_filters)
         .map(|w| {
             filter
                 .web()
                 .page_payload(&w.url, &body, w.scripts, web_styles)
         })
         .unwrap_or_default();
-    let debug_pages = crate::debuglog::pages_on() && web.is_some();
+    let debug_pages = crate::debuglog::pages_on() && web.as_ref().is_some_and(|w| w.page_filters);
     if debug_pages {
         let calls = web_payload
             .script
@@ -6489,6 +6538,15 @@ fn run_html_pipeline(inp: HtmlPipelineInput) -> HtmlPipelineOutput {
             csp_nonce.as_deref(),
         ),
         None => out,
+    };
+    let out = if let Some(page) = web.as_ref().filter(|w| w.focus != 0) {
+        inject_head_scriptlet_checked(
+            &out,
+            &site_controls::script(page.focus),
+            csp_nonce.as_deref(),
+        )
+    } else {
+        out
     };
     // Debug page log: the reporter counts what the stylesheet hid once the page settles.
     let out = if debug_pages && web.as_ref().map(|w| w.scripts).unwrap_or(false) {
@@ -6673,7 +6731,7 @@ pub fn is_frame_document_request(sec_fetch_dest: Option<&str>) -> bool {
 /// Response for a blocked frame document: an empty page that asks the parent to collapse it.
 pub fn build_blocked_frame_response() -> Vec<u8> {
     let mut out = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nX-Blocked-By: IHateAds\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         BLOCKED_FRAME_HTML.len()
     )
     .into_bytes();
@@ -6713,6 +6771,7 @@ fn inject_head_scriptlet_checked(html: &[u8], scriptlet: &str, csp_nonce: Option
     out
 }
 
+#[cfg(test)]
 pub fn inject_html_payload(
     html: &[u8],
     css: Option<&str>,
@@ -6899,7 +6958,6 @@ fn inject_html_payload_checked(
                     bundle.push_str("\"></script>");
                     continue;
                 }
-                let safe_code = escape_userscript_code(&us.code);
                 bundle.push_str("<script ");
                 if let Some(n) = csp_nonce {
                     if !n.is_empty() {
@@ -6911,7 +6969,7 @@ fn inject_html_payload_checked(
                 bundle.push_str("data-ihateads=\"userscript\" data-id=\"");
                 bundle.push_str(&safe_id);
                 bundle.push_str("\">(function(){try{");
-                bundle.push_str(&safe_code);
+                crate::webfilter::push_escaped_inline_script(bundle, &us.code);
                 bundle.push_str("}catch(e){}})();</script>");
             }
             if let Some(picker) = element_picker.and_then(element_picker_scriptlet) {
@@ -7291,7 +7349,7 @@ mod tests {
                 "GET /x.js HTTP/1.1\r\nHost: pay.scam-a.example\r\nSec-Fetch-Dest: {}\r\nAccept: text/html\r\n\r\n", dest)).await;
             assert!(!r.contains("name=\"token\""), "{}: {}", dest, r);
             assert!(
-                r.contains("X-Blocked-By: IHateAds") || r.starts_with("HTTP/1.1 204"),
+                r.starts_with("HTTP/1.1 2") && !r.contains("frame-ancestors"),
                 "{}: {}",
                 dest,
                 r
@@ -7794,7 +7852,7 @@ mod tests {
         let css_str = String::from_utf8(css_resp).unwrap();
         assert!(css_str.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(css_str.contains("Content-Type: text/css; charset=utf-8\r\n"));
-        assert!(css_str.ends_with("/* ihateads */"));
+        assert!(css_str.ends_with("\r\n\r\n") && css_str.contains("Content-Length: 0\r\n"));
 
         // 1x1 transparent GIF bait stub (43 bytes)
         let img_resp = build_blocked_response("/pixel/track.png?id=1", None, true);
@@ -8508,7 +8566,7 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(resp.contains("Content-Type: text/html"));
         assert!(resp.contains("Cache-Control: no-store"));
-        assert!(resp.contains("X-Blocked-By: IHateAds"));
+        assert!(!resp.contains("X-Blocked-By"));
         assert!(resp
             .contains("Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'"));
         let (head, body) = resp.split_once("\r\n\r\n").unwrap();
@@ -8906,6 +8964,13 @@ mod tests {
         assert!(is_direct_passthrough_sni("checkout.stripe.com", &custom));
         assert!(is_direct_passthrough_sni("WWW.HBL.COM.", &custom));
         assert!(is_direct_passthrough_sni("login.gov.uk", &custom));
+        assert!(is_direct_passthrough_sni("api.gcash.com", &custom));
+        assert!(is_direct_passthrough_sni("mgs-gw.paas.mynt.xyz", &custom));
+        assert!(is_direct_passthrough_sni(
+            "iclientgw-sea.alipay.com",
+            &custom
+        ));
+        assert!(!is_direct_passthrough_sni("notgcash.com", &custom));
 
         // Custom user skip domains
         assert!(is_direct_passthrough_sni("mybank.example", &custom));
@@ -9085,7 +9150,10 @@ mod tests {
             .unwrap();
         assert!(stub.starts_with("HTTP/1.1 200 OK"));
         assert!(stub.contains("application/javascript"));
-        assert!(stub.contains("/* ihateads */"));
+        assert!(stub.contains("window.canRunAds=true"));
+        assert!(!stub.to_ascii_lowercase().contains("ihateads"));
+        // The page-side fakes of the anti-adblock scriptlet carry no name either.
+        assert!(!ANTI_ADBLOCK_SCRIPTLET.contains("/* ihateads */"));
     }
 
     #[test]
@@ -9903,5 +9971,54 @@ mod stream_flush_tests {
         drop(up);
         task.await.unwrap().unwrap();
         assert_eq!(probe.0.lock().unwrap().0.len(), 100_000);
+    }
+}
+
+#[cfg(test)]
+mod keep_alive_stub_tests {
+    use super::*;
+
+    fn split(resp: &[u8]) -> (String, Vec<u8>) {
+        let end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        (
+            String::from_utf8(resp[..end].to_vec()).unwrap(),
+            resp[end..].to_vec(),
+        )
+    }
+
+    fn content_length(head: &str) -> usize {
+        head.lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn every_stub_keeps_the_connection_with_an_exact_length() {
+        let stubs = [
+            build_blocked_response("/ad.js", None, true),
+            build_blocked_response("/ad.css", None, true),
+            build_blocked_response("/ad.gif", None, true),
+            build_blocked_response("/ad", None, false),
+            build_blocked_frame_response(),
+        ];
+        for stub in stubs {
+            let (head, body) = split(&keep_alive_stub(stub, false));
+            assert!(head.contains("\r\nConnection: keep-alive\r\n"), "{}", head);
+            assert!(!head.contains("Connection: close"), "{}", head);
+            assert_eq!(content_length(&head), body.len(), "{}", head);
+        }
+    }
+
+    #[test]
+    fn head_request_stub_has_no_body() {
+        let stub = build_blocked_response("/ad.js", None, true);
+        let (_, full_body) = split(&stub);
+        let (head, body) = split(&keep_alive_stub(stub, true));
+        assert!(body.is_empty());
+        assert_eq!(content_length(&head), full_body.len());
+        assert!(head.contains("Connection: keep-alive"));
     }
 }

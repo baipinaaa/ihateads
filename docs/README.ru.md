@@ -19,7 +19,7 @@ Root-модуль для KernelSU, Magisk и APatch: фильтрация DNS и
 [![MIT License](https://img.shields.io/badge/license-MIT-8250df?style=flat)](../LICENSE)
 [![Total downloads](https://img.shields.io/github/downloads/baipinaaa/ihateads/total?style=flat&color=0e7490&label=downloads)](https://github.com/baipinaaa/ihateads/releases)
 
-[Установка](#install) · [Возможности](#features) · [Сравнение](#compare) · [FAQ](#faq)
+[Установка](#install) · [Возможности](#features) · [Сравнение](#compare) · [FAQ](#faq) · [Решение проблем](#troubleshooting) · [Удаление](#uninstall)
 
 </div>
 
@@ -32,6 +32,22 @@ Root-модуль для KernelSU, Magisk и APatch: фильтрация DNS и
 3. Готово. Защита включается примерно через 2 секунды, **без перезагрузки**.
 
 **Как открыть WebUI:** в KernelSU или APatch нажмите **WebUI** рядом с IHateAds. В Magisk используйте KsuWebUI или MMRL.
+
+<a name="verify"></a>
+<details>
+<summary><b>Проверка загрузки (необязательно)</b></summary>
+
+В каждом релизе есть `SHA256SUMS.txt` и его подпись Ed25519 `SHA256SUMS.txt.sig`. Положите оба файла рядом с ZIP и выполните:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3PT21foeARpvIgxNYB/1s+NymufED7kKouBKeg4bv8U=\n-----END PUBLIC KEY-----\n' > ihateads.pub
+openssl pkeyutl -verify -pubin -inkey ihateads.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+```
+
+Вы увидите `ihateads-v…-universal.zip: OK` и `Signature Verified Successfully` (нужен OpenSSL 3.0 или новее). Встроенный механизм обновления делает ту же проверку перед установкой обновления.
+
+</details>
 
 ## <a name="features"></a>Возможности
 
@@ -148,9 +164,18 @@ IHateAds умеет все восемь пунктов, бесплатно по�
 
 Четыре разных дизайна, а не просто другие акцентные цвета, переключаются одним касанием в **Settings → Appearance**. Подходит для AMOLED, **16 языков** с полной поддержкой RTL.
 
+<div align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/home-dark.webp"><img src="../.github/assets/screens/home-light.webp" width="24%" alt="Главная: статус защиты, доля заблокированных запросов и последние 24 часа"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/filters-dark.webp"><img src="../.github/assets/screens/filters-light.webp" width="24%" alt="Списки фильтров: DNS-списки с числом правил и временем обновления"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/logs-dark.webp"><img src="../.github/assets/screens/logs-light.webp" width="24%" alt="Журнал DNS в реальном времени: каждый запрос с приложением, заблокирован или разрешён, Разрешить или Заблокировать одним касанием"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/settings-dark.webp"><img src="../.github/assets/screens/settings-light.webp" width="24%" alt="Настройки: DNS-сервер, фильтрация HTTPS, сертификаты и конфиденциальность"></picture>
+</div>
+
+<div align="center"><sub>Главная · Списки фильтров · Журнал запросов в реальном времени · Настройки в теме Swiss OLED (светлая или тёмная, как ваша тема GitHub). Пример данных.</sub></div>
+
 <div align="center"><img src="../.github/assets/design/themes.svg" width="640" alt="Четыре темы WebUI в виде цветовых образцов: Spatial Glass, Swiss OLED, Material Expressive и Aurora Alive."></div>
 
-<sub>Образцы используют собственные цвета каждой темы из WebUI. Вкладки: <b>Dashboard</b> · <b>Filters</b> · <b>HTTPS</b> · <b>Logs</b> · <b>Settings</b></sub>
+<sub>Образцы используют собственные цвета каждой темы из WebUI. Вкладки: <b>Главная</b> · <b>Фильтры</b> · <b>Приложения</b> · <b>Журналы</b> · <b>Настройки</b></sub>
 
 <details>
 <summary><b>4 темы и 16 языков</b></summary>
@@ -264,14 +289,29 @@ cd module && zip -r -9 ../ihateads-universal.zip .
 
 </details>
 
-<details>
-<summary><b>Что-то не работает. Что попробовать?</b></summary>
+## <a name="troubleshooting"></a>Решение проблем
 
-1. Откройте WebUI и проверьте, что защита в положении **On**.
-2. Нажмите кнопку **Action** модуля, чтобы обновить списки фильтров.
-3. Не помогло? Переведите защиту в **Off** (интернет продолжит работать) и [создайте issue](https://github.com/baipinaaa/ihateads/issues), указав модель телефона, версию Android и root-менеджер.
+- **Сайт или приложение работает неправильно.** В разделе **Журналы** найдите заблокированную запись и нажмите **Разрешить**. Если не работает один сайт в фильтруемом браузере, добавьте его в **Настройки → Защита → Фильтрация HTTPS и исключения → Исключённые домены**. Если приложение перестало работать после включения для него фильтрации HTTPS, отключите его в **Приложения → HTTPS** и нажмите **Сохранить приложения**; чтобы приложение совсем не фильтровалось, добавьте его в **Приложения → Обход / VPN**.
+- **Реклама всё ещё видна.** Проверьте, что защита включена (**Главная**), и нажмите кнопку **Action** модуля, чтобы обновить списки фильтров. Если в Android для частного DNS указано имя хоста, выберите **Отключено** или **Автоматически**.
+- **Нет кнопки WebUI в Magisk.** Нажмите кнопку **Action** модуля: она обновляет списки и открывает WebUI в браузере. KsuWebUI и MMRL тоже подходят. Если WebUI пишет, что она заблокирована, откройте её заново из root-менеджера.
+- **Только DNS-блокировка.** Отключите **Настройки → Защита → Фильтрация HTTPS и исключения → Установить корневой CA в систему**: сертификат не устанавливается, фильтрация HTTPS приостанавливается (см. [FAQ](#faq)).
+- **Журналы.** IHateAds не пишет файл журнала; журналы хранятся только в RAM. **Журналы** показывает каждый запрос с приложением. При проблеме со страницей **Настройки → Расширенные настройки → Отладка** записывает фильтруемые запросы (**Сохранить HAR-файл** сохраняет файл в Download) и журнал по страницам.
+- **Сообщить о проблеме.** [Создайте отчёт об ошибке](https://github.com/baipinaaa/ihateads/issues/new/choose), указав телефон, версию Android, root-менеджер и версию IHateAds. Поможет HAR-файл или снимок экрана **Журналы**; сначала уберите всё личное. Если отключить защиту, интернет пока продолжит работать.
 
-</details>
+## <a name="uninstall"></a>Удаление
+
+Удалите IHateAds в root-менеджере (**Модули**). Очистка выполняется, когда менеджер удаляет модуль, у большинства менеджеров — при следующей перезагрузке.
+
+**Удаляется:**
+- правила перенаправления и брандмауэра (iptables / ip6tables), интерфейс WireGuard и его маршруты;
+- IHateAds Root CA и CA-сертификаты, добавленные через IHateAds, из системного и пользовательского хранилищ (другие CA-сертификаты остаются); Certificate Transparency возвращается к значению по умолчанию;
+- папка данных `/data/adb/ihateads/` (настройки, загруженные списки, статистика).
+
+**Остаётся:**
+- одна резервная копия, `/data/adb/ihateads-backup-<дата>.tar.gz` (только для root): настройки и свои правила, профили WireGuard (с ключами), пользовательские скрипты, ваши CA-сертификаты и IHateAds Root CA. При повторной установке IHateAds она восстанавливается при первом запуске. Хранится только самая новая копия; копия старше 30 дней удаляется, а не восстанавливается.
+- если эту копию записать не удалось, настройки остаются в `/data/adb/ihateads/` (удаляются только списки и рабочие файлы).
+
+Чтобы удалить всё, удалите и резервную копию: `su -c 'rm -f /data/adb/ihateads-backup-*.tar.gz'`.
 
 <a name="-if-ihateads-made-your-android-cleaner-and-faster-give-it-a-star"></a>
 <div align="center"><sub>Сделано на Rust · <a href="../LICENSE">MIT</a> · <a href="../CHANGELOG.md">Changelog</a> · <a href="https://github.com/baipinaaa/ihateads/issues">Сообщить о проблеме</a><br>Если IHateAds сделал ваш телефон чище, ⭐ поможет другим найти его.</sub></div>

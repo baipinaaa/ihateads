@@ -2,13 +2,15 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-QQECMGKPC7sV/We1G0tUSvKZXBgSQkbN/8VTUabZhds=' 'sha256-/GlTrm0UpWmpQL61YORNwbNlE21yHMQBCLY3HZ4loTU='; style-src 'self' 'unsafe-inline'; img-src 'self' data: http://127.0.0.1:15380; connect-src 'self' http://127.0.0.1:15380 blob: data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-0QVfKVdMZVgOcNgv+qBsqFIluclbTEaLi7Kp08THhr0=' 'sha256-/GlTrm0UpWmpQL61YORNwbNlE21yHMQBCLY3HZ4loTU='; style-src 'self' 'unsafe-inline'; img-src 'self' data: http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* blob: data:; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#090f17">
+  <meta name="theme-color" content="#000000">
   <meta name="referrer" content="no-referrer">
   <title>IHateAds</title>
-  <script>(function(){var h=document.documentElement,t='spatial',m='dark';try{t=localStorage.getItem('ihateads_ui_theme')||'spatial';if(!/^(spatial|editorial|material|aurora)$/.test(t))t='spatial';var p=localStorage.getItem('ihateads_swiss_mode');m=(p==='light'||p==='dark')?p:(window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');}catch(e){}h.setAttribute('data-ui-theme',t);h.setAttribute('data-swiss-mode',m);if(t==='editorial'){var c=document.querySelector('meta[name="theme-color"]');if(c)c.setAttribute('content',m==='light'?'#f3f3f0':'#000000');}})();</script>
-  <link rel="stylesheet" href="style.css?v=1165">
+  <script>(function(){var h=document.documentElement,t='editorial',m='dark';try{t=localStorage.getItem('ihateads_ui_theme')||'editorial';if(!/^(spatial|editorial|material|aurora)$/.test(t))t='editorial';var p=localStorage.getItem('ihateads_swiss_mode');m=(p==='light'||p==='dark')?p:(window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');}catch(e){}h.setAttribute('data-ui-theme',t);h.setAttribute('data-swiss-mode',m);var c=document.querySelector('meta[name="theme-color"]');if(c)c.setAttribute('content',t==='editorial'?(m==='light'?'#f3f3f0':'#000000'):'#090f17');})();</script>
+  <link rel="stylesheet" href="style.css?v=1178">
+  <link rel="stylesheet" href="site-controls.css?v=1">
+  <link rel="stylesheet" href="network-tools.css?v=1">
   <link rel="stylesheet" href="i18n.css?v=9">
 </head>
 <body class="state-on on-dashboard">
@@ -77,7 +79,7 @@
         </div>
 
         <div class="swiss-rate">
-          <span data-i18n>Blocked</span>
+          <span class="rate-label"><span data-i18n>Blocked</span><small id="hero-since"></small></span>
           <span class="rate-track" aria-hidden="true"><i id="rate-fill"></i></span>
           <strong id="hero-rate">—</strong>
         </div>
@@ -109,7 +111,7 @@
 
           <button type="button" class="orbit-chip orbit-br" data-swiss-popup="filter-lists" data-jump-tab="filters">
             <span class="orbit-ico ico-green"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.97-3.05 9.18-7 10.93C8.05 20.18 5 15.97 5 11V6l7-3z"/><path d="M9.5 12l1.8 1.8 3.7-3.8"/></svg></span>
-            <span id="orbit-rules-count">0</span>
+            <span id="orbit-rules-count">—</span>
           </button>
         </div>
       </div>
@@ -308,6 +310,13 @@
           </span>
         </button>
 
+        <button type="button" class="cat-row" data-open-sheet="sites" data-sheet-title="Website controls" data-i18n-sheet-title>
+          <span class="cat-row-left">
+            <span class="cat-ico ico-green"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM3 9h18M8 9v11"/></svg></span>
+            <span class="cat-row-text"><strong data-i18n>Website controls</strong><span class="muted" data-i18n>Browser Shields &amp; Picker</span></span>
+          </span>
+          <span class="cat-row-right"><svg class="cat-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></span>
+        </button>
         <button type="button" class="cat-row" data-open-sheet="userscripts" data-sheet-title="Site Scripts (UserScripts)" data-i18n-sheet-title>
           <span class="cat-row-left">
             <span class="cat-ico ico-purple"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>
@@ -359,27 +368,6 @@
 
       <div id="apps-pane-mitm">
         <div class="card">
-          <div class="row-between">
-            <div class="card-title-block">
-              <div class="card-title">
-                <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1s3.1 1.39 3.1 3.1v2z"/></svg>
-                <h2 data-i18n>HTTPS Filtering (MITM)</h2>
-              </div>
-              <p class="muted" data-i18n>Inspect URL paths &amp; inject cosmetic CSS inside HTTPS traffic for selected apps.</p>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="https-toggle" role="switch" aria-label="Toggle HTTPS MITM" data-i18n-aria>
-              <span class="slider"></span>
-            </label>
-          </div>
-          <div class="ca-status-row">
-            <span class="muted" data-i18n>System Root CA Trust</span>
-            <span id="ca-badge" class="pill pill-warn" data-i18n>Unknown</span>
-          </div>
-          <p id="ca-trust-hint" class="ca-trust-hint hidden" data-i18n>DNS-only mode: no certificate is installed and Certificate Transparency is left unchanged. HTTPS filtering is paused until you turn on Install Root CA in System.</p>
-        </div>
-
-        <div class="card">
           <div class="card-head">
             <div class="card-title">
               <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h4V4H4v4zm6 12h4v-4h-4v4zm-6 0h4v-4H4v4zm0-6h4v-4H4v4zm6 0h4v-4h-4v4zm6-10v4h4V4h-4zm-6 4h4V4h-4v4zm6 6h4v-4h-4v4zm0 6h4v-4h-4v4z"/></svg>
@@ -390,7 +378,7 @@
           <div class="toolbar">
             <div class="search-wrap">
               <svg class="ico search-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0016 9.5 6.5 6.5 0 109.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
-              <input type="search" id="app-search" placeholder="Search package or UID…" data-i18n-placeholder aria-label="Search package or UID…" data-i18n-aria>
+              <input type="search" id="app-search" placeholder="Search package or UID…" data-i18n-placeholder aria-label="Search apps by name or package…" data-i18n-aria>
             </div>
             <div class="chips">
               <button type="button" class="chip active" data-app-filter="all"><span data-i18n>All</span> (<span id="total-app-count">0</span>)</button>
@@ -487,6 +475,7 @@
               <button type="button" class="chip active" data-excl-filter="all"><span data-i18n>All</span> (<span id="excl-total-count">0</span>)</button>
               <button type="button" class="chip" data-excl-filter="excluded"><span data-i18n>Bypass</span> (<span id="excluded-app-count">0</span>)</button>
               <button type="button" class="chip" data-excl-filter="gaming"><span data-i18n>Gaming</span> (<span id="gaming-app-count">0</span>)</button>
+              <button type="button" class="chip" data-excl-filter="dns">DNS (<span id="dns-direct-count">0</span>)</button>
               <button type="button" id="chip-vpn-include-filter" class="chip hidden" data-excl-filter="vpn"><span data-i18n>VPN</span> (<span id="vpn-include-count">0</span>)</button>
               <button type="button" id="chip-novpn-filter" class="chip hidden" data-excl-filter="novpn"><span data-i18n>No VPN</span> (<span id="novpn-count">0</span>)</button>
             </div>
@@ -719,6 +708,13 @@
           </span>
         </button>
 
+        <button type="button" class="cat-row" data-open-sheet="network-tools" data-sheet-title="Data usage" data-i18n-sheet-title>
+          <span class="cat-row-left">
+            <span class="cat-ico ico-green"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20v-6m5 6V7m5 13V4m5 16v-9"/></svg></span>
+            <span class="cat-row-text"><strong data-i18n>Data usage</strong><span class="muted" data-i18n>Hotspot</span></span>
+          </span>
+          <span class="cat-row-right"><svg class="cat-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></span>
+        </button>
         <button type="button" class="cat-row" data-open-sheet="tuning" data-sheet-title="5G &amp; Network Tuning" data-i18n-sheet-title>
           <span class="cat-row-left">
             <span class="cat-ico ico-blue"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
@@ -885,6 +881,8 @@
       </div>
       <div id="category-sheet-body" class="sheet-body">
         <!-- Sheet: one domain across apps (issue #15) -->
+        <div class="sheet-panel" data-sheet-panel="sites"><div id="view-sites"></div></div>
+        <div class="sheet-panel" data-sheet-panel="network-tools"><div id="view-network-tools"></div></div>
         <div id="sheet-domain-log" class="sheet-panel" data-sheet-panel="domain-log">
           <div id="domain-log-body"></div>
         </div>
@@ -896,6 +894,10 @@
               <svg class="ico spin-target" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
               <span id="update-lists-label" data-i18n>Update Lists</span>
             </button>
+          </div>
+          <div id="filter-progress" class="list-sched-progress hidden" role="status" aria-live="polite">
+            <div class="row-between"><span id="filter-progress-text"></span><strong id="filter-progress-pct"></strong></div>
+            <div class="list-sched-bar"><span id="filter-progress-fill"></span></div>
           </div>
           <!-- Issue #26: the schedule lives in Settings -> Filter updates; this line only shows the next run. -->
           <div id="list-sched-mini" class="row-between list-sched-mini">
@@ -1671,7 +1673,7 @@
         <div id="sheet-appearance" class="sheet-panel" data-sheet-panel="appearance">
           <div class="sub-label" data-i18n>Theme</div>
           <div id="ui-theme-grid" class="theme-grid" role="radiogroup" aria-label="UI Theme" data-i18n-aria>
-            <button type="button" class="theme-card active" data-ui-theme-pick="spatial" role="radio" aria-checked="true">
+            <button type="button" class="theme-card" data-ui-theme-pick="spatial" role="radio" aria-checked="false">
               <span class="theme-preview tp-spatial" aria-hidden="true">
                 <span class="tp-bar"></span>
                 <span class="tp-row"><span class="tp-box"></span><span class="tp-box"></span></span>
@@ -1682,7 +1684,7 @@
                 <span class="muted">Liquid Glass</span>
               </span>
             </button>
-            <button type="button" class="theme-card" data-ui-theme-pick="editorial" role="radio" aria-checked="false">
+            <button type="button" class="theme-card active" data-ui-theme-pick="editorial" role="radio" aria-checked="true">
               <span class="theme-preview tp-editorial" aria-hidden="true">
                 <span class="tp-bar"></span>
                 <span class="tp-row"><span class="tp-box"></span><span class="tp-box"></span></span>
@@ -2103,12 +2105,45 @@
 
         <!-- Sheet: Certificates (v1.0.127) -->
         <div id="sheet-certs" class="sheet-panel" data-sheet-panel="certs">
-          <div class="sheet-subcard cert-warn" role="note">
-            <svg class="cert-warn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l8 4v6c0 5-3.5 9-8 10-4.5-1-8-5-8-10V6l8-4z"/><path d="M12 8v5"/><path d="M12 16.5h.01"/></svg>
-            <div class="cert-warn-text">
-              <strong data-i18n>Only add certificates you trust</strong>
-              <p class="muted small" data-i18n>A trusted CA can read the HTTPS traffic it is used for, in every app. Add only certificates you created yourself or got from a source you trust.</p>
+          <div class="sheet-subcard list-sched-card cert-own">
+            <h3 data-i18n>IHateAds certificate</h3>
+            <div class="meta-card">
+              <div class="row-between"><span class="muted" data-i18n>Name</span><span id="certs-root-name" class="list-sched-val">—</span></div>
+              <div class="row-between"><span class="muted" data-i18n>System store</span><span id="certs-root-system" class="cert-chip">—</span></div>
+              <div class="row-between"><span class="muted" data-i18n>Android Settings (User)</span><span id="certs-root-user" class="cert-chip">—</span></div>
             </div>
+            <div class="dual-actions">
+              <button type="button" id="btn-cert-export-user" class="btn btn-subtle btn-sm" data-i18n>Export .crt</button>
+              <button type="button" id="btn-cert-export-system" class="btn btn-subtle btn-sm" data-i18n>Export system file</button>
+            </div>
+            <div id="cert-user-steps" class="cert-steps hidden">
+              <span class="subrow-title" data-i18n>Install it in Android Settings</span>
+              <ol class="cert-steps-list">
+                <li data-i18n>Tap Export .crt to save the file.</li>
+                <li data-i18n>Tap Open Android Settings, then Encryption &amp; credentials → Install a certificate → CA certificate, and pick ihateads-user-ca.crt.</li>
+                <li data-i18n>Come back here. The status updates by itself.</li>
+              </ol>
+              <div class="dual-actions">
+                <button type="button" id="btn-cert-open-settings" class="btn btn-primary btn-sm" data-i18n>Open Android Settings</button>
+                <button type="button" id="btn-cert-recheck" class="btn btn-subtle btn-sm" data-i18n>Check again</button>
+              </div>
+            </div>
+            <p class="muted small" data-i18n>System file: the &lt;hash&gt;.0 file the module places in the system store.</p>
+          </div>
+
+          <div class="sheet-subcard list-sched-card">
+            <div class="row-between list-sched-row">
+              <div class="card-title-block">
+                <span class="subrow-title" data-i18n>Certificates in Android Settings</span>
+                <p class="muted small" data-i18n>Trust them in every app, not only in apps that allow user certificates.</p>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="certs-user-toggle" role="switch" aria-label="Trust user certificates" data-i18n-aria>
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div id="certs-user-list" class="cert-list"></div>
+            <p id="certs-user-empty" class="muted small cert-empty" data-i18n>No certificates installed in Android Settings.</p>
           </div>
 
           <div class="sheet-subcard list-sched-card">
@@ -2116,6 +2151,7 @@
               <h3 data-i18n>Your certificates</h3>
               <span id="certs-custom-count" class="muted small" dir="ltr"></span>
             </div>
+            <p class="muted small cert-warn-note" data-i18n>Only add certificates you trust: a trusted CA can read the HTTPS traffic it is used for, in every app.</p>
             <div id="certs-custom-list" class="cert-list"></div>
             <p id="certs-custom-empty" class="muted small cert-empty" data-i18n>No certificates added yet.</p>
             <button type="button" id="btn-cert-add" class="btn btn-primary btn-block btn-sm">
@@ -2148,24 +2184,8 @@
           </div>
 
           <div class="sheet-subcard list-sched-card">
-            <div class="row-between list-sched-row">
-              <div class="card-title-block">
-                <span class="subrow-title" data-i18n>Trust user certificates</span>
-                <p class="muted small" data-i18n>Also trust, in every app, the CA certificates installed in Android Settings (Security → Encryption &amp; credentials).</p>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="certs-user-toggle" role="switch" aria-label="Trust user certificates" data-i18n-aria>
-                <span class="slider"></span>
-              </label>
-            </div>
-            <div id="certs-user-list" class="cert-list"></div>
-            <p id="certs-user-empty" class="muted small cert-empty" data-i18n>No certificates installed in Android Settings.</p>
-          </div>
-
-          <div class="sheet-subcard list-sched-card">
-            <h3 data-i18n>System trust store</h3>
             <div class="meta-card">
-              <div class="row-between"><span class="muted" data-i18n>Added by IHateAds</span><span id="certs-injected" class="list-sched-val">—</span></div>
+              <div class="row-between"><span class="muted" data-i18n>Added to the system store</span><span id="certs-injected" class="list-sched-val">—</span></div>
               <div class="row-between"><span class="muted" data-i18n>Last applied</span><span id="certs-last-apply" class="list-sched-val">—</span></div>
             </div>
             <button type="button" id="btn-certs-apply" class="btn btn-subtle btn-block btn-sm">
@@ -2322,8 +2342,10 @@
       </div>
     </div>
   </div>
-  <script src="i18n.js?v=22"></script>
+  <script src="i18n.js?v=29"></script>
   <script>window.I18N && I18N.init();</script>
-  <script src="app.js?v=1164"></script>
+  <script src="site-controls.js?v=1"></script>
+  <script src="network-tools.js?v=1"></script>
+  <script src="app.js?v=1178"></script>
 </body>
 </html>

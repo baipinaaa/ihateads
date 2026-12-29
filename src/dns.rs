@@ -131,31 +131,18 @@ const CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const CACHE_MAX_ENTRY_BYTES: usize = 8192;
 
 // Common DNS QTYPEs (RFC 1035, 3596, 9460, etc.)
-#[allow(dead_code)]
 pub const QTYPE_A: u16 = 1;
-#[allow(dead_code)]
 pub const QTYPE_NS: u16 = 2;
-#[allow(dead_code)]
 pub const QTYPE_CNAME: u16 = 5;
-#[allow(dead_code)]
 pub const QTYPE_SOA: u16 = 6;
-#[allow(dead_code)]
 pub const QTYPE_PTR: u16 = 12;
-#[allow(dead_code)]
 pub const QTYPE_MX: u16 = 15;
-#[allow(dead_code)]
 pub const QTYPE_TXT: u16 = 16;
-#[allow(dead_code)]
 pub const QTYPE_AAAA: u16 = 28;
-#[allow(dead_code)]
 pub const QTYPE_SRV: u16 = 33;
-#[allow(dead_code)]
 pub const QTYPE_OPT: u16 = 41;
-#[allow(dead_code)]
 pub const QTYPE_SVCB: u16 = 64;
-#[allow(dead_code)]
 pub const QTYPE_HTTPS: u16 = 65;
-#[allow(dead_code)]
 pub const QTYPE_ANY: u16 = 255;
 
 pub const QCLASS_IN: u16 = 1;
@@ -169,6 +156,9 @@ const RCODE_NOERROR: u16 = 0;
 const RCODE_SERVFAIL: u16 = 2;
 const RCODE_NXDOMAIN: u16 = 3;
 const RCODE_REFUSED: u16 = 5;
+const RCODE_FORMERR: u16 = 1;
+const RCODE_NOTIMP: u16 = 4;
+const OPCODE_MASK: u16 = 0x7800;
 const QTYPE_DNAME: u16 = 39;
 
 /// Parsed DNS query metadata from an RFC 1035 wire packet.
@@ -235,17 +225,46 @@ pub const ERR_DOT_IN_LABEL: &str = "DNS label contains '.'";
 /// Header-only FORMERR reply (no question section) for a query that cannot be parsed
 /// safely. None when the packet is too short to carry an id.
 pub fn build_formerr_header(query: &[u8]) -> Option<Vec<u8>> {
+    build_rcode_header(query, RCODE_FORMERR)
+}
+
+/// Header-only reply with `rcode`. None when the packet is too short to carry an id.
+fn build_rcode_header(query: &[u8], rcode: u16) -> Option<Vec<u8>> {
     if query.len() < DNS_HEADER_LEN {
         return None;
     }
     let flags = u16::from_be_bytes([query[2], query[3]]);
-    let opcode = flags & 0x7800;
-    let resp_flags = FLAG_QR | opcode | (flags & FLAG_RD) | FLAG_RA | 1;
+    let opcode = flags & OPCODE_MASK;
+    let resp_flags = FLAG_QR | opcode | (flags & FLAG_RD) | FLAG_RA | rcode;
     let mut out = Vec::with_capacity(DNS_HEADER_LEN);
     out.extend_from_slice(&query[0..2]);
     out.extend_from_slice(&resp_flags.to_be_bytes());
     out.extend_from_slice(&[0u8; 8]);
     Some(out)
+}
+
+/// A packet that must not be handled as a standard query: `Some(reply)` (`Some(None)` = drop
+/// it). Responses (QR=1) are dropped, other opcodes (NOTIFY, UPDATE, ...) get NOTIMP, and a
+/// query that cannot be parsed gets FORMERR at once instead of silence (the client would wait
+/// for its timeout). `None` for a normal query.
+fn non_query_reply(
+    query: &[u8],
+    parsed: &Result<DnsQuestion, &'static str>,
+) -> Option<Option<Vec<u8>>> {
+    if query.len() < DNS_HEADER_LEN {
+        return Some(None);
+    }
+    let flags = u16::from_be_bytes([query[2], query[3]]);
+    if flags & FLAG_QR != 0 {
+        return Some(None);
+    }
+    if flags & OPCODE_MASK != 0 {
+        return Some(build_rcode_header(query, RCODE_NOTIMP));
+    }
+    match parsed {
+        Ok(_) => None,
+        Err(_) => Some(build_formerr_header(query)),
+    }
 }
 
 /// Decode a DNS domain name starting at `start`, supporting RFC 1035 compression pointers.
@@ -1842,6 +1861,57 @@ impl TlsPool {
 static GLOBAL_TLS_POOL: OnceLock<Arc<TlsPool>> = OnceLock::new();
 static GLOBAL_BOOTSTRAP_CACHE: OnceLock<Arc<Mutex<HashMap<String, BootstrapEntry>>>> =
     OnceLock::new();
+/// The running DNS server, for direct bootstrap lookups from other modules (`resolve_direct`).
+static BOOTSTRAP_CTX: Mutex<Option<std::sync::Weak<DnsContext>>> = Mutex::new(None);
+
+/// Resolve `host` (IPv4) the way DoH/DoT server names are resolved: well-known addresses, the
+/// bootstrap cache, then direct UDP/53 to the bootstrap / fallback servers from the daemon's
+/// own sockets. Never goes through netd, the local DNS listener or a proxy.
+pub async fn resolve_direct(host: String) -> Option<IpAddr> {
+    match running_ctx() {
+        Some(ctx) => {
+            let fallback = ctx.config.read().await.fallback_dns.clone();
+            ctx.resolve_bootstrap(&host, &fallback).await.ok()
+        }
+        None => crate::filter::resolve_ipv4_direct_udp(&host)
+            .await
+            .first()
+            .copied()
+            .map(IpAddr::V4),
+    }
+}
+
+fn running_ctx() -> Option<Arc<DnsContext>> {
+    BOOTSTRAP_CTX
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(std::sync::Weak::upgrade))
+}
+
+/// Answer to an A query for `host` from the user's own upstream (DoH/DoT, proxy and strict
+/// mode as set), for the daemon's own downloads. `Err(plain_ok)` when the DNS server is not
+/// running or the lookup failed; `plain_ok` is false when only encrypted DNS is allowed.
+pub async fn upstream_a_lookup(host: &str) -> Result<Vec<u8>, bool> {
+    let ctx = running_ctx().ok_or(true)?;
+    let (mode, upstream, fallback, proxy) = {
+        let cfg = ctx.config.read().await;
+        (
+            cfg.upstream_mode.clone(),
+            cfg.upstream_dns.clone(),
+            cfg.fallback_dns.clone(),
+            cfg.proxy.clone(),
+        )
+    };
+    let encrypted = mode.eq_ignore_ascii_case("doh") || mode.eq_ignore_ascii_case("dot");
+    let strict = encrypted && ctx.snapshot().await.strict_encrypted_dns;
+    let query = build_simple_a_query(&host.trim_end_matches('.').to_ascii_lowercase());
+    let lookup = ctx.forward_upstream(&query, &mode, &upstream, &fallback, &proxy);
+    match tokio::time::timeout(ctx.lookup_budget(), lookup).await {
+        Ok(Ok(resp)) if response_matches_question(&resp, &query) => Ok(resp),
+        _ => Err(!strict),
+    }
+}
+
 static NET_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Monotonic counter incremented on every detected network/SIM/IP change.
@@ -2062,6 +2132,7 @@ struct DnsSnapshot {
     bypass_apps: Vec<u32>,
     /// Per-app rules. Empty while disabled.
     app_rules: Vec<crate::config::AppRule>,
+    rewrites: std::collections::BTreeMap<String, std::net::IpAddr>,
     /// Block mode for per-app blocks ("null_ip" while disabled, as before).
     app_block_mode: &'static str,
     blocked_ttl: u32,
@@ -2109,6 +2180,7 @@ impl DnsSnapshot {
             revision,
             enabled: cfg.enabled,
             bypass_apps,
+            rewrites: cfg.dns_rewrites.clone(),
             app_rules,
             app_block_mode,
             blocked_ttl,
@@ -2125,7 +2197,7 @@ impl DnsSnapshot {
             https_uids: cfg.https_uids.clone(),
             strict_encrypted_dns: cfg.strict_encrypted_dns,
             upstream_mode: cfg.upstream_mode.clone(),
-            upstream_dns: cfg.upstream_dns.clone(),
+            upstream_dns: crate::api::auto_dns::endpoint(cfg),
             fallback_dns: cfg.fallback_dns.clone(),
             proxy: cfg.proxy.clone(),
             dns_timeout_ms: cfg.tuning.dns_timeout_ms,
@@ -2340,7 +2412,7 @@ impl DnsContext {
     }
 
     /// Process a single raw DNS query packet and return the wire response.
-    #[allow(dead_code)] // used by the tests
+    #[cfg(test)]
     pub async fn handle_query(self: &Arc<Self>, query: &[u8], is_tcp: bool) -> Option<Vec<u8>> {
         self.handle_query_with_uid(query, is_tcp, None).await
     }
@@ -2380,7 +2452,7 @@ impl DnsContext {
                     && needs_app_attribution(
                         excluded_apps,
                         app_rules,
-                        self.stats.is_logging_enabled(),
+                        self.stats.is_logging_enabled() || crate::temporary::active(),
                     ) =>
             {
                 // A dump of every unix socket on the phone: only when a feature needs the app,
@@ -2404,7 +2476,28 @@ impl DnsContext {
         let mut zero_ttl = bypass;
         // Parsed once for the per-app rules and the lookup itself.
         let parsed_query = parse_dns_query(query);
-        if !app_rules.is_empty() {
+        if let Some(reply) = non_query_reply(query, &parsed_query) {
+            return reply;
+        }
+        let mut temporary = false;
+        if enabled && !bypass {
+            if let Ok(parsed) = &parsed_query {
+                let (scoped, rule) = crate::temporary::lookup(&parsed.qname, uid);
+                zero_ttl |= scoped;
+                if let Some(block) = rule {
+                    temporary = true;
+                    zero_ttl = true;
+                    if block {
+                        let mut response = build_blocked_response(query, parsed, block_mode);
+                        zero_response_ttls(&mut response);
+                        self.record(&parsed.qname, true, false, Some("temporary"), arrived, uid);
+                        return Some(enforce_udp_limit(response, query, parsed, is_tcp));
+                    }
+                    bypass = true;
+                }
+            }
+        }
+        if !temporary && !app_rules.is_empty() {
             if let Ok(parsed) = &parsed_query {
                 if app_rules.iter().any(|r| r.matches(&parsed.qname)) {
                     // A per-app answer must never be cached by netd and shared with other apps.
@@ -2435,6 +2528,19 @@ impl DnsContext {
                             }
                         }
                     }
+                }
+            }
+        }
+        if enabled && !bypass && !snap.rewrites.is_empty() {
+            if let Ok(q) = &parsed_query {
+                if let Some(ip) = snap.rewrites.get(&q.qname.to_ascii_lowercase()) {
+                    let (v4, v6) = match ip {
+                        std::net::IpAddr::V4(ip) => (Some(*ip), None),
+                        std::net::IpAddr::V6(ip) => (None, Some(*ip)),
+                    };
+                    let response = build_synthetic_ip_response(query, q, v4, v6, 0);
+                    self.record(&q.qname, false, false, Some("rewrite"), arrived, uid);
+                    return Some(enforce_udp_limit(response, query, q, is_tcp));
                 }
             }
         }
@@ -3108,7 +3214,6 @@ impl DnsContext {
     /// Resolve via the configured upstream. `Ok((answer, via_plain_fallback))`, where the flag is
     /// true when DoH/DoT is configured but the answer came from the plaintext UDP/53 fallback.
     /// SERVFAIL/NOTIMP/REFUSED never win over a usable answer from the other path (review #2).
-    #[allow(dead_code)] // used by the netqa tests
     async fn forward_upstream(
         self: &Arc<Self>,
         query: &[u8],
@@ -4199,7 +4304,7 @@ async fn read_doh_http_keepalive<R: AsyncReadExt + Unpin>(
 }
 
 /// Decode HTTP/1.1 chunked body ONLY if the final `0\r\n...\r\n` terminator is present.
-#[allow(dead_code)]
+#[cfg(test)]
 fn try_decode_http_chunked_complete(data: &[u8]) -> Option<Vec<u8>> {
     try_decode_http_chunked_complete_exact(data).map(|(out, _)| out)
 }
@@ -4372,7 +4477,7 @@ fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
 
 /// An unpredictable 16-bit DNS query ID (SipHash with the process's random keys over a
 /// counter and the clock).
-fn random_query_id() -> u16 {
+pub(crate) fn random_query_id() -> u16 {
     use std::hash::{BuildHasher, Hasher};
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -4460,6 +4565,9 @@ pub async fn run_dns_server(config: SharedConfig, filter: Arc<FilterEngine>, sta
 
     raise_nofile_limit();
     let ctx = DnsContext::new(config, filter, stats, cache_size);
+    if let Ok(mut slot) = BOOTSTRAP_CTX.lock() {
+        *slot = Some(Arc::downgrade(&ctx));
+    }
 
     // Pre-warm persistent upstream TLS connections in the background so the first query is fast.
     {
@@ -5385,6 +5493,40 @@ pub(crate) mod fuzz_hooks {
 
     pub(crate) fn parse_dot_target(target: &str) -> Result<(String, u16), String> {
         super::parse_dot_target(target)
+    }
+}
+
+#[cfg(test)]
+mod non_query_tests {
+    use super::*;
+
+    fn rcode(resp: &[u8]) -> u8 {
+        resp[3] & 0x0F
+    }
+
+    #[test]
+    fn responses_are_dropped_other_opcodes_and_garbage_answered() {
+        let q = build_simple_a_query("a.example");
+        assert!(non_query_reply(&q, &parse_dns_query(&q)).is_none());
+        // A response (QR=1) is never processed or forwarded.
+        let mut resp = q.clone();
+        resp[2] |= 0x80;
+        assert_eq!(non_query_reply(&resp, &parse_dns_query(&resp)), Some(None));
+        // NOTIFY (opcode 4): NOTIMP.
+        let mut notify = q.clone();
+        notify[2] |= 4 << 3;
+        let r = non_query_reply(&notify, &parse_dns_query(&notify));
+        let r = r.unwrap().unwrap();
+        assert_eq!(rcode(&r), 4);
+        assert_eq!(r[..2], q[..2]);
+        // Truncated question: FORMERR right away.
+        let cut = &q[..q.len() - 3];
+        let r = non_query_reply(cut, &parse_dns_query(cut));
+        let r = r.unwrap().unwrap();
+        assert_eq!(rcode(&r), 1);
+        assert_ne!(r[2] & 0x80, 0);
+        let short = &q[..5];
+        assert_eq!(non_query_reply(short, &parse_dns_query(short)), Some(None));
     }
 }
 

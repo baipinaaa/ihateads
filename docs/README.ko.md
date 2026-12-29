@@ -19,7 +19,7 @@ KernelSU, Magisk, APatch용 루트 모듈입니다. DNS 및 페이지 내 HTTPS 
 [![MIT License](https://img.shields.io/badge/license-MIT-8250df?style=flat)](../LICENSE)
 [![Total downloads](https://img.shields.io/github/downloads/baipinaaa/ihateads/total?style=flat&color=0e7490&label=downloads)](https://github.com/baipinaaa/ihateads/releases)
 
-[설치](#install) · [기능](#features) · [비교](#compare) · [FAQ](#faq)
+[설치](#install) · [기능](#features) · [비교](#compare) · [FAQ](#faq) · [문제 해결](#troubleshooting) · [제거](#uninstall)
 
 </div>
 
@@ -32,6 +32,22 @@ KernelSU, Magisk, APatch용 루트 모듈입니다. DNS 및 페이지 내 HTTPS 
 3. 끝입니다. **재부팅 없이** 약 2초 만에 보호가 시작됩니다.
 
 **WebUI 열기:** KernelSU 또는 APatch에서 IHateAds 옆의 **WebUI**를 탭합니다. Magisk에서는 KsuWebUI 또는 MMRL을 사용하세요.
+
+<a name="verify"></a>
+<details>
+<summary><b>다운로드 검증(선택)</b></summary>
+
+각 릴리스에는 `SHA256SUMS.txt`와 그 Ed25519 서명인 `SHA256SUMS.txt.sig`가 있습니다. 두 파일을 ZIP 옆에 두고 실행하세요:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3PT21foeARpvIgxNYB/1s+NymufED7kKouBKeg4bv8U=\n-----END PUBLIC KEY-----\n' > ihateads.pub
+openssl pkeyutl -verify -pubin -inkey ihateads.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+```
+
+`ihateads-v…-universal.zip: OK`와 `Signature Verified Successfully`가 보이면 됩니다(OpenSSL 3.0 이상 필요). 앱 내 업데이터도 업데이트를 설치하기 전에 같은 검사를 합니다.
+
+</details>
 
 ## <a name="features"></a>기능
 
@@ -148,9 +164,18 @@ IHateAds는 여덟 가지를 모두 MIT 라이선스로 무료 제공합니다. 
 
 강조 색상만 다른 것이 아니라 완전히 다른 네 가지 디자인을 **Settings → Appearance**에서 탭 한 번으로 전환할 수 있습니다. AMOLED에 최적화되어 있으며, 완전한 RTL을 포함해 **16개 언어**를 지원합니다.
 
+<div align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/home-dark.webp"><img src="../.github/assets/screens/home-light.webp" width="24%" alt="홈: 보호 상태, 차단 비율, 최근 24시간"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/filters-dark.webp"><img src="../.github/assets/screens/filters-light.webp" width="24%" alt="필터 목록: 규칙 수와 마지막 업데이트가 표시된 DNS 목록"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/logs-dark.webp"><img src="../.github/assets/screens/logs-light.webp" width="24%" alt="실시간 DNS 로그: 각 조회와 해당 앱, 차단 또는 허용, 한 번 탭으로 허용 또는 차단"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/settings-dark.webp"><img src="../.github/assets/screens/settings-light.webp" width="24%" alt="설정: DNS 서버, HTTPS 필터링, 인증서, 개인정보 보호"></picture>
+</div>
+
+<div align="center"><sub>홈 · 필터 목록 · 실시간 쿼리 로그 · 설정, Swiss OLED 테마(GitHub 테마에 따라 라이트 또는 다크). 예시 데이터입니다.</sub></div>
+
 <div align="center"><img src="../.github/assets/design/themes.svg" width="640" alt="네 가지 WebUI 테마의 색상 견본: Spatial Glass, Swiss OLED, Material Expressive, Aurora Alive."></div>
 
-<sub>견본에는 WebUI에 쓰인 각 테마 고유의 색상이 사용되었습니다. 탭: <b>Dashboard</b> · <b>Filters</b> · <b>HTTPS</b> · <b>Logs</b> · <b>Settings</b></sub>
+<sub>견본에는 WebUI에 쓰인 각 테마 고유의 색상이 사용되었습니다. 탭: <b>홈</b> · <b>필터</b> · <b>앱</b> · <b>로그</b> · <b>설정</b></sub>
 
 <details>
 <summary><b>4가지 테마와 16개 언어</b></summary>
@@ -264,14 +289,29 @@ cd module && zip -r -9 ../ihateads-universal.zip .
 
 </details>
 
-<details>
-<summary><b>제대로 작동하지 않습니다. 무엇을 해 봐야 하나요?</b></summary>
+## <a name="troubleshooting"></a>문제 해결
 
-1. WebUI를 열고 보호가 **On** 상태인지 확인하세요.
-2. 모듈의 **Action** 버튼을 탭해 필터 목록을 새로 고치세요.
-3. 그래도 해결되지 않나요? 보호를 **Off**로 전환하고(인터넷은 계속 작동) 휴대폰 모델, Android 버전, 루트 관리자 정보를 포함해 [이슈를 등록하세요](https://github.com/baipinaaa/ihateads/issues).
+- **사이트나 앱이 제대로 동작하지 않음.** **로그**에서 차단된 항목을 찾아 **허용**를 탭하세요. 필터링 중인 브라우저에서 사이트 하나만 문제라면 **설정 → 보호 → HTTPS 필터링 및 우회 → 우회 도메인**에 추가하세요. HTTPS 필터링을 켠 뒤 앱이 동작하지 않으면 **앱 → HTTPS**에서 끄고 **앱 저장**를 탭하세요. 앱을 전혀 필터링하지 않으려면 **앱 → 우회 / VPN**에 추가하세요.
+- **광고가 계속 보임.** 보호가 켜져 있는지 확인하고(**홈**) 모듈의 **Action** 버튼을 탭해 필터 목록을 업데이트하세요. Android의 비공개 DNS가 호스트 이름으로 설정되어 있다면 **사용 안함** 또는 **자동**으로 바꾸세요.
+- **Magisk에 WebUI 버튼이 없음.** 모듈의 **Action** 버튼을 탭하세요. 목록을 업데이트하고 브라우저에서 WebUI를 엽니다. KsuWebUI와 MMRL도 사용할 수 있습니다. WebUI가 잠겨 있다고 나오면 루트 관리자에서 다시 여세요.
+- **DNS 차단만 사용.** **설정 → 보호 → HTTPS 필터링 및 우회 → 시스템에 루트 CA 설치**를 끄세요. 인증서가 설치되지 않고 HTTPS 필터링은 일시 중지됩니다([FAQ](#faq) 참고).
+- **로그.** IHateAds는 로그 파일을 쓰지 않으며 로그는 RAM에만 남습니다. **로그**에서 각 조회와 해당 앱을 볼 수 있습니다. 페이지 문제는 **설정 → 고급 설정 → 디버그**에서 필터링된 요청(**HAR 파일 저장**은 파일을 Download에 저장)과 페이지별 로그를 기록할 수 있습니다.
+- **문제 신고.** 휴대폰, Android 버전, 루트 관리자, IHateAds 버전을 적어 [버그 신고를 작성](https://github.com/baipinaaa/ihateads/issues/new/choose)하세요. HAR 파일이나 **로그** 스크린샷이 도움이 되며, 개인 정보는 먼저 지우세요. 보호를 끄면 기다리는 동안에도 인터넷은 정상 동작합니다.
 
-</details>
+## <a name="uninstall"></a>제거
+
+루트 관리자(**모듈**)에서 IHateAds를 제거하세요. 정리 작업은 관리자가 모듈을 제거할 때 실행되며, 대부분의 관리자에서는 다음 재부팅 때입니다.
+
+**제거되는 것:**
+- 리디렉션 및 방화벽 규칙(iptables / ip6tables), WireGuard 인터페이스와 그 경로
+- IHateAds Root CA와 IHateAds로 추가한 CA 인증서(시스템 및 사용자 저장소에서 제거, 다른 CA 인증서는 유지), Certificate Transparency는 기본값으로 복원
+- 데이터 폴더 `/data/adb/ihateads/`(설정, 다운로드한 목록, 통계)
+
+**남는 것:**
+- 백업 하나, `/data/adb/ihateads-backup-<날짜>.tar.gz`(루트만 읽기 가능): 설정과 사용자 규칙, WireGuard 프로필(키 포함), 사용자 스크립트, 직접 추가한 CA 인증서와 IHateAds Root CA. IHateAds를 다시 설치하면 첫 시작 때 복원됩니다. 가장 최신 백업만 보관하며, 30일이 지난 백업은 복원하지 않고 삭제합니다.
+- 이 백업을 쓸 수 없으면 설정은 `/data/adb/ihateads/`에 남습니다(목록과 실행 파일만 삭제).
+
+모두 지우려면 백업도 삭제하세요: `su -c 'rm -f /data/adb/ihateads-backup-*.tar.gz'`.
 
 <a name="-if-ihateads-made-your-android-cleaner-and-faster-give-it-a-star"></a>
 <div align="center"><sub>Rust로 제작 · <a href="../LICENSE">MIT</a> · <a href="../CHANGELOG.md">변경 내역</a> · <a href="https://github.com/baipinaaa/ihateads/issues">문제 신고</a><br>IHateAds 덕분에 휴대폰이 깔끔해졌다면, ⭐ 하나가 다른 사람들이 이 프로젝트를 찾는 데 도움이 됩니다.</sub></div>

@@ -105,6 +105,10 @@ PID_FILE="${DATA_DIR}/ihateadsd.pid"
 # RAM-only runtime files (overridable for off-device tests only).
 RUN_DIR="${IHATEADS_RUN_DIR:-/dev}"
 # Daemon pid on tmpfs (written by service.sh next to the legacy file on /data).
+NET_PLAN="${RUN_DIR}/.ihateads_limits"
+NET_MARKER="${RUN_DIR}/.ihateads_peers"
+NET_RANGES=""
+NET_PEERS=""
 RUN_PID_FILE="${RUN_DIR}/.ihateads_daemon.pid"
 # Temporary API grants, one "<uid> <expiry epoch s>" per line (RAM only, gone on reboot).
 API_GRANTS_FILE="${RUN_DIR}/.ihateads_api_grants"
@@ -113,6 +117,8 @@ PACKAGES_LIST="${IHATEADS_PACKAGES_LIST:-/data/system/packages.list}"
 STATE_FILE="${RUN_DIR}/.ihateads_ipt.state"
 # Cached Private DNS mode: "<settings mtime> <mode> <checked_at>"
 PDNS_CACHE="${RUN_DIR}/.ihateads_pdns.cache"
+# Resolved IPs of a custom Private DNS hostname: "<hostname> <uptime s> <ip>..."
+PDNS_IPS_CACHE="${RUN_DIR}/.ihateads_pdns_ips"
 SETTINGS_GLOBAL="/data/system/users/0/settings_global.xml"
 # DNS / DoT of VPN apps and tunnels goes to the VPN's own resolver (NET #6): never hijack it.
 VPN_IFACES="tun+ ppp+ ipsec+"
@@ -755,6 +761,21 @@ add_sni_exempt_returns() {
     done
 }
 
+# ipt_retry <cmd> <args...>: run one teardown / listing command. Exit 4 is iptables'
+# "resource problem", i.e. the xtables lock was still held after the -w wait (netd at boot or
+# on a network switch): try twice more, 1 s apart, so a busy lock never ends a teardown early.
+# Any other failure ("no such rule / chain") is final. Returns the last exit code.
+ipt_retry() {
+    _ir_n=0
+    while :; do
+        "$@"
+        _ir_rc=$?
+        { [ "$_ir_rc" -eq 4 ] && [ "$_ir_n" -lt 2 ]; } || return "$_ir_rc"
+        _ir_n=$((_ir_n + 1))
+        sleep 1
+    done
+}
+
 # Remove all jumps from hook (default OUTPUT) to a chain, flush, and delete cleanly
 cleanup_chain() {
     cmd="$1"
@@ -762,11 +783,11 @@ cleanup_chain() {
     chain="$3"
     hook="${4:-OUTPUT}"
 
-    while $cmd -t "$table" -D "$hook" -j "$chain" 2>/dev/null; do
+    while ipt_retry $cmd -t "$table" -D "$hook" -j "$chain" 2>/dev/null; do
         :
     done
-    $cmd -t "$table" -F "$chain" 2>/dev/null || true
-    $cmd -t "$table" -X "$chain" 2>/dev/null || true
+    ipt_retry $cmd -t "$table" -F "$chain" 2>/dev/null || true
+    ipt_retry $cmd -t "$table" -X "$chain" 2>/dev/null || true
     # Old copy kept live by prep_chain during a reload (module #9); normally gone already.
     case "$chain" in
         *_O) ;;
@@ -842,7 +863,60 @@ ensure_jump() {
     EXPECTED_HOOKS="${EXPECTED_HOOKS}${cmd}:${table}:${hook}:${chain} "
 }
 
+# Set while a teardown is not verified complete (RAM only). The supervisor repeats the fail-open
+# while it exists and no daemon runs, so a busy xtables lock can never leave a redirect to a
+# dead daemon behind.
+IPT_DIRTY="${RUN_DIR}/.ihateads_ipt.dirty"
+
+# Prints "<cmd> <table> <hook>" for every hook that still jumps into an IHateAds chain (the
+# WireGuard chains belong to wireguard.sh), or that could not be read because the xtables lock
+# stayed busy. Empty output = the fail-open is complete.
+stop_leftovers() {
+    for _sl_cmd in ipt4 ipt6; do
+        if [ "$_sl_cmd" = ipt6 ]; then
+            command -v ip6tables >/dev/null 2>&1 || continue
+        fi
+        for _sl_th in nat:OUTPUT filter:OUTPUT filter:INPUT filter:FORWARD mangle:OUTPUT mangle:PREROUTING mangle:FORWARD mangle:POSTROUTING; do
+            _sl_t="${_sl_th%%:*}"
+            _sl_h="${_sl_th#*:}"
+            _sl_out="$(ipt_retry "$_sl_cmd" -t "$_sl_t" -S "$_sl_h" 2>/dev/null)"
+            _sl_rc=$?
+            if [ "$_sl_rc" -eq 4 ]; then
+                echo "$_sl_cmd $_sl_t $_sl_h (lock busy)"
+                continue
+            fi
+            # Any other error: the table does not exist on this kernel, so nothing can hook it.
+            [ "$_sl_rc" -eq 0 ] || continue
+            if printf '%s\n' "$_sl_out" | grep -- ' -j IHATEADS_' | grep -qv -- ' -j IHATEADS_WG'; then
+                echo "$_sl_cmd $_sl_t $_sl_h"
+            fi
+        done
+    done
+}
+
+# Fail-open teardown, verified: the applied state is only forgotten once no hook jumps into an
+# IHateAds chain any more. Returns 5 (and keeps IPT_DIRTY + STATE_FILE) when that could not be
+# reached after one retry.
 stop_rules() {
+    : > "$IPT_DIRTY" 2>/dev/null
+    stop_rules_once
+    _sr_left="$(stop_leftovers)"
+    if [ -n "$_sr_left" ]; then
+        sleep 1
+        stop_rules_once
+        _sr_left="$(stop_leftovers)"
+    fi
+    if [ -n "$_sr_left" ]; then
+        echo "[ihateads-iptables] could not remove every rule (xtables lock busy?):" $_sr_left "- will retry" >&2
+        return 5
+    fi
+    rm -f "$STATE_FILE" "$IPT_DIRTY" 2>/dev/null
+    return 0
+}
+
+stop_rules_once() {
+    NET_PEERS=""
+    network_peers
     # IPv4 teardown
     cleanup_chain ipt4 nat "$DNS_CHAIN" OUTPUT
     cleanup_chain ipt4 nat "$HTTP_CHAIN" OUTPUT
@@ -877,8 +951,6 @@ stop_rules() {
     cleanup_tproxy_route
     # Clean up legacy route from table 97 (Android local_network) without flushing table 97
     ip -6 route del local ::/0 dev lo table 97 2>/dev/null || true
-
-    rm -f "$STATE_FILE" 2>/dev/null
 }
 
 cleanup_tproxy_route() {
@@ -1036,12 +1108,35 @@ private_dns_server_ips() {
     esac
     case "$_s" in *:*) _all="$_all $_s" ;; esac
     # Unknown hostname only (the table above covers the common servers without a lookup).
+    # The result is cached on tmpfs (PDNS_IPS_CACHE) for 1 h, 10 min when nothing resolved, per
+    # hostname: a `sync` runs every 2 min and on every network change, and a fresh lookup each time
+    # meant two DNS queries and two ICMP echoes (radio wake-ups) plus up to 6 s under the lock.
     [ -n "$_all" ] || case "$_s" in
         *[a-z]*)
-            if command -v timeout >/dev/null 2>&1; then
+            _now="$(cut -d. -f1 /proc/uptime 2>/dev/null)"
+            case "$_now" in ''|*[!0-9]*) _now="" ;; esac
+            _c=""
+            [ -r "$PDNS_IPS_CACHE" ] && read -r _c < "$PDNS_IPS_CACHE" 2>/dev/null
+            # "<hostname> <uptime s> <ip>..."
+            set -- $_c
+            if [ -n "$_now" ] && [ "${1:-}" = "$_s" ] && case "${2:-}" in ''|*[!0-9]*) false ;; *) true ;; esac; then
+                _cached_at="$2"
+                shift 2
+                _ttl=3600
+                [ $# -eq 0 ] && _ttl=600
+                if [ "$_now" -ge "$_cached_at" ] && [ $((_now - _cached_at)) -lt "$_ttl" ]; then
+                    _all="$* "
+                fi
+            fi
+            if [ -z "$_all" ] && command -v timeout >/dev/null 2>&1; then
                 _r4="$(timeout 3 ping -c 1 -W 1 "$_s" 2>/dev/null | sed -n '1s/^PING [^(]*(\([0-9.]*\)).*/\1/p')"
                 _r6="$(timeout 3 ping6 -c 1 -W 1 "$_s" 2>/dev/null | sed -n '1s/^PING [^(]*(\([0-9a-fA-F:]*\)).*/\1/p')"
-                _all="$_all $_r4 $_r6"
+                _all="$_r4 $_r6 "
+                if [ -n "$_now" ]; then
+                    echo "$_s $_now $_r4 $_r6" > "$PDNS_IPS_CACHE.tmp" 2>/dev/null \
+                        && mv -f "$PDNS_IPS_CACHE.tmp" "$PDNS_IPS_CACHE" 2>/dev/null
+                    rm -f "$PDNS_IPS_CACHE.tmp" 2>/dev/null
+                fi
             fi
             ;;
     esac
@@ -1067,6 +1162,7 @@ compute_desired() {
     case "$TRUSTED_PAUSE" in *" https "*) TW_HTTPS=1 ;; esac
     case "$TRUSTED_PAUSE" in *" fw "*) TW_FW=1 ;; esac
 
+    read_network_limits
     TARGET_UIDS=""
     if [ "$TW_HTTPS" -eq 0 ]; then
         [ "$HTTPS_MITM_ENABLED" = "true" ] && TARGET_UIDS="$HTTPS_UIDS"
@@ -1129,7 +1225,7 @@ compute_desired() {
     [ "$BLOCK_DOH_BYPASS" = "true" ] && [ "$W_DNS4_UDP" -eq 1 ] && W_QUIC=1
     [ "$W_SNI4" -eq 1 ] && W_QUIC=1
     # The per-app firewall is a user block list, independent of the daemon's listeners.
-    [ "$ENABLED" = "true" ] && [ -n "$FIREWALL_RULES" ] && [ "$TW_FW" -eq 0 ] && W_FW=1
+    [ "$ENABLED" = "true" ] && [ -n "$FIREWALL_RULES$NET_RANGES" ] && [ "$TW_FW" -eq 0 ] && W_FW=1
 
     # WebUI / API gate: whenever the daemon runs (also with protection paused), unless opted out.
     W_API=0
@@ -1145,7 +1241,7 @@ compute_desired() {
     _cfgv="$(printf '%s|' "$DNS_PORT" "$DNS6_PORT" "$HTTP_PORT" "$SNI_PORT" "$TARGET_UIDS" \
         "$EXCLUDED_UIDS" "$DNS_DIRECT_UIDS" "$GAMING_UIDS" "$QUIC_OK_UIDS" "$EXTRA_PORTS" \
         "$NEVER_RANGES" "$FIREWALL_RULES" "$SNI_FW_UIDS" "$SNI_BLOCK" "$PROXY_ROUTE_HTTPS" \
-        "$PROXY_VPN_MODE" "$BLOCK_DOH_BYPASS" | cksum)"
+        "$PROXY_VPN_MODE" "$BLOCK_DOH_BYPASS$NET_PEERS$NET_RANGES" | cksum)"
     _cfgv="${_cfgv%% *}"
     DESIRED_SIG="e=${ENABLED} tw=${TW_DNS}${TW_HTTPS}${TW_FW} d4u=${W_DNS4_UDP} d4t=${W_DNS4_TCP} d6u=${W_DNS6_UDP} d6t=${W_DNS6_TCP} h4=${W_HTTP4} h6=${W_HTTP6} dot=${W_DOT} doh3=v1 quic=${W_QUIC} sni=${W_SNI4}${W_SNI6} snig=${SNI_GATE} fw=${W_FW} fwnet=${_fw_net} cfgv=${_cfgv} ca=${CA_TRUST} cap=${CA_PRESENT:-n/a} mitm=${HTTPS_MITM_ENABLED} pdns=${PDNS_MODE} spec=${PDNS_SPEC} users=$(list_user_ids | tr '\n' ',') api=${W_API}:${API_PORT}:$(echo "$API_ALLOW_UIDS" | tr ' ' ',')"
 }
@@ -1563,6 +1659,72 @@ get_active_net_type() {
     echo "$_ty"
 }
 
+# Short-lived decisions from the optional traffic monitor. Heartbeats never enter the
+# rule signature, only the normalized policy. Ignore stale plans and stopped daemons.
+read_network_limits() {
+    NET_PEERS=""
+    NET_RANGES=""
+    [ "$ENABLED" = true ] && [ "$TW_FW" = 0 ] && [ "$DAEMON_ALIVE" = 1 ] && [ -f "$NET_PLAN" ] || return 0
+    _nl_now="$(now_epoch)"
+    _nl_plan="$(awk -v now="$_nl_now" -v pids=" $_pids " '
+        NR == 1 { if ($1 !~ /^[0-9]+$/ || !index(pids," " $1 " ") ||
+                        $2 !~ /^[0-9]+$/ || $2 <= now || $2 > now + 121) exit
+                  next }
+        NR > 121 { exit }
+        $1=="app" && $2 ~ /^1[0-9][0-9][0-9][0-9]$/ && ($3=="all" || $3=="mobile") {print $1, $2, $3}
+        $1=="peer" && $2 ~ /^[A-Za-z0-9_-]+$/ && length($2)<=15 && length($3)==17 &&
+            $3 ~ /^[a-f0-9:]+$/ && $4 ~ /^[0-9]+$/ && ($4==0 || ($4>=16 && $4<=100000)) {print $1, $2, $3, $4}
+        $1=="region" && $2 ~ /^[a-f0-9:.]+\/[0-9]+$/ && length($2)<=48 {print $1, $2}
+    ' "$NET_PLAN" 2>/dev/null)"
+    [ -n "$_nl_plan" ] || return 0
+    _nl_apps="$(printf '%s\n' "$_nl_plan" | awk '$1=="app" {print $2, ($3=="all"?"true":"false"), "true false"}')"
+    if [ -n "$_nl_apps" ]; then
+        FIREWALL_RULES="${FIREWALL_RULES:+$FIREWALL_RULES
+}$_nl_apps"
+        if [ "$SNI_BLOCK" = true ]; then
+            SNI_FW_UIDS="$(expand_uids_all_users "$(printf '%s\n' "$FIREWALL_RULES" | awk '{print $1}' | tr '\n' ' ')")"
+        fi
+    fi
+    NET_PEERS="$(printf '%s\n' "$_nl_plan" | awk '$1=="peer" {print $2,$3,$4}')"
+    NET_RANGES="$(printf '%s\n' "$_nl_plan" | awk '$1=="region" {print $2}')"
+}
+
+# A client rule matches only traffic forwarded from a currently tethered interface
+# and a selected hardware address. It can never apply to the phone's own connections.
+network_peers() {
+    if [ -z "$NET_PEERS" ]; then
+        if [ -f "$NET_MARKER" ]; then
+            cleanup_chain ipt4 filter IHATEADS_PEER FORWARD
+            command -v ip6tables >/dev/null 2>&1 && cleanup_chain ipt6 filter IHATEADS_PEER FORWARD
+            if ! ipt4 -t filter -S FORWARD | grep -q IHATEADS_PEER &&
+               ! ipt6 -t filter -S FORWARD 2>/dev/null | grep -q IHATEADS_PEER; then
+                rm -f "$NET_MARKER"
+            fi
+        fi
+        return 0
+    fi
+    : > "$NET_MARKER" || return 0
+    for _np_cmd in ipt4 ipt6; do
+        if [ "$_np_cmd" = ipt6 ]; then has_ip6_filter || continue; fi
+        prep_chain "$_np_cmd" filter IHATEADS_PEER FORWARD
+        _np_index=0
+        while IFS=' ' read -r _np_if _np_mac _np_kb; do
+            [ -n "$_np_if" ] && [ -n "$_np_mac" ] || continue
+            _np_index=$((_np_index + 1))
+            if [ "$_np_kb" = 0 ]; then
+                "$_np_cmd" -t filter -A IHATEADS_PEER -i "$_np_if" -m mac --mac-source "$_np_mac" -j DROP
+            else
+                "$_np_cmd" -t filter -A IHATEADS_PEER -i "$_np_if" -m mac --mac-source "$_np_mac" \
+                    -m hashlimit --hashlimit-above "${_np_kb}kb/s" --hashlimit-mode srcip \
+                    --hashlimit-name "iha${_np_cmd}${_np_index}" -j DROP
+            fi
+        done <<NET_ROWS
+$NET_PEERS
+NET_ROWS
+        ensure_jump "$_np_cmd" filter FORWARD IHATEADS_PEER 1
+    done
+}
+
 # Per-App Firewall (block Wi-Fi and/or Mobile data by UID in filter OUTPUT)
 apply_fw_chain() {
     cmd="$1"
@@ -1613,6 +1775,12 @@ apply_fw_chain() {
         done
     done
 
+    for _nr in $NET_RANGES; do
+        case "$cmd:$_nr" in
+            ipt4:*:*|ipt6:*.*) continue ;;
+        esac
+        "$cmd" -t filter -A "$FW_CHAIN" -d "$_nr" -m owner --uid-owner 10000-19999 -j REJECT
+    done
     ensure_jump "$cmd" filter OUTPUT "$FW_CHAIN" 1
 }
 
@@ -1819,6 +1987,37 @@ write_state() {
     } > "$STATE_FILE.tmp" 2>/dev/null && mv -f "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null
 }
 
+# grant_rules: after api_grant_add. When everything but the local port gate is already applied
+# as wanted (the state's signature differs at most in its trailing "api=" part), only the gate
+# chain is rebuilt and the state updated (its other hooks kept), instead of every chain. Any
+# other difference falls back to the full start_rules.
+grant_rules() {
+    load_config
+    compute_desired
+    _gr_sig=""; HOOKS=""; TPROXY_RULE=0
+    if [ -r "$STATE_FILE" ]; then
+        _gr_sig="$(sed -n 's/^SIG="\(.*\)"$/\1/p' "$STATE_FILE" 2>/dev/null)"
+        HOOKS="$(sed -n 's/^HOOKS="\(.*\)"$/\1/p' "$STATE_FILE" 2>/dev/null)"
+        TPROXY_RULE="$(sed -n 's/^TPROXY_RULE="\(.*\)"$/\1/p' "$STATE_FILE" 2>/dev/null)"
+    fi
+    case "$_gr_sig" in *" api="*) ;; *) _gr_sig="" ;; esac
+    if [ -z "$_gr_sig" ] || [ "${_gr_sig% api=*}" != "${DESIRED_SIG% api=*}" ]; then
+        start_rules
+        return
+    fi
+    EXPECTED_HOOKS=""
+    start_api_gate "$W_API"
+    _gr_keep=""
+    for _gr_h in $HOOKS; do
+        case "$_gr_h" in *":$API_CHAIN") continue ;; esac
+        _gr_keep="$_gr_keep$_gr_h "
+    done
+    EXPECTED_HOOKS="$_gr_keep$EXPECTED_HOOKS"
+    NEED_TPROXY_RULE="${TPROXY_RULE:-0}"
+    write_state
+    echo "[ihateads-iptables] Local port gate updated (${DESIRED_SIG##* })."
+}
+
 start_rules() {
     load_config
     compute_desired
@@ -1845,6 +2044,7 @@ start_rules() {
     start_http_mitm "$W_HTTP4" "$W_HTTP6"
     start_sni_block "$W_SNI4" "$W_SNI6"
     start_firewall "$W_FW"
+    network_peers
     start_api_gate "$W_API"
     if [ "$ENABLED" = "true" ]; then
         start_hotspot_mangle 1
@@ -2052,7 +2252,7 @@ case "${1:-status}" in
         start_rules
         ;;
     stop)
-        stop_rules
+        stop_rules || exit 5
         echo "[ihateads-iptables] Rules stopped and flushed."
         ;;
     sync)
@@ -2066,14 +2266,14 @@ case "${1:-status}" in
     grant)
         # grant <uid> [seconds]: short WebUI access for one app (Magisk Action button browser).
         api_grant_add "$2" "$3" || exit 1
-        start_rules
+        grant_rules
         ;;
     grant-package)
         # grant-package <package> [seconds]
         _gp_uid="$(package_uid "$2")"
         [ -n "$_gp_uid" ] || { echo "[ihateads-iptables] grant: unknown package: $2" >&2; exit 1; }
         api_grant_add "$_gp_uid" "$3" || exit 1
-        start_rules
+        grant_rules
         ;;
     grant-foreground)
         # grant-foreground [seconds]: the app on screen, i.e. the root manager whose WebUI asks
@@ -2085,7 +2285,7 @@ case "${1:-status}" in
         _gf_uid="$(package_uid "$_gf_pkg")"
         [ -n "$_gf_uid" ] || { echo "[ihateads-iptables] grant: unknown package: $_gf_pkg" >&2; exit 1; }
         api_grant_add "$_gf_uid" "$2" || exit 1
-        start_rules
+        grant_rules
         ;;
     status)
         show_status

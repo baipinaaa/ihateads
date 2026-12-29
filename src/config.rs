@@ -661,6 +661,8 @@ pub struct Config {
     /// Per-app DNS allow/block rules (issue #15).
     #[serde(default)]
     pub app_rules: Vec<AppRule>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dns_rewrites: std::collections::BTreeMap<String, std::net::IpAddr>,
     /// Days of statistics to keep (issue #15); 0 = keep until reset.
     #[serde(default)]
     pub stats_retention_days: u32,
@@ -1499,6 +1501,7 @@ impl Default for Config {
             quic_allowed_uids: Vec::new(),
             trusted_wifi: TrustedWifi::default(),
             app_rules: Vec::new(),
+            dns_rewrites: Default::default(),
             stats_retention_days: 0,
             webui_idle_minutes: default_webui_idle_minutes(),
             list_update_interval_hours: default_list_update_interval_hours(),
@@ -2270,6 +2273,24 @@ impl Config {
             current["trusted_wifi"]["bssids"] = serde_json::json!(aps);
         }
         let mut updated: Config = serde_json::from_value(current).map_err(|e| e.to_string())?;
+        if updated.dns_rewrites.len() > 128
+            || updated.dns_rewrites.iter().any(|(host, ip)| {
+                !crate::temporary::host(host)
+                    || host != &host.to_ascii_lowercase()
+                    || ![".lan", ".home.arpa", ".test", ".internal", ".local"]
+                        .iter()
+                        .any(|end| host.ends_with(end))
+                    || !match ip {
+                        std::net::IpAddr::V4(ip) => ip.is_private(),
+                        std::net::IpAddr::V6(ip) => ip.is_unique_local(),
+                    }
+            })
+        {
+            return Err(
+                "Use a local name (.lan, .home.arpa, .test, .internal, .local) and a private IP"
+                    .into(),
+            );
+        }
         updated.tuning.clamp_bounds();
         updated.focus_mode.sanitize();
         updated.dns_block_mode = normalize_dns_block_mode(&updated.dns_block_mode);
@@ -2798,6 +2819,48 @@ fn save_original_sysctls() -> String {
     snap
 }
 
+/// Kernel settings the "low latency" tuning sets (key, value). They were chosen for 5G
+/// hotspot and CGNAT stability; with the toggle off the phone's own values are put back.
+const LOW_LATENCY_SYSCTLS: &[(&str, &str)] = &[
+    ("net/ipv4/tcp_low_latency", "0"),
+    ("net/ipv4/tcp_mtu_probing", "0"),
+    ("net/ipv4/tcp_slow_start_after_idle", "0"),
+    ("net/ipv4/tcp_timestamps", "1"),
+    ("net/ipv4/tcp_sack", "1"),
+    ("net/ipv4/tcp_window_scaling", "1"),
+    ("net/core/netdev_max_backlog", "4096"),
+];
+
+/// The sysctl writes for `t` (key, value). A toggle that is off writes the value saved before
+/// the first change of this boot (`orig`), never a fixed one; a key missing there is left alone.
+fn tuning_writes(t: &TuningConfig, orig: &str, bbr_available: bool) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut set = |key: &str, on: bool, value: &str| {
+        let v = if on {
+            Some(value)
+        } else {
+            snapshot_value(orig, key)
+        };
+        if let Some(v) = v {
+            out.push((key.to_string(), v.to_string()));
+        }
+    };
+    set(
+        "net/ipv4/tcp_congestion_control",
+        t.tcp_bbr && bbr_available,
+        "bbr",
+    );
+    set("net/ipv4/tcp_fastopen", t.tcp_fastopen, "1");
+    for &(key, value) in LOW_LATENCY_SYSCTLS {
+        set(key, t.tcp_low_latency, value);
+    }
+    if !t.tcp_low_latency {
+        set("net/core/default_qdisc", false, "");
+    }
+    out
+}
+
+/// Blocking (`/proc` writes and `tc` children): call it from `spawn_blocking` in async code.
 pub fn apply_network_tuning(t: &TuningConfig) -> TuningStatus {
     if unsafe { libc::geteuid() } != 0 {
         return read_tuning_status();
@@ -2807,12 +2870,12 @@ pub fn apply_network_tuning(t: &TuningConfig) -> TuningStatus {
         .unwrap_or_default();
     let bbr_available = avail.split_whitespace().any(|w| w == "bbr");
 
-    // Leave stock pfifo_fast (if previously set to fq_codel, restore pfifo_fast so
-    // Qualcomm 5G HARQ jitter doesn't drop forwarded hotspot packets).
-    if std::fs::read_to_string("/proc/sys/net/core/default_qdisc")
+    // Low latency on: leave stock pfifo_fast (if previously set to fq_codel, restore pfifo_fast
+    // so Qualcomm 5G HARQ jitter doesn't drop forwarded hotspot packets).
+    let fq_codel = std::fs::read_to_string("/proc/sys/net/core/default_qdisc")
         .map(|s| s.trim() == "fq_codel")
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+    if t.tcp_low_latency && fq_codel {
         let _ = std::fs::write("/proc/sys/net/core/default_qdisc", "pfifo_fast");
         if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
             for ent in entries.flatten() {
@@ -2831,29 +2894,14 @@ pub fn apply_network_tuning(t: &TuningConfig) -> TuningStatus {
         }
     }
 
-    if t.tcp_bbr && bbr_available {
-        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_congestion_control", "bbr");
-    } else if let Some(cc) = snapshot_value(&orig, "net/ipv4/tcp_congestion_control") {
-        // Tuning off: the phone's own algorithm, never a forced one.
-        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_congestion_control", cc);
-    }
-
-    let _ = std::fs::write(
-        "/proc/sys/net/ipv4/tcp_fastopen",
-        if t.tcp_fastopen { "1" } else { "0" },
-    );
-
-    // Always keep tcp_low_latency=0, tcp_mtu_probing=0, and tcp_slow_start_after_idle=0
-    // for Qualcomm 5G hotspot + CGNAT stability, leaving native rmem/wmem untouched.
-    let _ = std::fs::write("/proc/sys/net/ipv4/tcp_low_latency", "0");
-    let _ = std::fs::write("/proc/sys/net/ipv4/tcp_mtu_probing", "0");
-    let _ = std::fs::write("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0");
-
-    if t.tcp_low_latency {
-        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_timestamps", "1");
-        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_sack", "1");
-        let _ = std::fs::write("/proc/sys/net/ipv4/tcp_window_scaling", "1");
-        let _ = std::fs::write("/proc/sys/net/core/netdev_max_backlog", "4096");
+    for (key, value) in tuning_writes(t, &orig, bbr_available) {
+        let path = format!("/proc/sys/{}", key);
+        // Unchanged values are not rewritten.
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        if current.trim() == value {
+            continue;
+        }
+        let _ = std::fs::write(&path, value);
     }
 
     read_tuning_status()
@@ -3227,6 +3275,48 @@ pub fn fsync_parent_dir(path: &Path) {
         if let Ok(d) = std::fs::File::open(dir) {
             let _ = d.sync_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod tuning_writes_tests {
+    use super::*;
+
+    const ORIG: &str = "net/ipv4/tcp_congestion_control=cubic\nnet/ipv4/tcp_fastopen=1\n\
+                        net/ipv4/tcp_mtu_probing=1\nnet/core/default_qdisc=fq_codel\n";
+
+    fn value<'a>(w: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        w.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn toggles_on_set_the_tuned_values() {
+        let w = tuning_writes(&TuningConfig::default(), ORIG, true);
+        assert_eq!(value(&w, "net/ipv4/tcp_congestion_control"), Some("bbr"));
+        assert_eq!(value(&w, "net/ipv4/tcp_fastopen"), Some("1"));
+        assert_eq!(value(&w, "net/ipv4/tcp_mtu_probing"), Some("0"));
+        assert_eq!(value(&w, "net/core/netdev_max_backlog"), Some("4096"));
+        assert_eq!(value(&w, "net/core/default_qdisc"), None);
+    }
+
+    #[test]
+    fn toggles_off_restore_the_original_values() {
+        let t = TuningConfig {
+            tcp_bbr: false,
+            tcp_fastopen: false,
+            tcp_low_latency: false,
+            ..Default::default()
+        };
+        let w = tuning_writes(&t, ORIG, true);
+        assert_eq!(value(&w, "net/ipv4/tcp_congestion_control"), Some("cubic"));
+        assert_eq!(value(&w, "net/ipv4/tcp_fastopen"), Some("1"));
+        assert_eq!(value(&w, "net/ipv4/tcp_mtu_probing"), Some("1"));
+        assert_eq!(value(&w, "net/core/default_qdisc"), Some("fq_codel"));
+        // Keys without a saved value are not touched.
+        assert_eq!(value(&w, "net/ipv4/tcp_slow_start_after_idle"), None);
+        // BBR missing from the kernel: the original algorithm.
+        let w = tuning_writes(&TuningConfig::default(), ORIG, false);
+        assert_eq!(value(&w, "net/ipv4/tcp_congestion_control"), Some("cubic"));
     }
 }
 

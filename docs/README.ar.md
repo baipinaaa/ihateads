@@ -19,7 +19,7 @@
 [![MIT License](https://img.shields.io/badge/license-MIT-8250df?style=flat)](../LICENSE)
 [![Total downloads](https://img.shields.io/github/downloads/baipinaaa/ihateads/total?style=flat&color=0e7490&label=downloads)](https://github.com/baipinaaa/ihateads/releases)
 
-[التثبيت](#install) · [الميزات](#features) · [المقارنة](#compare) · [الأسئلة الشائعة](#faq)
+[التثبيت](#install) · [الميزات](#features) · [المقارنة](#compare) · [الأسئلة الشائعة](#faq) · [حل المشكلات](#troubleshooting) · [إلغاء التثبيت](#uninstall)
 
 </div>
 
@@ -32,6 +32,22 @@
 3. انتهى. تبدأ الحماية خلال ثانيتين تقريبًا، **دون إعادة تشغيل**.
 
 **فتح WebUI:** اضغط على **WebUI** بجانب IHateAds في KernelSU أو APatch. أما على Magisk فاستخدم KsuWebUI أو MMRL.
+
+<a name="verify"></a>
+<details>
+<summary><b>التحقق من التنزيل (اختياري)</b></summary>
+
+يتضمن كل إصدار الملف `SHA256SUMS.txt` وتوقيعه Ed25519 ‏`SHA256SUMS.txt.sig`. ضع الاثنين بجانب ملف ZIP ثم شغّل:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3PT21foeARpvIgxNYB/1s+NymufED7kKouBKeg4bv8U=\n-----END PUBLIC KEY-----\n' > ihateads.pub
+openssl pkeyutl -verify -pubin -inkey ihateads.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+```
+
+يجب أن ترى `ihateads-v…-universal.zip: OK` و`Signature Verified Successfully` (يتطلب OpenSSL 3.0 أو أحدث). يجري المحدّث داخل التطبيق الفحص نفسه قبل تثبيت أي تحديث.
+
+</details>
 
 ## <a name="features"></a>الميزات
 
@@ -148,9 +164,18 @@
 
 أربعة تصاميم مختلفة فعلًا، لا مجرد ألوان مميزة، تبدّل بينها بضغطة واحدة من **Settings → Appearance**. ملائمة لشاشات AMOLED، ومتاحة بـ **16 لغة** مع دعم كامل للكتابة من اليمين إلى اليسار.
 
+<div align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/home-dark.webp"><img src="../.github/assets/screens/home-light.webp" width="24%" alt="الرئيسية: حالة الحماية ونسبة الاستعلامات المحظورة وآخر 24 ساعة"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/filters-dark.webp"><img src="../.github/assets/screens/filters-light.webp" width="24%" alt="قوائم التصفية: قوائم DNS مع عدد القواعد وآخر تحديث"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/logs-dark.webp"><img src="../.github/assets/screens/logs-light.webp" width="24%" alt="سجل DNS المباشر: كل استعلام مع تطبيقه، محظور أو مسموح، مع سماح أو حظر بلمسة واحدة"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/settings-dark.webp"><img src="../.github/assets/screens/settings-light.webp" width="24%" alt="الإعدادات: خادم DNS وتصفية HTTPS والشهادات والخصوصية"></picture>
+</div>
+
+<div align="center"><sub>الرئيسية · قوائم التصفية · سجل الاستعلامات المباشر · الإعدادات بسمة Swiss OLED (فاتحة أو داكنة حسب سمة GitHub لديك). بيانات توضيحية.</sub></div>
+
 <div align="center"><img src="../.github/assets/design/themes.svg" width="640" alt="سمات WebUI الأربع على شكل عينات ألوان: Spatial Glass وSwiss OLED وMaterial Expressive وAurora Alive."></div>
 
-<sub>تستخدم العينات الألوان الخاصة بكل سمة في WebUI. علامات التبويب: <b>Dashboard</b> · <b>Filters</b> · <b>HTTPS</b> · <b>Logs</b> · <b>Settings</b></sub>
+<sub>تستخدم العينات الألوان الخاصة بكل سمة في WebUI. علامات التبويب: <b>الرئيسية</b> · <b>التصفية</b> · <b>التطبيقات</b> · <b>السجلات</b> · <b>الإعدادات</b></sub>
 
 <details>
 <summary><b>السمات الأربع واللغات الست عشرة</b></summary>
@@ -264,14 +289,29 @@ cd module && zip -r -9 ../ihateads-universal.zip .
 
 </details>
 
-<details>
-<summary><b>هناك شيء لا يعمل. ماذا أجرّب؟</b></summary>
+## <a name="troubleshooting"></a>حل المشكلات
 
-1. افتح WebUI وتأكد من أن الحماية في وضع **On**.
-2. اضغط على زر **Action** الخاص بالوحدة لتحديث قوائم التصفية.
-3. ما زالت المشكلة قائمة؟ اضبط الحماية على **Off** (يظل الإنترنت يعمل) و[افتح بلاغًا](https://github.com/baipinaaa/ihateads/issues) يتضمن طراز هاتفك وإصدار أندرويد ومدير الروت الذي تستخدمه.
+- **موقع أو تطبيق لا يعمل جيدًا.** في **السجلات** ابحث عن الإدخال المحظور واضغط **سماح**. إذا تعطّل موقع واحد فقط في متصفح تتم تصفيته، فأضفه في **الإعدادات → الحماية → تصفية HTTPS والتجاوز → النطاقات المتجاوزة**. إذا تعطّل تطبيق بعد تشغيل تصفية HTTPS له، فأوقفه في **التطبيقات → HTTPS** واضغط **حفظ التطبيقات**؛ ولترك تطبيق دون أي تصفية، أضفه في **التطبيقات → تجاوز / VPN**.
+- **ما زالت الإعلانات تظهر.** تحقق من أن الحماية مفعّلة (**الرئيسية**) واضغط زر **Action** الخاص بالوحدة لتحديث قوائم التصفية. إذا كان DNS الخاص في Android مضبوطًا على اسم مضيف، فاضبطه على **إيقاف** أو **تلقائي**.
+- **لا يوجد زر WebUI في Magisk.** اضغط زر **Action** الخاص بالوحدة: فهو يحدّث القوائم ويفتح WebUI في متصفحك. يعمل KsuWebUI وMMRL أيضًا. إذا ذكرت WebUI أنها مقفلة، فافتحها مرة أخرى من مدير الروت.
+- **حظر DNS فقط.** أوقف **الإعدادات → الحماية → تصفية HTTPS والتجاوز → تثبيت شهادة الجذر في النظام**: لن تُثبَّت أي شهادة وتتوقف تصفية HTTPS مؤقتًا (راجع [الأسئلة الشائعة](#faq)).
+- **السجلات.** لا يكتب IHateAds أي ملف سجل؛ تبقى السجلات في الذاكرة RAM فقط. يعرض **السجلات** كل استعلام مع تطبيقه. لمشكلة في صفحة، يسجّل **الإعدادات → الإعدادات المتقدمة → تصحيح** الطلبات المصفّاة (يضع **حفظ ملف HAR** الملف في Download) وسجلًا لكل صفحة.
+- **الإبلاغ عن مشكلة.** [افتح بلاغ خطأ](https://github.com/baipinaaa/ihateads/issues/new/choose) مع هاتفك وإصدار Android ومدير الروت وإصدار IHateAds. يفيد ملف HAR أو لقطة شاشة من **السجلات**؛ احذف أي بيانات شخصية أولًا. إيقاف الحماية يُبقي الإنترنت يعمل أثناء الانتظار.
 
-</details>
+## <a name="uninstall"></a>إلغاء التثبيت
+
+أزل IHateAds من مدير الروت (**الوحدات**). يجري التنظيف عندما يزيل المدير الوحدة، وفي معظم المديرين عند إعادة التشغيل التالية.
+
+**ما يُزال:**
+- قواعد إعادة التوجيه والجدار الناري (iptables / ip6tables)، وواجهة WireGuard ومساراتها؛
+- شهادة IHateAds Root CA وشهادات CA التي أضفتها عبر IHateAds، من مخزني النظام والمستخدم (تبقى شهادات CA الأخرى)؛ ويعود Certificate Transparency إلى الوضع الافتراضي؛
+- مجلد البيانات `/data/adb/ihateads/` (الإعدادات والقوائم المنزّلة والإحصاءات).
+
+**ما يبقى:**
+- نسخة احتياطية واحدة، `/data/adb/ihateads-backup-<date>.tar.gz` (للروت فقط): الإعدادات والقواعد المخصصة وملفات تعريف WireGuard (مع مفاتيحها) والسكربتات وشهادات CA الخاصة بك وIHateAds Root CA. عند تثبيت IHateAds مجددًا تُستعاد عند أول تشغيل. تُحفظ أحدث نسخة فقط، والنسخة الأقدم من 30 يومًا تُحذف بدل استعادتها.
+- إذا تعذّرت كتابة هذه النسخة، تبقى إعداداتك في `/data/adb/ihateads/` (تُحذف القوائم وملفات التشغيل فقط).
+
+لإزالة كل شيء، احذف النسخة الاحتياطية أيضًا: `su -c 'rm -f /data/adb/ihateads-backup-*.tar.gz'`.
 
 <a name="-if-ihateads-made-your-android-cleaner-and-faster-give-it-a-star"></a>
 <div align="center"><sub>مبني بـ Rust · <a href="../LICENSE">MIT</a> · <a href="../CHANGELOG.md">سجل التغييرات</a> · <a href="https://github.com/baipinaaa/ihateads/issues">الإبلاغ عن مشكلة</a><br>إذا جعل IHateAds هاتفك أنظف، فإن منحه ⭐ يساعد الآخرين على العثور عليه.</sub></div>

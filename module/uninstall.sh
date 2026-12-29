@@ -42,7 +42,8 @@ if [ -n "$SUP" ] && pid_cmdline_has "$SUP" supervise; then
     kill "$SUP" 2>/dev/null || true
 fi
 rm -f /dev/.ihateads_supervisor.pid /dev/.ihateads_start_failed /dev/.ihateads_deactivated \
-    /dev/.ihateads_ipt.state /dev/.ihateads_pdns.cache 2>/dev/null
+    /dev/.ihateads_ipt.state /dev/.ihateads_pdns.cache /dev/.ihateads_pdns_ips /dev/.ihateads_ipt.dirty \
+    /dev/.ihateads_wg.dirty 2>/dev/null
 
 # 1. Fail open before the daemon is stopped: its own shutdown removes the redirect rules last
 # and may be killed first, which left DNS pointing at dead ports until step 2.
@@ -87,8 +88,10 @@ IHATEADS_WG IHATEADS_WG_NAT IHATEADS_WG_MSS IHATEADS_WG6_BLK IHATEADS_WG_KS IHAT
 iha_teardown_chains() {
     for cmd in iptables ip6tables; do
         command -v "$cmd" >/dev/null 2>&1 || continue
+        # -w from the help text: a list probe fails while netd holds the xtables lock and would
+        # drop -w for the whole teardown.
         _w="-w 5"
-        "$cmd" -w 5 -L -n >/dev/null 2>&1 || _w=""
+        "$cmd" --help 2>&1 | grep -q -- '--wait' || "$cmd" -w 5 -L -n >/dev/null 2>&1 || _w=""
         for table in nat filter mangle; do
             _rules="$("$cmd" $_w -t "$table" -S 2>/dev/null)" || continue
             _chains="$IHA_CHAINS"

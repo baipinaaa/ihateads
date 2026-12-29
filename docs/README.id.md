@@ -19,7 +19,7 @@ Modul root untuk KernelSU, Magisk, dan APatch: penyaringan DNS dan HTTPS langsun
 [![MIT License](https://img.shields.io/badge/license-MIT-8250df?style=flat)](../LICENSE)
 [![Total downloads](https://img.shields.io/github/downloads/baipinaaa/ihateads/total?style=flat&color=0e7490&label=downloads)](https://github.com/baipinaaa/ihateads/releases)
 
-[Instalasi](#install) · [Fitur](#features) · [Perbandingan](#compare) · [FAQ](#faq)
+[Instalasi](#install) · [Fitur](#features) · [Perbandingan](#compare) · [FAQ](#faq) · [Pemecahan masalah](#troubleshooting) · [Copot pemasangan](#uninstall)
 
 </div>
 
@@ -32,6 +32,22 @@ Butuh ponsel yang sudah di-root dengan **Android 10–17+** dan **KernelSU**, **
 3. Selesai. Perlindungan aktif dalam sekitar 2 detik, **tanpa reboot**.
 
 **Buka WebUI:** ketuk **WebUI** di samping IHateAds di KernelSU atau APatch. Di Magisk, gunakan KsuWebUI atau MMRL.
+
+<a name="verify"></a>
+<details>
+<summary><b>Verifikasi unduhan (opsional)</b></summary>
+
+Setiap rilis menyertakan `SHA256SUMS.txt` dan tanda tangan Ed25519-nya, `SHA256SUMS.txt.sig`. Letakkan keduanya di samping ZIP, lalu jalankan:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3PT21foeARpvIgxNYB/1s+NymufED7kKouBKeg4bv8U=\n-----END PUBLIC KEY-----\n' > ihateads.pub
+openssl pkeyutl -verify -pubin -inkey ihateads.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+```
+
+Anda akan melihat `ihateads-v…-universal.zip: OK` dan `Signature Verified Successfully` (perlu OpenSSL 3.0 atau lebih baru). Pembaru di dalam aplikasi menjalankan pemeriksaan yang sama sebelum memasang pembaruan.
+
+</details>
 
 ## <a name="features"></a>Fitur
 
@@ -148,9 +164,18 @@ IHateAds bisa melakukan kedelapan hal ini, gratis di bawah lisensi MIT. Berikut 
 
 Empat desain yang benar-benar berbeda, bukan sekadar warna aksen, diganti sekali ketuk di **Settings → Appearance**. Ramah AMOLED, tersedia dalam **16 bahasa** dengan dukungan RTL penuh.
 
+<div align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/home-dark.webp"><img src="../.github/assets/screens/home-light.webp" width="24%" alt="Beranda: status perlindungan, persentase kueri yang diblokir, dan 24 jam terakhir"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/filters-dark.webp"><img src="../.github/assets/screens/filters-light.webp" width="24%" alt="Daftar Filter: daftar DNS dengan jumlah aturan dan pembaruan terakhir"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/logs-dark.webp"><img src="../.github/assets/screens/logs-light.webp" width="24%" alt="Log DNS langsung: setiap kueri beserta aplikasinya, diblokir atau diizinkan, dengan Izinkan atau Blokir sekali ketuk"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/settings-dark.webp"><img src="../.github/assets/screens/settings-light.webp" width="24%" alt="Pengaturan: server DNS, pemfilteran HTTPS, sertifikat, dan privasi"></picture>
+</div>
+
+<div align="center"><sub>Beranda · Daftar Filter · Log Kueri Langsung · Pengaturan, dengan tema Swiss OLED (terang atau gelap, mengikuti tema GitHub Anda). Data contoh.</sub></div>
+
 <div align="center"><img src="../.github/assets/design/themes.svg" width="640" alt="Empat tema WebUI sebagai contoh warna: Spatial Glass, Swiss OLED, Material Expressive, dan Aurora Alive."></div>
 
-<sub>Contoh warna memakai warna asli setiap tema dari WebUI. Tab: <b>Dashboard</b> · <b>Filters</b> · <b>HTTPS</b> · <b>Logs</b> · <b>Settings</b></sub>
+<sub>Contoh warna memakai warna asli setiap tema dari WebUI. Tab: <b>Beranda</b> · <b>Filter</b> · <b>Aplikasi</b> · <b>Log</b> · <b>Pengaturan</b></sub>
 
 <details>
 <summary><b>4 tema dan 16 bahasa</b></summary>
@@ -264,14 +289,29 @@ Belum. Pencantuman di katalog [KernelSU Modules](https://modules.kernelsu.org) d
 
 </details>
 
-<details>
-<summary><b>Ada yang tidak berfungsi. Apa yang harus saya coba?</b></summary>
+## <a name="troubleshooting"></a>Pemecahan masalah
 
-1. Buka WebUI dan pastikan perlindungan dalam posisi **On**.
-2. Ketuk tombol **Action** modul untuk memperbarui daftar filter.
-3. Masih bermasalah? Ubah perlindungan ke **Off** (internet tetap berjalan) lalu [buka issue](https://github.com/baipinaaa/ihateads/issues) dengan menyertakan model ponsel, versi Android, dan root manager Anda.
+- **Situs atau aplikasi rusak.** Di **Log**, cari entri yang diblokir lalu ketuk **Izinkan**. Jika hanya satu situs yang rusak di browser yang difilter, tambahkan di **Pengaturan → Perlindungan → Pemfilteran HTTPS & Bypass → Domain yang Di-bypass**. Jika aplikasi rusak setelah Anda menyalakan pemfilteran HTTPS untuknya, matikan di **Aplikasi → HTTPS** lalu ketuk **Simpan Aplikasi**; agar aplikasi sama sekali tidak difilter, tambahkan di **Aplikasi → Bypass / VPN**.
+- **Iklan masih muncul.** Pastikan perlindungan menyala (**Beranda**) dan ketuk tombol **Action** modul untuk memperbarui daftar filter. Jika DNS Pribadi Android diatur ke nama host, ubah ke **Nonaktif** atau **Otomatis**.
+- **Tidak ada tombol WebUI di Magisk.** Ketuk tombol **Action** modul: tombol ini memperbarui daftar dan membuka WebUI di browser Anda. KsuWebUI dan MMRL juga bisa. Jika WebUI menyatakan terkunci, buka lagi dari pengelola root.
+- **Hanya blokir DNS.** Matikan **Pengaturan → Perlindungan → Pemfilteran HTTPS & Bypass → Pasang Root CA di Sistem**: tidak ada sertifikat yang dipasang dan pemfilteran HTTPS dijeda (lihat [FAQ](#faq)).
+- **Log.** IHateAds tidak menulis file log; log hanya ada di RAM. **Log** menampilkan setiap kueri beserta aplikasinya. Untuk masalah halaman, **Pengaturan → Pengaturan lanjutan → Debug** merekam permintaan yang difilter (**Simpan file HAR** menyimpan file ke Download) dan log per halaman.
+- **Laporkan masalah.** [Buka laporan bug](https://github.com/baipinaaa/ihateads/issues/new/choose) dengan ponsel, versi Android, pengelola root, dan versi IHateAds Anda. File HAR atau tangkapan layar **Log** sangat membantu; hapus dulu semua data pribadi. Mematikan perlindungan membuat internet tetap berjalan sambil menunggu.
 
-</details>
+## <a name="uninstall"></a>Copot pemasangan
+
+Hapus IHateAds di pengelola root Anda (**Modul**). Pembersihan berjalan saat pengelola menghapus modul; di sebagian besar pengelola, saat mulai ulang berikutnya.
+
+**Yang dihapus:**
+- aturan pengalihan dan firewall (iptables / ip6tables), antarmuka WireGuard, dan rutenya;
+- IHateAds Root CA dan sertifikat CA yang Anda tambahkan lewat IHateAds, dari penyimpanan sistem dan pengguna (sertifikat CA lain tetap ada); Certificate Transparency kembali ke bawaan;
+- folder data `/data/adb/ihateads/` (pengaturan, daftar yang diunduh, statistik).
+
+**Yang tetap ada:**
+- satu cadangan, `/data/adb/ihateads-backup-<tanggal>.tar.gz` (hanya root): pengaturan dan aturan sendiri, profil WireGuard (beserta kuncinya), userscript, sertifikat CA milik Anda, dan IHateAds Root CA. Jika IHateAds dipasang lagi, cadangan dipulihkan saat mulai pertama. Hanya cadangan terbaru yang disimpan, dan cadangan yang lebih dari 30 hari dihapus, bukan dipulihkan.
+- jika cadangan itu gagal ditulis, pengaturan Anda tetap ada di `/data/adb/ihateads/` (hanya daftar dan file runtime yang dihapus).
+
+Untuk menghapus semuanya, hapus juga cadangannya: `su -c 'rm -f /data/adb/ihateads-backup-*.tar.gz'`.
 
 <a name="-if-ihateads-made-your-android-cleaner-and-faster-give-it-a-star"></a>
 <div align="center"><sub>Dibuat dengan Rust · <a href="../LICENSE">MIT</a> · <a href="../CHANGELOG.md">Changelog</a> · <a href="https://github.com/baipinaaa/ihateads/issues">Laporkan masalah</a><br>Jika IHateAds membuat ponsel Anda lebih bersih, sebuah ⭐ membantu orang lain menemukannya.</sub></div>

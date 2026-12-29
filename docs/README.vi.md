@@ -19,7 +19,7 @@ Một module root cho KernelSU, Magisk và APatch: lọc DNS và lọc HTTPS nga
 [![MIT License](https://img.shields.io/badge/license-MIT-8250df?style=flat)](../LICENSE)
 [![Total downloads](https://img.shields.io/github/downloads/baipinaaa/ihateads/total?style=flat&color=0e7490&label=downloads)](https://github.com/baipinaaa/ihateads/releases)
 
-[Cài đặt](#install) · [Tính năng](#features) · [So sánh](#compare) · [Câu hỏi thường gặp](#faq)
+[Cài đặt](#install) · [Tính năng](#features) · [So sánh](#compare) · [Câu hỏi thường gặp](#faq) · [Khắc phục sự cố](#troubleshooting) · [Gỡ cài đặt](#uninstall)
 
 </div>
 
@@ -32,6 +32,22 @@ Cần một điện thoại đã root chạy **Android 10–17+** với **Kernel
 3. Xong. Tính năng bảo vệ bắt đầu sau khoảng 2 giây, **không cần khởi động lại**.
 
 **Mở WebUI:** chạm vào **WebUI** bên cạnh IHateAds trong KernelSU hoặc APatch. Trên Magisk, hãy dùng KsuWebUI hoặc MMRL.
+
+<a name="verify"></a>
+<details>
+<summary><b>Kiểm tra bản tải về (không bắt buộc)</b></summary>
+
+Mỗi bản phát hành có `SHA256SUMS.txt` và chữ ký Ed25519 của nó, `SHA256SUMS.txt.sig`. Đặt cả hai cạnh tệp ZIP rồi chạy:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3PT21foeARpvIgxNYB/1s+NymufED7kKouBKeg4bv8U=\n-----END PUBLIC KEY-----\n' > ihateads.pub
+openssl pkeyutl -verify -pubin -inkey ihateads.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+```
+
+Bạn sẽ thấy `ihateads-v…-universal.zip: OK` và `Signature Verified Successfully` (cần OpenSSL 3.0 trở lên). Trình cập nhật trong ứng dụng cũng kiểm tra như vậy trước khi cài bản cập nhật.
+
+</details>
 
 ## <a name="features"></a>Tính năng
 
@@ -148,9 +164,18 @@ IHateAds làm được cả tám điều, miễn phí theo giấy phép MIT. Dư
 
 Bốn thiết kế khác biệt thực sự, không chỉ là màu nhấn, chuyển đổi chỉ bằng một chạm trong **Settings → Appearance**. Thân thiện với AMOLED, có **16 ngôn ngữ** với hỗ trợ RTL đầy đủ.
 
+<div align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/home-dark.webp"><img src="../.github/assets/screens/home-light.webp" width="24%" alt="Trang chủ: trạng thái bảo vệ, tỷ lệ truy vấn bị chặn và 24 giờ qua"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/filters-dark.webp"><img src="../.github/assets/screens/filters-light.webp" width="24%" alt="Danh sách bộ lọc: các danh sách DNS kèm số quy tắc và lần cập nhật gần nhất"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/logs-dark.webp"><img src="../.github/assets/screens/logs-light.webp" width="24%" alt="Nhật ký DNS trực tiếp: mỗi truy vấn kèm ứng dụng, bị chặn hay được cho phép, Cho phép hoặc Chặn chỉ với một chạm"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/settings-dark.webp"><img src="../.github/assets/screens/settings-light.webp" width="24%" alt="Cài đặt: máy chủ DNS, lọc HTTPS, chứng chỉ và quyền riêng tư"></picture>
+</div>
+
+<div align="center"><sub>Trang chủ · Danh sách bộ lọc · Nhật ký truy vấn trực tiếp · Cài đặt, giao diện Swiss OLED (sáng hoặc tối theo giao diện GitHub của bạn). Dữ liệu mẫu.</sub></div>
+
 <div align="center"><img src="../.github/assets/design/themes.svg" width="640" alt="Bốn chủ đề WebUI dưới dạng mẫu màu: Spatial Glass, Swiss OLED, Material Expressive và Aurora Alive."></div>
 
-<sub>Các mẫu màu dùng chính màu sắc của từng chủ đề trong WebUI. Các tab: <b>Dashboard</b> · <b>Filters</b> · <b>HTTPS</b> · <b>Logs</b> · <b>Settings</b></sub>
+<sub>Các mẫu màu dùng chính màu sắc của từng chủ đề trong WebUI. Các tab: <b>Trang chủ</b> · <b>Bộ lọc</b> · <b>Ứng dụng</b> · <b>Nhật ký</b> · <b>Cài đặt</b></sub>
 
 <details>
 <summary><b>4 chủ đề và 16 ngôn ngữ</b></summary>
@@ -264,14 +289,29 @@ Chưa có. Việc đưa lên danh mục [KernelSU Modules](https://modules.kerne
 
 </details>
 
-<details>
-<summary><b>Có gì đó không hoạt động. Tôi nên thử gì?</b></summary>
+## <a name="troubleshooting"></a>Khắc phục sự cố
 
-1. Mở WebUI và kiểm tra xem tính năng bảo vệ đang **On** chưa.
-2. Chạm vào nút **Action** của module để làm mới các danh sách bộ lọc.
-3. Vẫn chưa được? Chuyển bảo vệ sang **Off** (internet vẫn hoạt động) và [mở một issue](https://github.com/baipinaaa/ihateads/issues) kèm theo mẫu điện thoại, phiên bản Android và trình quản lý root của bạn.
+- **Trang web hoặc ứng dụng bị lỗi.** Trong **Nhật ký**, tìm mục bị chặn và chạm **Cho phép**. Nếu chỉ một trang lỗi trong trình duyệt được lọc, thêm trang đó vào **Cài đặt → Bảo vệ → Lọc HTTPS & bỏ qua → Tên miền bỏ qua**. Nếu một ứng dụng lỗi sau khi bạn bật lọc HTTPS cho nó, tắt nó trong **Ứng dụng → HTTPS** rồi chạm **Lưu ứng dụng**; để ứng dụng hoàn toàn không bị lọc, thêm nó vào **Ứng dụng → Bỏ qua / VPN**.
+- **Vẫn còn quảng cáo.** Kiểm tra bảo vệ đang bật (**Trang chủ**) và chạm nút **Action** của mô-đun để cập nhật danh sách bộ lọc. Nếu DNS riêng của Android đặt theo tên máy chủ, hãy chuyển sang **Tắt** hoặc **Tự động**.
+- **Không có nút WebUI trên Magisk.** Chạm nút **Action** của mô-đun: nút này cập nhật danh sách và mở WebUI trong trình duyệt. KsuWebUI và MMRL cũng dùng được. Nếu WebUI báo đang bị khóa, hãy mở lại từ trình quản lý root.
+- **Chỉ chặn DNS.** Tắt **Cài đặt → Bảo vệ → Lọc HTTPS & bỏ qua → Cài CA gốc vào hệ thống**: không cài chứng chỉ nào và lọc HTTPS tạm dừng (xem [Câu hỏi thường gặp](#faq)).
+- **Nhật ký.** IHateAds không ghi tệp nhật ký; nhật ký chỉ nằm trong RAM. **Nhật ký** hiển thị mỗi truy vấn kèm ứng dụng. Khi một trang có vấn đề, **Cài đặt → Cài đặt nâng cao → Gỡ lỗi** ghi lại các yêu cầu được lọc (**Lưu tệp HAR** lưu tệp vào Download) và nhật ký theo từng trang.
+- **Báo lỗi.** [Mở một báo cáo lỗi](https://github.com/baipinaaa/ihateads/issues/new/choose) kèm điện thoại, phiên bản Android, trình quản lý root và phiên bản IHateAds. Tệp HAR hoặc ảnh chụp **Nhật ký** sẽ giúp ích; hãy xóa mọi thông tin cá nhân trước. Tắt bảo vệ vẫn giữ internet hoạt động trong lúc chờ.
 
-</details>
+## <a name="uninstall"></a>Gỡ cài đặt
+
+Gỡ IHateAds trong trình quản lý root (**Mô-đun**). Việc dọn dẹp chạy khi trình quản lý gỡ mô-đun, với hầu hết trình quản lý là ở lần khởi động lại kế tiếp.
+
+**Bị xóa:**
+- các quy tắc chuyển hướng và tường lửa (iptables / ip6tables), giao diện WireGuard và các tuyến của nó;
+- IHateAds Root CA và các chứng chỉ CA bạn thêm qua IHateAds, khỏi kho hệ thống và kho người dùng (các chứng chỉ CA khác vẫn giữ nguyên); Certificate Transparency trở về mặc định;
+- thư mục dữ liệu `/data/adb/ihateads/` (cài đặt, danh sách đã tải, thống kê).
+
+**Được giữ lại:**
+- một bản sao lưu, `/data/adb/ihateads-backup-<ngày>.tar.gz` (chỉ root đọc được): cài đặt và quy tắc riêng, hồ sơ WireGuard (kèm khóa), userscript, chứng chỉ CA của riêng bạn và IHateAds Root CA. Khi cài lại IHateAds, bản sao lưu được khôi phục ở lần khởi động đầu tiên. Chỉ giữ bản mới nhất, và bản cũ hơn 30 ngày sẽ bị xóa thay vì khôi phục.
+- nếu không ghi được bản sao lưu đó, cài đặt của bạn vẫn nằm trong `/data/adb/ihateads/` (chỉ danh sách và tệp lúc chạy bị xóa).
+
+Để xóa sạch, hãy xóa cả bản sao lưu: `su -c 'rm -f /data/adb/ihateads-backup-*.tar.gz'`.
 
 <a name="-if-ihateads-made-your-android-cleaner-and-faster-give-it-a-star"></a>
 <div align="center"><sub>Được xây dựng bằng Rust · <a href="../LICENSE">MIT</a> · <a href="../CHANGELOG.md">Nhật ký thay đổi</a> · <a href="https://github.com/baipinaaa/ihateads/issues">Báo cáo sự cố</a><br>Nếu IHateAds giúp điện thoại của bạn sạch sẽ hơn, một ⭐ sẽ giúp người khác tìm thấy nó.</sub></div>

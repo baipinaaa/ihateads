@@ -36,6 +36,10 @@ RUN_PID_FILE="${RUN_DIR}/.ihateads_daemon.pid"
 FAILOPEN_DIR="${RUN_DIR}/ihateads"
 RESTART_MARKER="${RUN_DIR}/.ihateads_restarting"
 START_FAILED_MARKER="${RUN_DIR}/.ihateads_start_failed"
+# Written by `iptables.sh stop` until it has verified that no redirect is left (busy xtables lock).
+IPT_DIRTY="${RUN_DIR}/.ihateads_ipt.dirty"
+# Same for `wireguard.sh stop` / `failopen` (tunnel chains and the kill switch).
+WG_DIRTY="${RUN_DIR}/.ihateads_wg.dirty"
 DEACTIVATED_MARKER="${RUN_DIR}/.ihateads_deactivated"
 SUPERVISOR_PID_FILE="${RUN_DIR}/.ihateads_supervisor.pid"
 USER_CACERTS="${IHATEADS_USER_CACERTS:-/data/misc/user/0/cacerts-added}"
@@ -141,6 +145,18 @@ fail_open() {
     return 0
 }
 
+# A teardown that could not finish (xtables lock busy) is repeated on every tick while no daemon
+# runs, also after giving up on respawns: a redirect to a dead daemon means no DNS for the phone.
+dirty_logged=0
+retry_dirty_failopen() {
+    [ -e "$IPT_DIRTY" ] || [ -e "$WG_DIRTY" ] || { dirty_logged=0; return 0; }
+    if [ "$dirty_logged" -eq 0 ]; then
+        log "rules not fully removed yet (xtables lock busy): retrying the fail-open every tick"
+        dirty_logged=1
+    fi
+    fail_open
+}
+
 # A PID from the pid file is ours only if it is alive, not a zombie and is ihateadsd
 # (catches PID reuse after the daemon died).
 daemon_alive() {
@@ -208,7 +224,34 @@ refresh_health_support() {
     [ "$_stamp" = "$HEALTH_BIN_STAMP" ] && return 0
     HEALTH_BIN_STAMP="$_stamp"
     HEALTH_SUPPORTED=0
-    "$DAEMON" --help 2>/dev/null </dev/null | grep -q -- '--health' && HEALTH_SUPPORTED=1
+    # Bounded like every other child: a binary that blocks (frozen cgroup, I/O stall, broken
+    # build) must never stop this last-resort watchdog. On a timeout the stamp is cleared, so
+    # the next probe asks again.
+    if command -v timeout >/dev/null 2>&1; then
+        _help="$(timeout 10 "$DAEMON" --help 2>/dev/null </dev/null)"
+        _hrc=$?
+    else
+        _help="$(run_bounded_out 10 "$DAEMON" --help)"
+        _hrc=$?
+    fi
+    case "$_hrc" in
+        124|137|143) HEALTH_BIN_STAMP=""; return 0 ;;
+    esac
+    case "$_help" in *--health*) HEALTH_SUPPORTED=1 ;; esac
+    return 0
+}
+
+# run_bounded_out <secs> <cmd...>: like run_bounded, but prints the child's stdout (no timeout
+# tool on this system). Returns 124 on timeout.
+run_bounded_out() {
+    _ro_t="$1"
+    shift
+    _ro_f="${RUN_DIR}/.ihateads_sup_out.$$"
+    run_bounded "$_ro_t" sh -c '"$@" > "$0" 2>/dev/null' "$_ro_f" "$@" 2>/dev/null
+    _ro_rc=$?
+    cat "$_ro_f" 2>/dev/null
+    rm -f "$_ro_f" 2>/dev/null
+    return "$_ro_rc"
 }
 
 # 0 = healthy or unknown, 1 = unresponsive (neither API nor DNS answered)
@@ -218,7 +261,7 @@ probe_health() {
     if command -v timeout >/dev/null 2>&1; then
         timeout 15 "$DAEMON" --health </dev/null >/dev/null 2>&1
     else
-        "$DAEMON" --health </dev/null >/dev/null 2>&1
+        run_bounded 15 "$DAEMON" --health
     fi
     rc=$?
     # 1 = no answer from API nor DNS; 124/137/143 = the probe itself hung (timeout)
@@ -226,6 +269,18 @@ probe_health() {
         1|124|137|143) return 1 ;;
     esac
     return 0
+}
+
+# After a live update the previous version (.iha_prev, about 11 MB) and post_update are kept so
+# service.sh can roll back when the new daemon dies or stops answering. The first good health
+# probe at least 2 min after the start (service.sh touches post_update then) ends that: delete
+# both, so the copy never stays on disk.
+end_update_probation() {
+    [ -f "$DATA_DIR/post_update" ] || return 0
+    [ -n "$(find "$DATA_DIR/post_update" -maxdepth 0 -mmin +2 2>/dev/null)" ] || return 0
+    rm -f "$DATA_DIR/post_update" 2>/dev/null
+    rm -rf "$MODDIR/.iha_prev" "$MODDIR/.iha_bad" 2>/dev/null
+    log "update confirmed healthy; previous version copy removed"
 }
 
 marker_fresh() {
@@ -447,6 +502,8 @@ while true; do
         if [ "$gone_seen" -ge 2 ]; then
             log "module files are gone: removing redirect rules (fail open) and exiting"
             fail_open
+            # Not verified complete (lock busy): stay and retry on the next tick.
+            { [ -e "$IPT_DIRTY" ] || [ -e "$WG_DIRTY" ]; } && continue
             break
         fi
         continue
@@ -459,6 +516,12 @@ while true; do
         off_seen=$((off_seen + 1))
         if [ "$off_seen" -ge 2 ] && [ ! -e "$DEACTIVATED_MARKER" ]; then
             deactivate
+        elif [ -e "$DEACTIVATED_MARKER" ]; then
+            [ -e "$IPT_DIRTY" ] && ipt stop
+            if [ -e "$WG_DIRTY" ]; then
+                _wg_sh="$(script_path wireguard.sh)"
+                [ -n "$_wg_sh" ] && run_bounded 90 sh "$_wg_sh" stop
+            fi
         fi
         continue
     fi
@@ -475,12 +538,13 @@ while true; do
     if [ -z "$pid" ]; then
         # No pid file = stopped on purpose (uninstall / user stop) unless the last start
         # failed: then keep retrying within the respawn budget.
-        [ -e "$START_FAILED_MARKER" ] || continue
+        [ -e "$START_FAILED_MARKER" ] || { retry_dirty_failopen; continue; }
     elif daemon_alive "$pid"; then
         LAST_DAEMON_PID="$pid"
         if [ $((ticks % HEALTH_EVERY)) -eq 0 ]; then
             if probe_health; then
                 health_fails=0
+                end_update_probation
                 continue
             fi
             health_fails=$((health_fails + 1))
@@ -510,7 +574,11 @@ while true; do
     now=$(cut -d. -f1 /proc/uptime 2>/dev/null || date +%s)
     if [ $((now - window_start)) -gt "$RESPAWN_WINDOW" ]; then respawns=0; window_start=$now; gave_up=0; fi
     # Already failed open and out of respawns: nothing to do until the window resets.
-    [ "$gave_up" -eq 1 ] && [ -z "$pid" ] && continue
+    # A teardown that did not finish is still repeated.
+    if [ "$gave_up" -eq 1 ] && [ -z "$pid" ]; then
+        retry_dirty_failopen
+        continue
+    fi
 
     # Daemon died / is wedged / never started: fail open first so the phone keeps internet.
     fail_open
@@ -519,7 +587,7 @@ while true; do
     if [ "$respawns" -lt "$RESPAWN_MAX" ]; then
         respawns=$((respawns + 1))
         log "respawning daemon (${respawns}/${RESPAWN_MAX})"
-        run_bounded 300 env IHATEADS_IMMEDIATE=1 IHATEADS_FROM_SUPERVISOR=1 sh "$MODDIR/service.sh"
+        run_bounded 300 env IHATEADS_IMMEDIATE=1 IHATEADS_FROM_SUPERVISOR=1 IHATEADS_RESPAWN=1 sh "$MODDIR/service.sh"
     elif [ "$gave_up" -eq 0 ]; then
         gave_up=1
         # Retry after the window even though there is no pid file any more.

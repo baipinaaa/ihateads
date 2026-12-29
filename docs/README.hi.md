@@ -19,7 +19,7 @@ KernelSU, Magisk और APatch के लिए एक root मॉड्यू�
 [![MIT License](https://img.shields.io/badge/license-MIT-8250df?style=flat)](../LICENSE)
 [![Total downloads](https://img.shields.io/github/downloads/baipinaaa/ihateads/total?style=flat&color=0e7490&label=downloads)](https://github.com/baipinaaa/ihateads/releases)
 
-[इंस्टॉल करें](#install) · [फ़ीचर](#features) · [तुलना](#compare) · [अक्सर पूछे जाने वाले प्रश्न](#faq)
+[इंस्टॉल करें](#install) · [फ़ीचर](#features) · [तुलना](#compare) · [अक्सर पूछे जाने वाले प्रश्न](#faq) · [समस्या समाधान](#troubleshooting) · [अनइंस्टॉल](#uninstall)
 
 </div>
 
@@ -32,6 +32,22 @@ KernelSU, Magisk और APatch के लिए एक root मॉड्यू�
 3. हो गया। सुरक्षा लगभग 2 सेकंड में शुरू हो जाती है, **बिना रीबूट के**।
 
 **WebUI खोलें:** KernelSU या APatch में IHateAds के बगल में **WebUI** पर टैप करें। Magisk पर KsuWebUI या MMRL का इस्तेमाल करें।
+
+<a name="verify"></a>
+<details>
+<summary><b>डाउनलोड की जाँच करें (वैकल्पिक)</b></summary>
+
+हर रिलीज़ में `SHA256SUMS.txt` और उसका Ed25519 सिग्नेचर `SHA256SUMS.txt.sig` होता है। दोनों को ZIP के पास रखें और चलाएँ:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3PT21foeARpvIgxNYB/1s+NymufED7kKouBKeg4bv8U=\n-----END PUBLIC KEY-----\n' > ihateads.pub
+openssl pkeyutl -verify -pubin -inkey ihateads.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+```
+
+आपको `ihateads-v…-universal.zip: OK` और `Signature Verified Successfully` दिखना चाहिए (OpenSSL 3.0 या नया चाहिए)। ऐप के अंदर का अपडेटर भी कोई अपडेट इंस्टॉल करने से पहले यही जाँच करता है।
+
+</details>
 
 ## <a name="features"></a>फ़ीचर
 
@@ -148,9 +164,18 @@ IHateAds ये आठों काम करता है, MIT के तहत
 
 चार बिल्कुल अलग डिज़ाइन, सिर्फ़ ऐक्सेंट रंग नहीं, जिन्हें **Settings → Appearance** में एक टैप से बदला जा सकता है। AMOLED के अनुकूल, **16 भाषाओं** में और पूरे RTL सपोर्ट के साथ।
 
+<div align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/home-dark.webp"><img src="../.github/assets/screens/home-light.webp" width="24%" alt="होम: सुरक्षा की स्थिति, ब्लॉक हुई क्वेरी का हिस्सा और पिछले 24 घंटे"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/filters-dark.webp"><img src="../.github/assets/screens/filters-light.webp" width="24%" alt="फ़िल्टर सूचियाँ: नियमों की संख्या और आख़िरी अपडेट के साथ DNS सूचियाँ"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/logs-dark.webp"><img src="../.github/assets/screens/logs-light.webp" width="24%" alt="लाइव DNS लॉग: हर क्वेरी उसके ऐप के साथ, ब्लॉक या अनुमति, एक टैप में अनुमति दें या ब्लॉक करें"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/settings-dark.webp"><img src="../.github/assets/screens/settings-light.webp" width="24%" alt="सेटिंग्स: DNS सर्वर, HTTPS फ़िल्टरिंग, सर्टिफ़िकेट और प्राइवेसी"></picture>
+</div>
+
+<div align="center"><sub>होम · फ़िल्टर सूचियाँ · लाइव क्वेरी लॉग · सेटिंग्स, Swiss OLED थीम में (आपकी GitHub थीम के अनुसार लाइट या डार्क)। नमूना डेटा।</sub></div>
+
 <div align="center"><img src="../.github/assets/design/themes.svg" width="640" alt="WebUI की चार थीम, रंगों के नमूनों के रूप में: Spatial Glass, Swiss OLED, Material Expressive और Aurora Alive।"></div>
 
-<sub>नमूनों में हर थीम के WebUI वाले अपने रंग इस्तेमाल हुए हैं। टैब: <b>Dashboard</b> · <b>Filters</b> · <b>HTTPS</b> · <b>Logs</b> · <b>Settings</b></sub>
+<sub>नमूनों में हर थीम के WebUI वाले अपने रंग इस्तेमाल हुए हैं। टैब: <b>होम</b> · <b>फ़िल्टर</b> · <b>ऐप्स</b> · <b>लॉग</b> · <b>सेटिंग्स</b></sub>
 
 <details>
 <summary><b>4 थीम और 16 भाषाएँ</b></summary>
@@ -264,14 +289,29 @@ cd module && zip -r -9 ../ihateads-universal.zip .
 
 </details>
 
-<details>
-<summary><b>कुछ काम नहीं कर रहा। मुझे क्या आज़माना चाहिए?</b></summary>
+## <a name="troubleshooting"></a>समस्या समाधान
 
-1. WebUI खोलें और जाँचें कि सुरक्षा **On** है।
-2. फ़िल्टर सूचियाँ रीफ़्रेश करने के लिए मॉड्यूल का **Action** बटन टैप करें।
-3. अब भी अटके हैं? सुरक्षा को **Off** करें (इंटरनेट चलता रहता है) और अपने फ़ोन मॉडल, Android वर्ज़न और root मैनेजर के साथ [एक issue खोलें](https://github.com/baipinaaa/ihateads/issues)।
+- **कोई साइट या ऐप ठीक से नहीं चल रहा।** **लॉग** में ब्लॉक हुई एंट्री ढूँढें और **अनुमति दें** पर टैप करें। अगर फ़िल्टर हो रहे ब्राउज़र में सिर्फ़ एक साइट टूटती है, तो उसे **सेटिंग्स → सुरक्षा → HTTPS फ़िल्टरिंग और बायपास → बायपास डोमेन** में जोड़ें। अगर किसी ऐप के लिए HTTPS फ़िल्टरिंग चालू करने के बाद वह टूट गया, तो **ऐप्स → HTTPS** में उसे बंद करें और **ऐप्स सेव करें** पर टैप करें; किसी ऐप को बिल्कुल फ़िल्टर न करने के लिए उसे **ऐप्स → बायपास / VPN** में जोड़ें।
+- **विज्ञापन अब भी दिखते हैं।** देखें कि सुरक्षा चालू है (**होम**) और फ़िल्टर सूचियाँ अपडेट करने के लिए मॉड्यूल के **Action** बटन पर टैप करें। अगर Android का प्राइवेट DNS किसी होस्टनेम पर सेट है, तो उसे **बंद** या **ऑटोमैटिक** करें।
+- **Magisk पर WebUI बटन नहीं है।** मॉड्यूल के **Action** बटन पर टैप करें: यह सूचियाँ अपडेट करता है और आपके ब्राउज़र में WebUI खोलता है। KsuWebUI और MMRL भी काम करते हैं। अगर WebUI कहे कि वह लॉक है, तो उसे रूट मैनेजर से फिर खोलें।
+- **सिर्फ़ DNS ब्लॉकिंग।** **सेटिंग्स → सुरक्षा → HTTPS फ़िल्टरिंग और बायपास → सिस्टम में रूट CA इंस्टॉल करें** बंद करें: कोई सर्टिफ़िकेट इंस्टॉल नहीं होता और HTTPS फ़िल्टरिंग रुक जाती है ([अक्सर पूछे जाने वाले प्रश्न](#faq) देखें)।
+- **लॉग।** IHateAds कोई लॉग फ़ाइल नहीं लिखता; लॉग सिर्फ़ RAM में रहते हैं। **लॉग** हर क्वेरी उसके ऐप के साथ दिखाता है। किसी पेज की समस्या के लिए **सेटिंग्स → एडवांस्ड सेटिंग → डीबग** फ़िल्टर हुई रिक्वेस्ट रिकॉर्ड करता है (**HAR फ़ाइल सेव करें** फ़ाइल को Download में रखता है) और हर पेज का लॉग भी।
+- **समस्या रिपोर्ट करें।** अपने फ़ोन, Android वर्ज़न, रूट मैनेजर और IHateAds वर्ज़न के साथ [बग रिपोर्ट खोलें](https://github.com/baipinaaa/ihateads/issues/new/choose)। HAR फ़ाइल या **लॉग** का स्क्रीनशॉट मदद करता है; पहले हर निजी जानकारी हटा दें। सुरक्षा बंद करने पर इंतज़ार के दौरान इंटरनेट चलता रहता है।
 
-</details>
+## <a name="uninstall"></a>अनइंस्टॉल
+
+अपने रूट मैनेजर (**Modules**) में IHateAds हटाएँ। सफ़ाई तब चलती है जब मैनेजर मॉड्यूल हटाता है, ज़्यादातर मैनेजर में अगले रीबूट पर।
+
+**हटाया जाता है:**
+- रीडायरेक्ट और फ़ायरवॉल नियम (iptables / ip6tables), WireGuard इंटरफ़ेस और उसके रूट;
+- IHateAds Root CA और IHateAds से जोड़े गए CA सर्टिफ़िकेट, सिस्टम और यूज़र स्टोर से (बाकी CA सर्टिफ़िकेट रहते हैं); Certificate Transparency डिफ़ॉल्ट पर लौट आता है;
+- डेटा फ़ोल्डर `/data/adb/ihateads/` (सेटिंग्स, डाउनलोड की गई सूचियाँ, आँकड़े)।
+
+**बचा रहता है:**
+- एक बैकअप, `/data/adb/ihateads-backup-<तारीख>.tar.gz` (सिर्फ़ रूट पढ़ सकता है): सेटिंग्स और अपने नियम, WireGuard प्रोफ़ाइल (उनकी कुंजियों के साथ), यूज़रस्क्रिप्ट, आपके अपने CA सर्टिफ़िकेट और IHateAds Root CA। IHateAds फिर से इंस्टॉल करने पर पहली शुरुआत में यह वापस आ जाता है। सिर्फ़ सबसे नया बैकअप रखा जाता है, और 30 दिन से पुराना बैकअप वापस लाने के बजाय मिटा दिया जाता है।
+- अगर वह बैकअप नहीं लिखा जा सका, तो आपकी सेटिंग्स `/data/adb/ihateads/` में रहती हैं (सिर्फ़ सूचियाँ और रनटाइम फ़ाइलें मिटती हैं)।
+
+सब कुछ हटाने के लिए बैकअप भी मिटाएँ: `su -c 'rm -f /data/adb/ihateads-backup-*.tar.gz'`।
 
 <a name="-if-ihateads-made-your-android-cleaner-and-faster-give-it-a-star"></a>
 <div align="center"><sub>Rust से बना · <a href="../LICENSE">MIT</a> · <a href="../CHANGELOG.md">चेंजलॉग</a> · <a href="https://github.com/baipinaaa/ihateads/issues">समस्या रिपोर्ट करें</a><br>अगर IHateAds ने आपके फ़ोन को साफ़-सुथरा बनाया है, तो एक ⭐ दूसरों को इसे ढूँढने में मदद करता है।</sub></div>

@@ -18,9 +18,11 @@ mod gm_xhr;
 mod https;
 mod icon_helper;
 mod list_schedule;
+mod network_tools;
 mod nordvpn;
 mod oem;
 mod proc_run;
+mod profiles;
 mod proxy;
 mod requester;
 mod scam;
@@ -28,6 +30,8 @@ mod sniblock;
 mod sockdiag;
 mod stats;
 mod tabclose;
+mod temporary;
+mod tile_pause;
 mod trusted_wifi;
 mod tuning;
 mod us_download;
@@ -306,7 +310,11 @@ async fn async_main() {
     // Create the WebUI token now (it used to appear only on the first API request), so the
     // Action button's `--update-lists` works on a fresh install before the WebUI was opened.
     let _ = crate::config::webui_token();
-    let tstatus = crate::config::apply_network_tuning(&cfg.tuning);
+    let tuning = cfg.tuning.clone();
+    let apply = move || crate::config::apply_network_tuning(&tuning);
+    let tstatus = tokio::task::spawn_blocking(apply)
+        .await
+        .unwrap_or_else(|_| crate::config::read_tuning_status());
     eprintln!(
         "[tuning] cc={} (bbr_avail={}) tfo={} wg_mtu={}",
         tstatus.congestion_control, tstatus.bbr_available, tstatus.tcp_fastopen, cfg.tuning.wg_mtu
@@ -381,6 +389,8 @@ async fn async_main() {
     // whole session. While it is down the phone stays online (fail open, owner rule).
     proxy::spawn_wireguard_watchdog(shared_config.clone());
     fw_newapps::spawn(shared_config.clone());
+    network_tools::spawn(shared_config.clone());
+    tile_pause::spawn(shared_config.clone());
     // Keep an active public SOCKS5/HTTP profile working: re-check it every minute and switch
     // to a fresh proxy from the maintained lists when it stops working.
     proxy::spawn_public_proxy_watchdog(shared_config.clone());
@@ -391,6 +401,8 @@ async fn async_main() {
     let stats = Stats::load_from_file(&crate::stats::stats_file());
     stats.set_logging_enabled(query_logging_enabled);
     stats.sync_live_counters();
+    profiles::spawn(shared_config.clone(), stats.clone());
+    api::auto_dns::spawn(shared_config.clone());
 
     // Periodic persistence (perf #4): the small counters file every 30 s when the numbers
     // moved, the full file (domain tables, logs, per-app tables) every 10 min, right after a

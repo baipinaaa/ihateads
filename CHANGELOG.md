@@ -1,8 +1,90 @@
+## [1.0.180]
+
+- **Fork sync**: brings in upstream changes from v1.0.166 through v1.0.179, including Website controls (Filters), optional Data usage counters and app limits, Protection profiles with scheduling, reusable DNS exceptions/local overrides/encrypted DNS provider selection and block preview, Certificates installation guidance, DNS provider icons, and the latest security and CI fixes.
+- **Fork update channel**: module metadata, `update.json`, README/docs, `module.yaml`, release checks and in-app repository links point to `baipinaaa/ihateads`; releases use the fork's GitHub Actions signing setup.
+- **Transparent app icon edges (fork fix kept)**: `.app-ico` and `.top-app-ico` in `module/webroot/style.css` keep a transparent background so launcher and notification icons do not show a dark square or grey border. The CSS cache-buster in `module/webroot/index.html` moves to `v=1178`.
+
+## [1.0.179]
+
+- **Website controls** (Filters): per-site settings for ad cleanup, link cleanup, cookie banners and userscripts, 5/15/60-minute pauses, and optional distraction filters. Everything is off until you turn it on.
+- **Data usage** (Settings → Network): optional traffic counters per app, daily or monthly app data limits, and hotspot client controls. Off by default; counts are estimates.
+- **Protection profiles**: switch between ready-made profiles (balanced, privacy, gaming, battery, family, DNS only) or on a schedule, and undo the last changes.
+- **DNS**: temporary exceptions that end by themselves, local address overrides for private networks, automatic choice of the fastest encrypted DNS provider, and a preview of what a filter list would block before you add it.
+
+## [1.0.178]
+
+- **Certificates**: while the IHateAds certificate is not in Android Settings yet, the page shows three short steps to install it, with an **Open Android Settings** button and **Check again**. When you come back from Android Settings, the status updates by itself.
+
+## [1.0.177]
+
+- **Under the hood**: test-only helpers are no longer built into the daemon, and unused code was removed. No change in behaviour.
+
+## [1.0.176]
+
+- **Apps → Bypass / VPN**: a **DNS** filter with its count shows only the apps whose DNS goes straight to the network. In **All**, apps with any Bypass, Game, DNS or VPN choice are listed first, each group in its usual order. A tap never moves the row; the new order shows when you change the filter, search or open the tab again. (#32)
+
+## [1.0.175]
+
+- **DNS**: the DNS server chooser shows each provider's own coloured icon (AdGuard, Cloudflare, Google, Quad9, Mullvad, Custom).
+
+## [1.0.174]
+
+- **Certificates**: a simpler page. The IHateAds certificate is on top, with whether it is installed in the system store and in Android Settings, and its two export buttons. The list of certificates in Android Settings now includes the IHateAds certificate, marked **IHateAds**.
+- **Look**: Swiss OLED is the default theme for anyone who has not picked one.
+
+## [1.0.173]
+
+- **Certificates**: Export user certificate and Export system certificate both save IHateAds's own certificate. The user file is a `.crt` you can install yourself in Android Settings. The system file is the one the module installs into the system trust store. Other certificates are not included.
+- **HTTPS filtering**: GCash and its payment services (gcash.com, mynt.xyz, alipay.com, alipayplus.com) are never decrypted, even when HTTPS filtering is on for the app. Ads are still blocked by DNS.
+
+## [1.0.172]
+
+- **Certificates**: the system trust store shows the module certificate by name. Export it, or export the CA certificates found in Android Settings, as a PEM file. The module's own certificate is not included in the user export.
+
+## [1.0.171]
+
+- **Dashboard**: the block rate shows since when it counts, the filter shortcut shows how many lists are on, and the 24-hour chart updates smoothly.
+- **Apps**: faster search by name, package or UID; only the open list is drawn; a failed load shows a Retry button instead of an empty page.
+- **Logs**: Allow, Block and Undo buttons carry a text label; the list, filters and app log show Retry when loading fails.
+- **Filter lists**: download progress shows in the Filter lists sheet, also for scheduled updates.
+- **Look**: compact category chips, better contrast in light and AMOLED modes, smoother motion, and labels that fit on narrow screens.
+
+## [1.0.170]
+
+- **App logs** keep the newest results when two refreshes finish out of order.
+- **KernelSU app names** continue loading if one batch fails. Affected apps keep their existing names.
+- **Module card** includes an offline animated banner. Some managers show a still image or only the description.
+
+## [1.0.169]
+
+- **Faster app lists in KernelSU**: the app list shows at once; app names from the manager are filled in shortly after, in small steps.
+- **Less to detect**: anti-adblock stand-ins for blocked script requests return empty content.
+- **Leaner requests**: blocked and filtered requests build their log entry only when the query log is on.
+- **Fixes**: long "Statistics" titles (French, Spanish, Portuguese, Russian) no longer run into the buttons beside them.
+
+## [1.0.168]
+
+- **Safer updates**: after an update the previous version is kept until the new one passes its first health check, and the module returns to it if the new version fails later; a rollback that stops half-way is undone instead of leaving a mixed module.
+- **Proxy by host name**: a SOCKS5 or HTTP proxy given by name is resolved without going through the module's own DNS, and the last good address is kept, so DNS no longer stalls when the proxy name cannot be looked up.
+- **Firewall and VPN**: stopping protection retries while the system firewall lock is busy and checks that every rule is gone; the WireGuard kill switch stays intact when rules cannot be added; "Block new apps" no longer treats installed apps as new after a partial app list.
+- **DNS**: malformed queries are answered at once, other request types are refused, and stray responses are dropped; the Private DNS host name is cached instead of looked up on every sync.
+- **Downloads**: filter lists and userscripts are fetched through your chosen DNS server, with a hardened fallback; file names and URLs with unusual characters work.
+- **Privacy**: blocked responses no longer carry an identifying header or comment; network recording hides credentials, caps its memory and frees it when stopped.
+- **Faster**: blocked script, style, image and frame stubs keep the connection open; the WebUI checks its token only for pages and uses a cached app list; WebUI access changes no longer rebuild every rule; the scam warning check takes no lock once temporary allows have ended.
+- **Fixes**: turning a network tuning option off restores the phone's own values; app names in logs follow reinstalled apps; inline userscripts escape HTML comment openers; the WebUI follows a custom API port inside root managers; the supervisor's start-up check can no longer hang.
+
+## [1.0.167]
+
+- **More room for lists**: smaller page titles, top bar, search fields and toolbars; Settings categories sit in one scrolling row and the Logs app filter shares a row with its buttons, so lists start about 100 px higher.
+
+## [1.0.166]
+
+- **Cleaner Apps page**: the HTTPS filtering switch and the certificate status now live only in Settings → HTTPS Filtering & Bypass; the Apps page shows just the app selection.
+
 ## [1.0.165]
 
-- **Fork sync**: brings in upstream changes from v1.0.140 through v1.0.164, including Trusted Wi-Fi saved-access-point pausing, security hardening (tap-only picker/installer/menu actions, per-start userscript paths, WebUI Content-Security-Policy, separate icon key), faster WebUI and DNS, lower memory use, and the latest release fixes.
-- **Fork update channel**: module metadata, `update.json`, README/docs, `module.yaml`, release checks and in-app repository links point to `baipinaaa/ihateads`; releases use the fork's GitHub Actions signing setup.
-- **Transparent app icon edges (fork fix kept)**: `.app-ico` and `.top-app-ico` in `module/webroot/style.css` keep a transparent background so launcher and notification icons do not show a dark square or grey border. The CSS cache-buster in `module/webroot/index.html` moves to `v=1165`.
+- **Smaller on disk**: after an update the previous version's copy is removed as soon as the new version has started, so the module takes about half the space it did.
+- **Smaller WebUI**: translations store the English text once instead of in every language file, about 0.6 MB less.
 
 ## [1.0.164]
 
@@ -192,9 +274,6 @@
 
 ## [1.0.139]
 
-- **Fork sync**: brings in upstream changes from v1.0.136 through v1.0.139 (site-script manager features, install pages for `.user.js` links, NordVPN profiles, system tool paths when started from a terminal app, and the NordVPN sign-out/server-fallback fixes).
-- **Fork update channel**: module metadata, `update.json`, README/docs, `module.yaml` and in-app repository links point to `baipinaaa/ihateads`; releases are built by GitHub Actions with the fork's signing setup.
-- **Transparent app icon edges (fork fix kept)**: `.app-ico` and `.top-app-ico` in `module/webroot/style.css` keep a transparent background so launcher and notification icons do not show a dark square or grey border. The CSS cache-buster in `module/webroot/index.html` moves to `v=1142`.
 - **NordVPN sign out removes the key everywhere (`src/nordvpn.rs`, `src/api.rs`)**: **Sign out** now also removes the key from the saved VPN settings, their backup copy and the tunnel file, and turns the VPN off if NordVPN was connected.
 - **Backup warning (WebUI)**: exporting a backup that contains VPN private keys first asks you to confirm and keep the file private.
 - **NordVPN after a restore (WebUI)**: when the NordVPN connection is present but you are not signed in (for example after restoring a backup), it is listed under Profiles, so it can be seen, used or removed.

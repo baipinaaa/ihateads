@@ -19,7 +19,7 @@ KernelSU, Magisk ve APatch için bir root modülü: DNS ve sayfa içi HTTPS filt
 [![MIT License](https://img.shields.io/badge/license-MIT-8250df?style=flat)](../LICENSE)
 [![Total downloads](https://img.shields.io/github/downloads/baipinaaa/ihateads/total?style=flat&color=0e7490&label=downloads)](https://github.com/baipinaaa/ihateads/releases)
 
-[Kurulum](#install) · [Özellikler](#features) · [Karşılaştırma](#compare) · [SSS](#faq)
+[Kurulum](#install) · [Özellikler](#features) · [Karşılaştırma](#compare) · [SSS](#faq) · [Sorun giderme](#troubleshooting) · [Kaldırma](#uninstall)
 
 </div>
 
@@ -32,6 +32,22 @@ KernelSU, Magisk ve APatch için bir root modülü: DNS ve sayfa içi HTTPS filt
 3. Bu kadar. Koruma, **yeniden başlatma gerekmeden** yaklaşık 2 saniyede devreye girer.
 
 **WebUI'yi açın:** KernelSU veya APatch'te IHateAds'in yanındaki **WebUI** düğmesine dokunun. Magisk'te KsuWebUI veya MMRL kullanın.
+
+<a name="verify"></a>
+<details>
+<summary><b>İndirmeyi doğrulama (isteğe bağlı)</b></summary>
+
+Her sürümde `SHA256SUMS.txt` ve onun Ed25519 imzası `SHA256SUMS.txt.sig` bulunur. İkisini ZIP'in yanına koyup çalıştırın:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3PT21foeARpvIgxNYB/1s+NymufED7kKouBKeg4bv8U=\n-----END PUBLIC KEY-----\n' > ihateads.pub
+openssl pkeyutl -verify -pubin -inkey ihateads.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+```
+
+`ihateads-v…-universal.zip: OK` ve `Signature Verified Successfully` görmelisiniz (OpenSSL 3.0 veya üstü gerekir). Uygulama içi güncelleyici, bir güncellemeyi kurmadan önce aynı kontrolü yapar.
+
+</details>
 
 ## <a name="features"></a>Özellikler
 
@@ -148,9 +164,18 @@ IHateAds sekizini birden yapar, MIT lisansıyla ücretsiz. Hosts dosyası tabanl
 
 Yalnızca vurgu renkleri değil, birbirinden tamamen farklı dört tasarım; **Settings → Appearance** altından tek dokunuşla değiştirilir. AMOLED dostu, tam RTL desteğiyle **16 dilde**.
 
+<div align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/home-dark.webp"><img src="../.github/assets/screens/home-light.webp" width="24%" alt="Ana sayfa: koruma durumu, engellenen sorgu oranı ve son 24 saat"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/filters-dark.webp"><img src="../.github/assets/screens/filters-light.webp" width="24%" alt="Filtre listeleri: kural sayısı ve son güncellemeyle DNS listeleri"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/logs-dark.webp"><img src="../.github/assets/screens/logs-light.webp" width="24%" alt="Canlı DNS kaydı: her sorgu uygulamasıyla, engellendi veya izin verildi, tek dokunuşla İzin ver veya Engelle"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/settings-dark.webp"><img src="../.github/assets/screens/settings-light.webp" width="24%" alt="Ayarlar: DNS sunucusu, HTTPS filtreleme, sertifikalar ve gizlilik"></picture>
+</div>
+
+<div align="center"><sub>Ana sayfa · Filtre listeleri · Canlı sorgu kayıtları · Ayarlar, Swiss OLED temasında (GitHub temanıza göre açık veya koyu). Örnek veriler.</sub></div>
+
 <div align="center"><img src="../.github/assets/design/themes.svg" width="640" alt="Renk örnekleri olarak dört WebUI teması: Spatial Glass, Swiss OLED, Material Expressive ve Aurora Alive."></div>
 
-<sub>Renk örnekleri her temanın WebUI'deki kendi renklerini kullanır. Sekmeler: <b>Dashboard</b> · <b>Filters</b> · <b>HTTPS</b> · <b>Logs</b> · <b>Settings</b></sub>
+<sub>Renk örnekleri her temanın WebUI'deki kendi renklerini kullanır. Sekmeler: <b>Ana sayfa</b> · <b>Filtreler</b> · <b>Uygulamalar</b> · <b>Kayıtlar</b> · <b>Ayarlar</b></sub>
 
 <details>
 <summary><b>4 tema ve 16 dil</b></summary>
@@ -264,14 +289,29 @@ Henüz değil. [KernelSU Modules](https://modules.kernelsu.org) kataloğunda ve 
 
 </details>
 
-<details>
-<summary><b>Bir şey çalışmıyor. Ne denemeliyim?</b></summary>
+## <a name="troubleshooting"></a>Sorun giderme
 
-1. WebUI'yi açın ve korumanın **On** durumda olduğunu kontrol edin.
-2. Filtre listelerini yenilemek için modülün **Action** düğmesine dokunun.
-3. Sorun devam mı ediyor? Korumayı **Off** konumuna getirin (internet çalışmaya devam eder) ve telefon modelinizi, Android sürümünüzü ve root yöneticinizi belirterek [bir issue açın](https://github.com/baipinaaa/ihateads/issues).
+- **Bir site veya uygulama bozuldu.** **Kayıtlar** bölümünde engellenen kaydı bulun ve **İzin ver** düğmesine dokunun. Filtrelenen bir tarayıcıda tek bir site bozuluyorsa onu **Ayarlar → Koruma → HTTPS filtreleme ve atlatma → Atlanan alan adları** altına ekleyin. Bir uygulama, HTTPS filtrelemesini açtıktan sonra bozulduysa **Uygulamalar → HTTPS** altında kapatıp **Uygulamaları kaydet** düğmesine dokunun; bir uygulamanın hiç filtrelenmemesi için onu **Uygulamalar → Atlat / VPN** altına ekleyin.
+- **Reklamlar hâlâ görünüyor.** Korumanın açık olduğunu kontrol edin (**Ana sayfa**) ve filtre listelerini güncellemek için modülün **Action** düğmesine dokunun. Android'in Özel DNS ayarı bir ana makine adına ayarlıysa onu **Kapalı** veya **Otomatik** yapın.
+- **Magisk'te WebUI düğmesi yok.** Modülün **Action** düğmesine dokunun: listeleri günceller ve WebUI'yi tarayıcınızda açar. KsuWebUI ve MMRL de çalışır. WebUI kilitli olduğunu söylerse onu kök yöneticisinden yeniden açın.
+- **Yalnızca DNS engelleme.** **Ayarlar → Koruma → HTTPS filtreleme ve atlatma → Kök CA’yı sisteme yükle** seçeneğini kapatın: hiçbir sertifika kurulmaz ve HTTPS filtreleme duraklar (bkz. [SSS](#faq)).
+- **Kayıtlar.** IHateAds günlük dosyası yazmaz; kayıtlar RAM'de kalır. **Kayıtlar** her sorguyu uygulamasıyla gösterir. Bir sayfa sorunu için **Ayarlar → Gelişmiş ayarlar → Hata ayıklama** filtrelenen istekleri (**HAR dosyasını kaydet** dosyayı Download klasörüne koyar) ve sayfa başına bir kaydı tutar.
+- **Sorun bildirme.** Telefonunuz, Android sürümünüz, kök yöneticiniz ve IHateAds sürümünüzle [bir hata raporu açın](https://github.com/baipinaaa/ihateads/issues/new/choose). Bir HAR dosyası veya **Kayıtlar** ekran görüntüsü yardımcı olur; önce kişisel her şeyi çıkarın. Korumayı kapatmak beklerken internetin çalışmasını sağlar.
 
-</details>
+## <a name="uninstall"></a>Kaldırma
+
+IHateAds'i kök yöneticinizden (**Modüller**) kaldırın. Temizlik, yönetici modülü kaldırdığında çalışır; çoğu yöneticide bir sonraki yeniden başlatmada.
+
+**Kaldırılanlar:**
+- yönlendirme ve güvenlik duvarı kuralları (iptables / ip6tables), WireGuard arayüzü ve rotaları;
+- IHateAds Root CA ve IHateAds üzerinden eklediğiniz CA sertifikaları, sistem ve kullanıcı depolarından (diğer CA sertifikaları kalır); Certificate Transparency varsayılana döner;
+- veri klasörü `/data/adb/ihateads/` (ayarlar, indirilen listeler, istatistikler).
+
+**Kalanlar:**
+- bir yedek, `/data/adb/ihateads-backup-<tarih>.tar.gz` (yalnızca root): ayarlar ve özel kurallar, WireGuard profilleri (anahtarlarıyla), userscript'ler, kendi CA sertifikalarınız ve IHateAds Root CA. IHateAds'i yeniden kurduğunuzda ilk başlatmada geri yüklenir. Yalnızca en yeni yedek tutulur; 30 günden eski bir yedek geri yüklenmez, silinir.
+- bu yedek yazılamazsa ayarlarınız `/data/adb/ihateads/` içinde kalır (yalnızca listeler ve çalışma dosyaları silinir).
+
+Her şeyi kaldırmak için yedeği de silin: `su -c 'rm -f /data/adb/ihateads-backup-*.tar.gz'`.
 
 <a name="-if-ihateads-made-your-android-cleaner-and-faster-give-it-a-star"></a>
 <div align="center"><sub>Rust ile geliştirildi · <a href="../LICENSE">MIT</a> · <a href="../CHANGELOG.md">Değişiklik günlüğü</a> · <a href="https://github.com/baipinaaa/ihateads/issues">Sorun bildir</a><br>IHateAds telefonunuzu temizlediyse, bir ⭐ başkalarının da onu bulmasına yardımcı olur.</sub></div>

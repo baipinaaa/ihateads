@@ -19,7 +19,7 @@ Um módulo root para KernelSU, Magisk e APatch: filtragem DNS e HTTPS dentro das
 [![MIT License](https://img.shields.io/badge/license-MIT-8250df?style=flat)](../LICENSE)
 [![Total downloads](https://img.shields.io/github/downloads/baipinaaa/ihateads/total?style=flat&color=0e7490&label=downloads)](https://github.com/baipinaaa/ihateads/releases)
 
-[Instalação](#install) · [Recursos](#features) · [Comparativo](#compare) · [Perguntas frequentes](#faq)
+[Instalação](#install) · [Recursos](#features) · [Comparativo](#compare) · [Perguntas frequentes](#faq) · [Solução de problemas](#troubleshooting) · [Desinstalar](#uninstall)
 
 </div>
 
@@ -32,6 +32,22 @@ Requer um celular com root no **Android 10–17+** com **KernelSU**, **APatch** 
 3. Pronto. A proteção começa em cerca de 2 segundos, **sem reiniciar**.
 
 **Abrir a WebUI:** toque em **WebUI** ao lado do IHateAds no KernelSU ou no APatch. No Magisk, use o KsuWebUI ou o MMRL.
+
+<a name="verify"></a>
+<details>
+<summary><b>Verificar um download (opcional)</b></summary>
+
+Cada versão traz `SHA256SUMS.txt` e a assinatura Ed25519 dele, `SHA256SUMS.txt.sig`. Coloque os dois ao lado do ZIP e execute:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3PT21foeARpvIgxNYB/1s+NymufED7kKouBKeg4bv8U=\n-----END PUBLIC KEY-----\n' > ihateads.pub
+openssl pkeyutl -verify -pubin -inkey ihateads.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+```
+
+Você deve ver `ihateads-v…-universal.zip: OK` e `Signature Verified Successfully` (requer OpenSSL 3.0 ou mais recente). O atualizador do app faz a mesma verificação antes de instalar uma atualização.
+
+</details>
 
 ## <a name="features"></a>Recursos
 
@@ -148,9 +164,18 @@ O IHateAds faz as oito coisas, de graça e sob a licença MIT. Veja como se comp
 
 Quatro designs realmente diferentes, não apenas cores de destaque, alternados com um toque em **Settings → Appearance**. Ideal para AMOLED, em **16 idiomas** com suporte completo a RTL.
 
+<div align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/home-dark.webp"><img src="../.github/assets/screens/home-light.webp" width="24%" alt="Início: status da proteção, parcela de consultas bloqueadas e as últimas 24 horas"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/filters-dark.webp"><img src="../.github/assets/screens/filters-light.webp" width="24%" alt="Listas de filtros: listas DNS com número de regras e última atualização"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/logs-dark.webp"><img src="../.github/assets/screens/logs-light.webp" width="24%" alt="Log de DNS ao vivo: cada consulta com o app, bloqueada ou permitida, com Permitir ou Bloquear em um toque"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="../.github/assets/screens/settings-dark.webp"><img src="../.github/assets/screens/settings-light.webp" width="24%" alt="Configurações: servidor DNS, filtragem HTTPS, certificados e privacidade"></picture>
+</div>
+
+<div align="center"><sub>Início · Listas de filtros · Logs de consultas ao vivo · Configurações, no tema Swiss OLED (claro ou escuro, como o seu tema do GitHub). Dados de exemplo.</sub></div>
+
 <div align="center"><img src="../.github/assets/design/themes.svg" width="640" alt="Os quatro temas da WebUI como amostras de cores: Spatial Glass, Swiss OLED, Material Expressive e Aurora Alive."></div>
 
-<sub>As amostras usam as cores de cada tema na própria WebUI. Abas: <b>Dashboard</b> · <b>Filters</b> · <b>HTTPS</b> · <b>Logs</b> · <b>Settings</b></sub>
+<sub>As amostras usam as cores de cada tema na própria WebUI. Abas: <b>Início</b> · <b>Filtros</b> · <b>Apps</b> · <b>Logs</b> · <b>Configurações</b></sub>
 
 <details>
 <summary><b>Os 4 temas e os 16 idiomas</b></summary>
@@ -264,14 +289,29 @@ Ainda não. A inclusão no catálogo do [KernelSU Modules](https://modules.kerne
 
 </details>
 
-<details>
-<summary><b>Algo não está funcionando. O que devo tentar?</b></summary>
+## <a name="troubleshooting"></a>Solução de problemas
 
-1. Abra a WebUI e confira se a proteção está **On**.
-2. Toque no botão **Action** do módulo para atualizar as listas de filtros.
-3. Ainda com problemas? Coloque a proteção em **Off** (a internet continua funcionando) e [abra uma issue](https://github.com/baipinaaa/ihateads/issues) informando o modelo do celular, a versão do Android e o gerenciador de root.
+- **Um site ou app quebrou.** Em **Logs**, encontre a entrada bloqueada e toque em **Permitir**. Se só um site quebra em um navegador filtrado, adicione-o em **Configurações → Proteção → Filtragem HTTPS e exceções → Domínios ignorados**. Se um app quebrou depois que você ativou a filtragem HTTPS para ele, desative-o em **Apps → HTTPS** e toque em **Salvar apps**; para nunca filtrar um app, adicione-o em **Apps → Ignorar / VPN**.
+- **Ainda aparecem anúncios.** Confira se a proteção está ativada (**Início**) e toque no botão **Action** do módulo para atualizar as listas de filtros. Se o DNS privado do Android estiver com um nome de host, mude para **Desativado** ou **Automático**.
+- **Sem botão WebUI no Magisk.** Toque no botão **Action** do módulo: ele atualiza as listas e abre a WebUI no navegador. KsuWebUI e MMRL também funcionam. Se a WebUI disser que está bloqueada, abra-a de novo pelo gerenciador root.
+- **Só bloqueio de DNS.** Desative **Configurações → Proteção → Filtragem HTTPS e exceções → Instalar CA raiz no sistema**: nenhum certificado é instalado e a filtragem HTTPS fica pausada (veja as [perguntas frequentes](#faq)).
+- **Logs.** O IHateAds não grava arquivo de log; os logs ficam na RAM. **Logs** mostra cada consulta com o app. Para um problema em uma página, **Configurações → Configurações avançadas → Depuração** grava as requisições filtradas (**Salvar arquivo HAR** salva o arquivo em Download) e um log por página.
+- **Relatar um problema.** [Abra um relatório de bug](https://github.com/baipinaaa/ihateads/issues/new/choose) com seu celular, versão do Android, gerenciador root e versão do IHateAds. Um arquivo HAR ou uma captura de **Logs** ajuda; remova antes qualquer dado pessoal. Desativar a proteção mantém a internet funcionando enquanto isso.
 
-</details>
+## <a name="uninstall"></a>Desinstalar
+
+Remova o IHateAds no seu gerenciador root (**Módulos**). A limpeza roda quando o gerenciador remove o módulo; na maioria, na próxima reinicialização.
+
+**É removido:**
+- as regras de redirecionamento e de firewall (iptables / ip6tables), a interface WireGuard e suas rotas;
+- a IHateAds Root CA e os certificados CA que você adicionou pelo IHateAds, dos repositórios do sistema e do usuário (outros certificados CA continuam); o Certificate Transparency volta ao padrão;
+- a pasta de dados `/data/adb/ihateads/` (configurações, listas baixadas, estatísticas).
+
+**Fica:**
+- um backup, `/data/adb/ihateads-backup-<data>.tar.gz` (só root): configurações e regras próprias, perfis WireGuard (com as chaves), userscripts, seus próprios certificados CA e a IHateAds Root CA. Ao instalar o IHateAds de novo, ele é restaurado na primeira inicialização. Só o backup mais recente é mantido, e um com mais de 30 dias é apagado em vez de restaurado.
+- se esse backup não puder ser gravado, suas configurações ficam em `/data/adb/ihateads/` (só as listas e os arquivos de execução são apagados).
+
+Para remover tudo, apague também o backup: `su -c 'rm -f /data/adb/ihateads-backup-*.tar.gz'`.
 
 <a name="-if-ihateads-made-your-android-cleaner-and-faster-give-it-a-star"></a>
 <div align="center"><sub>Feito com Rust · <a href="../LICENSE">MIT</a> · <a href="../CHANGELOG.md">Changelog</a> · <a href="https://github.com/baipinaaa/ihateads/issues">Relatar um problema</a><br>Se o IHateAds deixou seu celular mais limpo, uma ⭐ ajuda outras pessoas a encontrá-lo.</sub></div>

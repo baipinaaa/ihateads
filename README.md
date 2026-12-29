@@ -19,7 +19,7 @@ A root module for KernelSU, Magisk and APatch: DNS and in-page HTTPS filtering, 
 [![MIT License](https://img.shields.io/badge/license-MIT-8250df?style=flat)](LICENSE)
 [![Total downloads](https://img.shields.io/github/downloads/baipinaaa/ihateads/total?style=flat&color=0e7490&label=downloads)](https://github.com/baipinaaa/ihateads/releases)
 
-[Install](#install) · [Features](#features) · [Compare](#compare) · [FAQ](#faq)
+[Install](#install) · [Features](#features) · [Compare](#compare) · [FAQ](#faq) · [Troubleshooting](#troubleshooting) · [Uninstall](#uninstall)
 
 </div>
 
@@ -32,6 +32,24 @@ Needs a rooted phone on **Android 10–17+** with **KernelSU**, **APatch** or **
 3. Done. Protection starts in about 2 seconds, with **no reboot**.
 
 **Open the WebUI:** tap **WebUI** next to IHateAds in KernelSU or APatch. On Magisk, use KsuWebUI or MMRL.
+
+The module includes an offline animated banner. Some managers show a still image or only the text description.
+
+<a name="verify"></a>
+<details>
+<summary><b>Verify a download (optional)</b></summary>
+
+Each release has `SHA256SUMS.txt` and its Ed25519 signature `SHA256SUMS.txt.sig`. Put both next to the ZIP and run:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3PT21foeARpvIgxNYB/1s+NymufED7kKouBKeg4bv8U=\n-----END PUBLIC KEY-----\n' > ihateads.pub
+openssl pkeyutl -verify -pubin -inkey ihateads.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+```
+
+You should see `ihateads-v…-universal.zip: OK` and `Signature Verified Successfully` (needs OpenSSL 3.0 or newer). The in-app updater runs the same check before it installs an update.
+
+</details>
 
 ## <a name="-1-click-experience--everything-in-one-tap"></a>Features
 
@@ -148,15 +166,24 @@ IHateAds does all eight, free under MIT. Here is how a hosts-file blocker, a VPN
 
 Four distinct designs, not just accent colors, switched in one tap under **Settings → Appearance**. AMOLED-friendly, in **16 languages** with full RTL.
 
+<div align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/screens/home-dark.webp"><img src=".github/assets/screens/home-light.webp" width="24%" alt="Home: protection status, share of blocked lookups and the last 24 hours"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/screens/filters-dark.webp"><img src=".github/assets/screens/filters-light.webp" width="24%" alt="Filter Lists: DNS lists with rule counts and last update"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/screens/logs-dark.webp"><img src=".github/assets/screens/logs-light.webp" width="24%" alt="Live DNS log: each lookup with its app, blocked or allowed, and a one-tap Allow or Block"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/screens/settings-dark.webp"><img src=".github/assets/screens/settings-light.webp" width="24%" alt="Settings: DNS server, HTTPS filtering, certificates and privacy"></picture>
+</div>
+
+<div align="center"><sub>Home · Filter Lists · Live Query Logs · Settings, in the Swiss OLED theme (light or dark, like your GitHub theme). Sample data.</sub></div>
+
 <div align="center"><img src=".github/assets/design/themes.svg" width="640" alt="The four WebUI themes as color swatches: Spatial Glass, Swiss OLED, Material Expressive and Aurora Alive."></div>
 
-<sub>Swatches use each theme's own colors from the WebUI. Tabs: <b>Dashboard</b> · <b>Filters</b> · <b>HTTPS</b> · <b>Logs</b> · <b>Settings</b></sub>
+<sub>Swatches use each theme's own colors from the WebUI. Tabs: <b>Home</b> · <b>Filters</b> · <b>Apps</b> · <b>Logs</b> · <b>Settings</b></sub>
 
 <details>
 <summary><b>The 4 themes and 16 languages</b></summary>
 
-- **Spatial Glass** (default): split hero card, translucent glass surfaces, floating pill dock.
-- **Swiss OLED**: light or pure `#000` dark (follows your phone by default, or pick **Light** / **Dark**), with an animated protection dial, interactive hourly charts, Home shortcuts for your favourite settings and settings that open as floating popups.
+- **Spatial Glass**: split hero card, translucent glass surfaces, floating pill dock.
+- **Swiss OLED** (default): light or pure `#000` dark (follows your phone by default, or pick **Light** / **Dark**), with an animated protection dial, interactive hourly charts, Home shortcuts for your favourite settings and settings that open as floating popups.
 - **Material Expressive**: Material 3 tonal containers with a shape-morphing power button.
 - **Aurora Alive**: animated ambient hero with orbital status chips.
 
@@ -243,8 +270,9 @@ Yes. It handles both Conscrypt APEX (`/apex/com.android.conscrypt/cacerts`) and 
 
 Yes, with no extra module. Open **Settings → Protection → Certificates**:
 
-- **Add certificate**: upload or paste a PEM, DER, CRT / CER, P7B / P7C, P12 / PFX (asks for its password) or Android `<hash>.0` file. IHateAds checks it, shows its subject, issuer, expiry and SHA-256 fingerprint, and puts it into the system store (Conscrypt APEX on Android 14+, `/system/etc/security/cacerts` before) with no reboot. A certificate that is not marked as a CA gets a warning, and you decide.
-- **Trust user certificates**: also trusts every CA you installed in Android Settings (all users and work profiles), and follows when you add or remove one there.
+- **IHateAds certificate** (top card): its name and whether it is installed in the **System store** and in **Android Settings (User)**. **Export .crt** saves it as a file you can install yourself in Android Settings → Security → Encryption & credentials → Install a certificate → CA certificate. **Export system file** saves the same certificate as the `<hash>.0` file the module places in the system store. Neither file includes any other certificate.
+- **Certificates in Android Settings**: every CA installed there, the IHateAds certificate marked **IHateAds**. The switch also trusts them in every app (all users and work profiles), and follows when you add or remove one there.
+- **Your certificates → Add certificate**: upload or paste a PEM, DER, CRT / CER, P7B / P7C, P12 / PFX (asks for its password) or Android `<hash>.0` file. IHateAds checks it, shows its subject, issuer, expiry and SHA-256 fingerprint, and puts it into the system store (Conscrypt APEX on Android 14+, `/system/etc/security/cacerts` before) with no reboot. A certificate that is not marked as a CA gets a warning, and you decide.
 
 Only add certificates you trust: a trusted CA can read the HTTPS traffic it is used for. Removing a certificate, switching the setting off, disabling or uninstalling IHateAds takes out only what IHateAds added; your certificates in Android Settings are never changed.
 
@@ -264,14 +292,29 @@ Not yet. Listing in the [KernelSU Modules](https://modules.kernelsu.org) catalog
 
 </details>
 
-<details>
-<summary><b>Something isn't working. What should I try?</b></summary>
+## <a name="troubleshooting"></a>Troubleshooting
 
-1. Open the WebUI and check that protection is **On**.
-2. Tap the module's **Action** button to refresh the filter lists.
-3. Still stuck? Switch protection **Off** (the internet keeps working) and [open an issue](https://github.com/baipinaaa/ihateads/issues) with your phone model, Android version and root manager.
+- **A site or app breaks.** In **Logs**, find the blocked entry and tap **Allow**. If one site breaks in a filtered browser, add it to **Settings → Protection → HTTPS Filtering & Bypass → Bypassed Domains**. If an app breaks after you turned on HTTPS filtering for it, switch it off under **Apps → HTTPS** and tap **Save Apps**; to leave an app fully unfiltered, add it under **Apps → Bypass / VPN**.
+- **Ads still show.** Check that protection is on (**Home**) and tap the module's **Action** button to update the filter lists. If Android's Private DNS is set to a hostname, set it to **Off** or **Automatic**.
+- **No WebUI button on Magisk.** Tap the module's **Action** button: it updates the lists and opens the WebUI in your browser. KsuWebUI and MMRL work too. If the WebUI says it is locked, open it again from the root manager.
+- **DNS blocking only.** Turn off **Settings → Protection → HTTPS Filtering & Bypass → Install Root CA in System**: no certificate is installed and HTTPS filtering pauses (see the [FAQ](#faq)).
+- **Logs.** IHateAds writes no log file; logs stay in RAM. **Logs** shows every lookup with its app. For a page problem, **Settings → Advanced settings → Debug** records the filtered requests (**Save HAR file** puts the file in Download) and a per-page log.
+- **Report a problem.** [Open a bug report](https://github.com/baipinaaa/ihateads/issues/new/choose) with your phone, Android version, root manager and IHateAds version. A HAR file or a screenshot of **Logs** helps; remove anything personal first. Switching protection off keeps the internet working while you wait.
 
-</details>
+## <a name="uninstall"></a>Uninstall
+
+Remove IHateAds in your root manager (**Modules**). The cleanup runs when the manager removes the module, on most managers at the next reboot.
+
+**Removed:**
+- the redirect and firewall rules (iptables / ip6tables), the WireGuard interface and its routes;
+- the IHateAds Root CA and the CA certificates you added through IHateAds, from the system and user stores (other CA certificates stay); Certificate Transparency goes back to the default;
+- the data folder `/data/adb/ihateads/` (settings, downloaded lists, stats).
+
+**Kept:**
+- one backup, `/data/adb/ihateads-backup-<date>.tar.gz` (root only): settings and custom rules, WireGuard profiles (with their keys), userscripts, your own CA certificates and the IHateAds Root CA. Installing IHateAds again restores it on the first start. Only the newest backup is kept, and one older than 30 days is deleted instead of restored.
+- if that backup cannot be written, your settings stay in `/data/adb/ihateads/` (only lists and runtime files are deleted).
+
+To remove everything, also delete the backup: `su -c 'rm -f /data/adb/ihateads-backup-*.tar.gz'`.
 
 <a name="-if-ihateads-made-your-android-cleaner-and-faster-give-it-a-star"></a>
 <div align="center"><sub>Built with Rust · <a href="LICENSE">MIT</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="https://github.com/baipinaaa/ihateads/issues">Report an issue</a><br>If IHateAds made your phone cleaner, a ⭐ helps others find it.</sub></div>

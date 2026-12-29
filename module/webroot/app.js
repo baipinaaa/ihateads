@@ -6,11 +6,22 @@
   const t = (window.I18N && window.I18N.t) || ((k, v) => String(k).replace(/\{(\w+)\}/g, (m, x) => (v && x in v ? v[x] : m)));
   const LOCALE = (window.I18N && window.I18N.lang) || undefined;
 
-  const API_BASE =
+  // Served by the daemon itself (browser / Magisk Action): same origin. Inside a root manager the
+  // page is served by the manager and talks to the daemon's loopback port: 15380, or the
+  // "api_port" of config.json, which the root bridge reads with the token (kept for this tab).
+  const SAME_ORIGIN_API =
     location.protocol.startsWith('http') &&
-    (location.hostname === '127.0.0.1' || location.hostname === 'localhost' || location.port === '15380')
-      ? ''
-      : 'http://127.0.0.1:15380';
+    (location.hostname === '127.0.0.1' || location.hostname === 'localhost' || location.port === '15380');
+  let API_BASE = SAME_ORIGIN_API ? '' : 'http://127.0.0.1:15380';
+  function setApiPort(p) {
+    const v = String(p == null ? '' : p).trim();
+    if (SAME_ORIGIN_API || !/^[0-9]{1,5}$/.test(v)) return;
+    const n = Number(v);
+    if (n < 1 || n > 65535) return;
+    API_BASE = `http://127.0.0.1:${n}`;
+    try { sessionStorage.setItem('ihateads_api_port', String(n)); } catch {}
+  }
+  try { setApiPort(sessionStorage.getItem('ihateads_api_port')); } catch {}
 
   // When the WebUI is opened through the root manager, index.html is served by
   // the manager itself and window.__WEBUI_TOKEN is never injected by the
@@ -32,8 +43,17 @@
   // Inside KernelSU / APatch / MMRL WebUI the manager exposes a root shell bridge.
   // Read the token straight from disk as root: this works whatever the manager's
   // package name is, so the daemon's UID allow-list is no longer a single point of failure.
-  const TOKEN_CMD = 'cat /data/adb/ihateads/webui_token 2>/dev/null';
+  // Line 2: a custom "api_port" (top-level key only, read with iptables.sh's JSON reader), only
+  // when config.json mentions one, so the common case costs nothing extra.
+  const TOKEN_CMD = "echo \"$(cat /data/adb/ihateads/webui_token 2>/dev/null)\"; grep -q '\"api_port\"' /data/adb/ihateads/config.json 2>/dev/null && IHATEADS_IPT_LIB=1 sh -c '. \"$0\"; json_get_top_scalar api_port' /data/adb/modules/ihateads/scripts/iptables.sh 2>/dev/null || :";
   const TOKEN_RE = /^[0-9a-f]{32}$/i;
+  // stdout of TOKEN_CMD -> the token ('' when invalid); a valid port on line 2 is applied.
+  function parseTokenOut(out) {
+    const lines = String(out || '').split('\n');
+    if (lines.length > 1) setApiPort(lines[1]);
+    const tok = (lines[0] || '').trim();
+    return TOKEN_RE.test(tok) ? tok : '';
+  }
   function rootBridge() {
     try {
       if (window.ksu && typeof window.ksu.exec === 'function') return window.ksu;
@@ -52,7 +72,7 @@
     const sync = () => {
       try {
         const out = bridge.exec(TOKEN_CMD);
-        return typeof out === 'string' && TOKEN_RE.test(out.trim()) ? out.trim() : '';
+        return typeof out === 'string' ? parseTokenOut(out) : '';
       } catch {
         return '';
       }
@@ -63,8 +83,7 @@
       window[cb] = (errno, stdout) => {
         clearTimeout(timer);
         delete window[cb];
-        const tok = String(stdout || '').trim();
-        resolve(TOKEN_RE.test(tok) ? tok : '');
+        resolve(parseTokenOut(stdout));
       };
       try {
         bridge.exec(TOKEN_CMD, '{}', cb);
@@ -279,7 +298,7 @@
   }
 
   function applyUiTheme(key) {
-    const k = UI_THEMES[key] ? key : 'spatial';
+    const k = UI_THEMES[key] ? key : 'editorial';
     const prevLight = swissLight();
     document.documentElement.setAttribute('data-ui-theme', k);
     syncThemeColor();
@@ -331,6 +350,7 @@
       tag: t('Adblock'),
       tagCls: 'cat-privacy',
       icon: '<path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm-1 14l-3.5-3.5 1.41-1.41L11 13.17l4.59-4.58L17 10l-6 6z"/>',
+      logo: '<rect width="24" height="24" rx="6" fill="#68BC71"/><path d="M12 4.5 6 6.8v4.6c0 3.8 2.6 7.1 6 8.1 3.4-1 6-4.3 6-8.1V6.8z" fill="#fff"/><path d="m9.2 12.1 2 2 3.8-4" fill="none" stroke="#68BC71" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>',
       endpoints: {
         doh: 'https://dns.adguard-dns.com/dns-query',
         dot: 'tls://dns.adguard-dns.com:853',
@@ -344,6 +364,7 @@
       tag: t('Speed'),
       tagCls: 'cat-dns',
       icon: '<path d="M7 2v11h3v9l7-12h-4l4-8z"/>',
+      logo: '<rect width="24" height="24" rx="6" fill="#fff"/><path d="M7.6 17.2h9.6a3.1 3.1 0 0 0 .3-6.2 5.3 5.3 0 0 0-10.1-1.3 3.8 3.8 0 0 0 .2 7.5z" fill="#F38020"/><path d="M15.4 17.2h2a2.2 2.2 0 0 0 .4-4.4 3.7 3.7 0 0 1-2.4 4.4z" fill="#FBAD41"/>',
       endpoints: {
         doh: 'https://cloudflare-dns.com/dns-query',
         dot: 'tls://1.1.1.1:853',
@@ -357,6 +378,7 @@
       tag: t('Stable'),
       tagCls: 'cat-mobile',
       icon: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/>',
+      logo: '<rect width="24" height="24" rx="6" fill="#fff"/><path d="M17.8 12.2c0-.4 0-.8-.1-1.2H12v2.3h3.3a2.8 2.8 0 0 1-1.2 1.8v1.5h2c1.1-1.1 1.7-2.6 1.7-4.4z" fill="#4285F4"/><path d="M12 18.2c1.6 0 3-.5 4-1.5l-2-1.5c-.5.4-1.2.6-2 .6-1.6 0-2.9-1-3.3-2.4H6.6v1.5A6.1 6.1 0 0 0 12 18.2z" fill="#34A853"/><path d="M8.7 13.4a3.6 3.6 0 0 1 0-2.8V9.1H6.6a6.1 6.1 0 0 0 0 5.8z" fill="#FBBC05"/><path d="M12 8.2c.9 0 1.7.3 2.3.9l1.8-1.7A6.1 6.1 0 0 0 6.6 9.1l2.1 1.5c.4-1.4 1.7-2.4 3.3-2.4z" fill="#EA4335"/>',
       endpoints: {
         doh: 'https://dns.google/dns-query',
         dot: 'tls://dns.google:853',
@@ -370,6 +392,7 @@
       tag: t('Malware'),
       tagCls: 'cat-security',
       icon: '<path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/>',
+      logo: '<rect width="24" height="24" rx="6" fill="#D7266A"/><text x="12" y="16.4" font-size="11.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-weight="800" text-anchor="middle" fill="#fff">Q9</text>',
       endpoints: {
         doh: 'https://dns.quad9.net/dns-query',
         dot: 'tls://dns.quad9.net:853',
@@ -383,6 +406,7 @@
       tag: t('Privacy'),
       tagCls: 'cat-cosmetic',
       icon: '<path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1s3.1 1.39 3.1 3.1v2z"/>',
+      logo: '<rect width="24" height="24" rx="6" fill="#192E45"/><text x="12" y="16.8" font-size="13" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-weight="800" text-anchor="middle" fill="#FFD524">M</text>',
       endpoints: {
         doh: 'https://adblock.dns.mullvad.net/dns-query',
         dot: 'tls://adblock.dns.mullvad.net:853',
@@ -395,6 +419,7 @@
       tag: t('Manual'),
       tagCls: 'badge',
       icon: '<path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a.996.996 0 000-1.41l-2.34-2.34a.996.996 0 00-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/>',
+      logo: '<rect width="24" height="24" rx="6" fill="#5B6170"/><path d="M6.5 15.6v2h2l6.3-6.3-2-2zm10.4-5.5a.6.6 0 0 0 0-.8l-1.2-1.2a.6.6 0 0 0-.8 0l-1 1 2 2z" fill="#fff"/>',
       endpoints: {},
     },
   ];
@@ -638,6 +663,9 @@
     appFilter: 'all',
     fwFilter: 'all',
     exclFilter: 'all',
+    // Apps with any Bypass / Game / DNS / VPN choice, listed first in All. Taken when the list
+    // opens, the filter or search changes, so a row never jumps away from the finger on a tap.
+    exclPinned: null,
     appsMode: 'mitm',
     logs: [],
     logFilter: 'all',
@@ -698,7 +726,7 @@
       const sel = p.id === state.selectedProvider;
       return `<button type="button" class="provider-card${sel ? ' selected' : ''}" data-provider="${p.id}" role="radio" aria-checked="${sel}">
         <div class="provider-head">
-          <span class="provider-ico"><svg viewBox="0 0 24 24" aria-hidden="true">${p.icon}</svg></span>
+          <span class="provider-ico${p.logo ? ' provider-logo' : ''}"><svg viewBox="0 0 24 24" aria-hidden="true">${p.logo || p.icon}</svg></span>
           <span class="provider-tag ${p.tagCls}">${p.tag}</span>
         </div>
         <div class="provider-name">${esc(p.name)}</div>
@@ -873,13 +901,13 @@
       sw.checked = trustOn;
       sw.disabled = forcedOff;
     }
-    ['https-toggle', 'settings-https-toggle'].forEach((id) => {
+    ['settings-https-toggle'].forEach((id) => {
       const el = $(id);
       if (!el) return;
       el.checked = trustOn && mitmPref;
       el.disabled = !trustOn;
     });
-    ['ca-trust-hint', 'settings-ca-trust-hint'].forEach((id) => {
+    ['settings-ca-trust-hint'].forEach((id) => {
       const el = $(id);
       if (el) el.classList.toggle('hidden', trustOn);
     });
@@ -1119,6 +1147,12 @@
   }
 
   function setProtectionUI(enabled) {
+    const power = $('master-power');
+    if (power.dataset.ready && state.enabled !== !!enabled && !document.hidden && smoothOrAuto() === 'smooth') {
+      power.animate?.([{ scale: '1' }, { scale: '1.07', offset: .36 }, { scale: '1' }],
+        { duration: 330, easing: 'ease-out' });
+    }
+    power.dataset.ready = '1';
     state.enabled = !!enabled;
     $('master-power').setAttribute('aria-pressed', String(state.enabled));
     const txt = state.enabled ? t('Protected') : t('Paused');
@@ -1136,6 +1170,19 @@
     applyThemeState();
   }
 
+  function renderListCount(status) {
+    const lists = state.config?.filter_lists || [];
+    const update = status?.lists_update;
+    const label = $('orbit-rules-count');
+    if (update?.running || update?.initial) {
+      label.textContent = $('rules-badge').textContent;
+    } else {
+      label.textContent = lists.length
+        ? t('Lists {done}/{total}', { done: lists.filter(l => l.enabled).length, total: lists.length })
+        : t('Filter Lists');
+    }
+  }
+
   // Lists download (first start or any running update): show it live everywhere a rule
   // count would otherwise look final (top badge, hero, orbit chip, Filters row, buttons).
   function renderListsUpdate(s, totalRules) {
@@ -1145,6 +1192,7 @@
     const luInitial = !!lu.initial;
     const luTotal = Number(lu.total) || 0;
     const luDone = Math.min(Number(lu.done) || 0, luTotal);
+    if (luRunning && !state.listsRunning && !state.listUpdating && !$("category-sheet")?.classList.contains("hidden")) loadListSchedule();
     const luText = luRunning
       ? (luTotal ? t('Lists {done}/{total}', { done: luDone, total: luTotal }) : t('Downloading filter lists…'))
       : t('Lists not downloaded');
@@ -1165,15 +1213,7 @@
       }
     }
     if ($('stat-rules')) $('stat-rules').textContent = fmt(totalRules);
-    if ($('orbit-rules-count')) {
-      $('orbit-rules-count').textContent = luInitial
-        ? luText
-        : totalRules >= 1000000
-          ? fmtCompact(totalRules, `${(totalRules / 1000000).toFixed(1)}M`)
-          : totalRules >= 1000
-            ? fmtCompact(totalRules, `${Math.round(totalRules / 1000)}K`)
-            : fmt(totalRules);
-    }
+    renderListCount(s);
     const flPill = $('filter-lists-pill');
     if (flPill) {
       flPill.textContent = showLists ? luText : t('Active');
@@ -1235,9 +1275,6 @@
     const trustOn = s.ca_trust_effective !== undefined ? !!s.ca_trust_effective : true;
     const caTxt = !trustOn ? t('Off') : s.ca_installed ? t('CA Installed') : t('Not Installed');
     const caCls = `pill ${!trustOn ? 'pill-off' : s.ca_installed ? 'pill-on' : 'pill-warn'}`;
-    const ca = $('ca-badge');
-    ca.textContent = caTxt;
-    ca.className = caCls;
     const sca = $('settings-ca-badge');
     sca.textContent = caTxt;
     sca.className = caCls;
@@ -1370,16 +1407,21 @@
     $('act-detail').classList.toggle('hidden', !sumT);
     const max = Math.max(1, ...buckets.map((b) => b.total || 0));
     if ($('act-axis-mid')) $('act-axis-mid').textContent = t('{n}h ago', { n: 12 });
-    chart.innerHTML = buckets
-      .map((b, i) => {
-        const tot = b.total || 0;
-        const bl = Math.min(tot, b.blocked || 0);
-        const hA = ((tot - bl) / max) * 100;
-        const hB = (bl / max) * 100;
-        const when = i === buckets.length - 1 ? t('this hour') : t('{n}h ago', { n: buckets.length - 1 - i });
-        return `<div class="act-col${i === buckets.length - 1 ? ' now' : ''}" title="${esc(`${when}: ${t('{n} queries', { n: Math.round(tot) })}, ${t('{n} blocked', { n: Math.round(bl) })}`)}"><i class="seg-a" style="height:${hA.toFixed(1)}%"></i><i class="seg-b" style="height:${hB.toFixed(1)}%"></i></div>`;
-      })
-      .join('');
+    // Keep columns mounted so only changed heights transition on a live refresh.
+    if (chart.childElementCount !== buckets.length) {
+      chart.innerHTML = buckets.map((_, i) =>
+        `<div class="act-col${i === buckets.length - 1 ? ' now' : ''}"><i class="seg-a"></i><i class="seg-b"></i></div>`
+      ).join('');
+    }
+    buckets.forEach((b, i) => {
+      const col = chart.children[i];
+      const tot = b.total || 0;
+      const bl = Math.min(tot, b.blocked || 0);
+      const when = i === buckets.length - 1 ? t('this hour') : t('{n}h ago', { n: buckets.length - 1 - i });
+      col.title = `${when}: ${t('{n} queries', { n: Math.round(tot) })}, ${t('{n} blocked', { n: Math.round(bl) })}`;
+      col.children[0].style.height = ((tot - bl) / max * 100).toFixed(2) + '%';
+      col.children[1].style.height = (bl / max * 100).toFixed(2) + '%';
+    });
     showHour();
   }
 
@@ -1398,6 +1440,10 @@
     // Hero circular ring & Block Rate card
     $('rate-fill').style.transform = 'scaleX(' + rate / 100 + ')';
     $('ring-progress').style.strokeDashoffset = (RING_CIRC * (1 - rate / 100)).toFixed(2);
+    const since = st.stats_since ? new Date(st.stats_since * 1000) : null;
+    const sinceText = since && Number.isFinite(since.getTime())
+      ? t('Since {date}', { date: since.toLocaleDateString(LOCALE, { day: 'numeric', month: 'short', year: 'numeric' }) }) : '';
+    $('hero-since').textContent = sinceText;
     if ($('hero-rate')) animateNum($('hero-rate'), rate, fmtPct);
     if ($('stat-rate')) animateNum($('stat-rate'), rate, fmtPct);
     if ($('hero-blocked-num')) animateNum($('hero-blocked-num'), blocked, fmtInt);
@@ -1406,7 +1452,7 @@
 
     // 2x2 stat cards
     animateNum($('stat-blocked'), blocked, fmtInt);
-    $('stat-blocked-pct').textContent = t('{pct} of queries', { pct: fmtPct(rate) });
+    $('stat-blocked-pct').textContent = [t('{pct} of queries', { pct: fmtPct(rate) }), sinceText].filter(Boolean).join(' · ');
     animateNum($('stat-total'), total, fmtInt);
     $('stat-breakdown').textContent = `\u2068${fmt(st.dns_total)} DNS\u2069 · \u2068${fmt(st.https_total)} HTTPS\u2069`;
     animateNum($('stat-cache'), cachePctNum, fmtPct);
@@ -1832,17 +1878,19 @@
 
     const totalEnabled = lists.filter((l) => l.enabled).length;
     if (bar) {
-      const pills = [
-        `<button type="button" class="chip${state.filterCat === 'all' ? ' active' : ''}" data-fcat="all">${esc(t('All'))} (${totalEnabled}/${lists.length})</button>`,
-      ];
+      const chip = (id, label, on, total, showCount = true) => {
+        const count = total ? ` (${on}/${total})` : '';
+        const name = esc(label + count);
+        return `<button type="button" class="chip${state.filterCat === id ? ' active' : ''}" data-fcat="${id}" aria-label="${name}" title="${name}">${showCount ? name : esc(label)}</button>`;
+      };
+      const pills = [chip('all', t('All'), totalEnabled, lists.length)];
       ['web', 'dns', 'cosmetic', 'annoyances', 'privacy'].forEach((id) => {
         const c = FILTER_CATS.find((x) => x.id === id);
         const items = grouped.get(id) || [];
         if (!c || !items.length) return;
         const on = items.filter((x) => x.list.enabled).length;
-        pills.push(
-          `<button type="button" class="chip${state.filterCat === id ? ' active' : ''}" data-fcat="${id}">${esc(c.pill)} (${on}/${items.length})</button>`
-        );
+        // Group headers below already show the individual counts.
+        pills.push(chip(id, c.pill, on, items.length, false));
       });
       const shieldsOn =
         ($('settings-anti-adblock-toggle')?.checked ? 1 : 0) +
@@ -1851,20 +1899,16 @@
         ($('settings-scam-page-toggle')?.checked ? 1 : 0) +
         ($('settings-tracking-toggle')?.checked ? 1 : 0) +
         ($('settings-element-picker-toggle')?.checked ? 1 : 0);
-      pills.push(
-        `<button type="button" class="chip${state.filterCat === 'shields' ? ' active' : ''}" data-fcat="shields">${esc(t('Shields'))} (${shieldsOn}/6)</button>`
-      );
+      pills.push(chip('shields', t('Shields'), shieldsOn, 6));
       const usList = state.userscripts || [];
       const usOn = usList.filter((u) => u.enabled).length;
-      pills.push(
-        `<button type="button" class="chip${state.filterCat === 'scripts' ? ' active' : ''}" data-fcat="scripts">${esc(t('Scripts'))} (${usOn}/${usList.length})</button>`
-      );
+      pills.push(chip('scripts', t('Scripts'), usOn, usList.length));
       const customItems = grouped.get('custom') || [];
       const customOn = customItems.filter((x) => x.list.enabled).length;
-      pills.push(
-        `<button type="button" class="chip${state.filterCat === 'custom' ? ' active' : ''}" data-fcat="custom">${esc(t('Custom'))}${customItems.length ? ` (${customOn}/${customItems.length})` : ''}</button>`
-      );
+      pills.push(chip('custom', t('Custom'), customOn, customItems.length, false));
+      const focused = bar.contains(document.activeElement) && document.activeElement.dataset.fcat;
       bar.innerHTML = pills.join('');
+      if (focused) [...bar.children].find(b => b.dataset.fcat === focused)?.focus({ preventScroll: true });
       bar.querySelectorAll('[data-fcat]').forEach((b) => b.setAttribute('aria-pressed', String(b.classList.contains('active'))));
     }
 
@@ -2056,18 +2100,23 @@
   function renderListProgress(st) {
     const box = $('list-update-progress');
     if (!box) return;
-    const running = !!(st && st.running);
+    const running = !!st?.running || !!state.listUpdating;
+    $('filter-progress').classList.toggle('hidden', !running);
     box.classList.toggle('hidden', !running);
     if (!running) return;
-    const done = Number(st.progress_done) || 0;
-    const total = Number(st.progress_total) || 0;
+    const total = st?.running ? Math.max(0, Number(st.progress_total) || 0) : 0;
+    const done = Math.max(0, Math.min(total, Number(st?.progress_done) || 0));
     const pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
     const fill = $('list-update-progress-fill');
     if (fill) fill.style.width = `${pct}%`;
-    const txt = total && done >= total
+    const txt = !total ? t('Downloading filter lists…') : done >= total
       ? t('Loading rules…')
       : t('Downloading {done}/{total} lists', { done, total });
-    $('list-update-progress-text').textContent = `${txt} · ${listTriggerLabel(st.running_trigger)}`;
+    $('filter-progress-text').textContent = txt;
+    $('filter-progress-pct').textContent = total ? fmtPct(pct) : '';
+    $('filter-progress-fill').style.width = total ? pct + '%' : '36%';
+    $('filter-progress-fill').classList.toggle('indeterminate', !total);
+    $('list-update-progress-text').textContent = `${txt} · ${listTriggerLabel(st?.running_trigger)}`;
   }
   function renderListLastRun(st) {
     const box = $('list-last-run');
@@ -2135,7 +2184,7 @@
       state.listFailKey = failKey;
       if (state.config && $('filter-lists')) renderFilterLists();
     }
-    if (st.running) scheduleListPoll();
+    if (st.running || state.listUpdating) scheduleListPoll();
   }
   let listPollTimer = 0;
   function scheduleListPoll() {
@@ -2165,6 +2214,7 @@
   async function runListUpdate() {
     if (state.listUpdating) return null;
     state.listUpdating = true;
+    renderListProgress({ running: true });
     setListUpdateBusy(true);
     scheduleListPoll();
     try {
@@ -2189,6 +2239,7 @@
       return null;
     } finally {
       state.listUpdating = false;
+      renderListProgress({ running: false });
       setListUpdateBusy(false);
       loadListSchedule();
     }
@@ -2221,6 +2272,7 @@
   }
   // Status chip of one certificate: in the system store now / pending / expired / not trusted.
   function certChip(c, userList) {
+    if (c.module) return `<span class="cert-chip ok">IHateAds</span>`;
     if (c.expired) return `<span class="cert-chip bad">${esc(t('Expired'))}</span>`;
     if (c.trusted_now) return `<span class="cert-chip ok">${esc(t('Trusted'))}</span>`;
     if (userList && !(state.certs && state.certs.trust_user_certs)) return `<span class="cert-chip">${esc(t('Not trusted by apps'))}</span>`;
@@ -2302,6 +2354,24 @@
     if (tg && !state.certToggleBusy) tg.checked = !!st.trust_user_certs;
     const inj = $('certs-injected');
     if (inj) inj.textContent = String((st.injected || []).length);
+    const root = st.root || {};
+    const rootName = $('certs-root-name');
+    if (rootName) {
+      rootName.textContent = root.present && root.name
+        ? root.name
+        : (root.present ? t('Module certificate') : t('Not created yet'));
+    }
+    // Where the module certificate is trusted right now.
+    const where = (el, on) => {
+      if (!el) return;
+      el.textContent = root.present ? (on ? t('Installed') : t('Not installed')) : '—';
+      el.classList.toggle('ok', !!(root.present && on));
+      el.classList.toggle('warn', !!(root.present && !on));
+    };
+    where($('certs-root-system'), root.in_system);
+    where($('certs-root-user'), root.in_user);
+    // Step-by-step install in Android Settings, only while the certificate is not there yet.
+    $('cert-user-steps')?.classList.toggle('hidden', !(root.present && !root.in_user));
     const pr = st.applying && st.progress && st.progress.total ? ` ${Math.min(st.progress.done, st.progress.total)}/${st.progress.total}` : '';
     const la = $('certs-last-apply');
     if (la) {
@@ -2520,6 +2590,37 @@
       loadCerts();
     }
   }
+  function certExportError(res) {
+    if (res.code === 'no_root') return t('The module certificate is not on this device yet.');
+    return t('Export failed: {msg}', { msg: res.error || res.code || '' });
+  }
+  async function exportCerts(which) {
+    const btn = $(which === 'system' ? 'btn-cert-export-system' : 'btn-cert-export-user');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api('/api/certs/export?which=' + encodeURIComponent(which), { timeout: 20000, allowError: true });
+      if (!res || res.ok === false) { toast(certExportError(res || {})); return; }
+      const pem = res.pem || '';
+      const filename = res.filename || (which === 'system' ? 'ihateads-system-ca.pem' : 'ihateads-user-ca.crt');
+      const copied = await copyText(pem);
+      try {
+        const blob = new Blob([pem], { type: 'application/x-pem-file' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+      } catch {}
+      toast(copied ? t('Certificate copied and saved') : t('Certificate saved'), 3500);
+    } catch (err) {
+      toast(t('Export failed: {msg}', { msg: err.message }));
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
   async function applyCertsNow() {
     try {
       state.certApplyAt = Date.now();
@@ -2557,6 +2658,36 @@
   });
   $('certs-user-toggle')?.addEventListener('change', (e) => setUserCertTrust(e.target.checked));
   $('btn-certs-apply')?.addEventListener('click', () => applyCertsNow());
+  $('btn-cert-export-system')?.addEventListener('click', () => exportCerts('system'));
+  $('btn-cert-export-user')?.addEventListener('click', () => exportCerts('user'));
+  // Opens Android's Security settings through the root bridge (the user picks the CA there;
+  // Android does not let apps install a CA certificate for the user).
+  const SECURITY_SETTINGS_CMD = 'am start -a android.settings.SECURITY_SETTINGS -f 0x10000000 >/dev/null 2>&1';
+  function openSecuritySettings() {
+    const bridge = rootBridge();
+    if (bridge) {
+      const cb = `__ihaSec${Date.now()}${Math.floor(Math.random() * 1e6)}`;
+      window[cb] = () => { delete window[cb]; };
+      setTimeout(() => { delete window[cb]; }, 30000);
+      try {
+        bridge.exec(SECURITY_SETTINGS_CMD, '{}', cb);
+        state.certReturnCheck = true;
+        return;
+      } catch {
+        delete window[cb];
+      }
+    }
+    toast(t('Open Android Settings → Security yourself.'), 4000);
+  }
+  $('btn-cert-open-settings')?.addEventListener('click', () => openSecuritySettings());
+  $('btn-cert-recheck')?.addEventListener('click', () => loadCerts());
+  // Back from Android Settings: read the status again so the new state shows at once.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    const sheet = $('category-sheet');
+    const visible = sheet && !sheet.classList.contains('hidden') && $('sheet-certs')?.classList.contains('active');
+    if (visible || state.certReturnCheck) { state.certReturnCheck = false; loadCerts(); }
+  });
 
   // Forms the user is editing keep their text when the config reloads (another save,
   // a list update finishing, a tab switch); a successful save of that form clears it.
@@ -2596,7 +2727,7 @@
     if (cfg) renderUpdateChannel(cfg.update_channel);
     if (cfg) renderListScheduleControls(cfg);
     state.config = cfg;
-    renderFilterLists();
+    renderListCount(state.status);
     if (!formHeld('rules')) {
       $('custom-block').value = (cfg.custom_block || []).join('\n');
       $('custom-allow').value = (cfg.custom_allow || []).join('\n');
@@ -2673,10 +2804,8 @@
     renderFilterLists();
     renderAdvanced();
     if (typeof renderTrustedWifi === 'function') renderTrustedWifi();
-    if (state.apps) {
-      renderFirewallApps(true);
-      renderExcludedApps(true);
-    }
+    if (state.apps && state.appsMode === 'firewall') renderFirewallApps(true);
+    if (state.apps && state.appsMode === 'exclude') renderExcludedApps(true);
 
     const mode = cfg.upstream_mode || 'doh';
     const radio = document.querySelector(`input[name="upstream_mode"][value="${mode}"]`);
@@ -2794,13 +2923,14 @@
     </label>`;
   }
 
+  // Keep the first package for shared UIDs, matching the original list order.
+  const appsByUid = new Map();
+  function indexApp(a) {
+    a.searchText = [a.label || '', a.package, a.uid].join('\n').toLowerCase();
+    if (!appsByUid.has(a.uid)) appsByUid.set(a.uid, a);
+  }
   function matchesAppQuery(a, q) {
-    if (!q) return true;
-    return (
-      (a.label || '').toLowerCase().includes(q) ||
-      a.package.toLowerCase().includes(q) ||
-      String(a.uid).includes(q)
-    );
+    return !q || a.searchText.includes(q);
   }
 
   state.appScope = 'user';
@@ -2812,7 +2942,7 @@
 
   function countInstalledUids(uidSet) {
     if (!state.apps) return uidSet.size;
-    const installed = new Set(state.apps.map((a) => a.uid));
+    const installed = appsByUid;
     let n = 0;
     uidSet.forEach((u) => { if (installed.has(u)) n++; });
     return n;
@@ -2820,7 +2950,7 @@
 
   function countInstalledFirewall() {
     if (!state.apps) return state.firewallMap.size;
-    const installed = new Set(state.apps.map((a) => a.uid));
+    const installed = appsByUid;
     let n = 0;
     state.firewallMap.forEach((_, u) => { if (installed.has(u)) n++; });
     return n;
@@ -2829,7 +2959,7 @@
   function renderApps() {
     const el = $('app-list');
     if (!state.apps) {
-      el.innerHTML = `<p class="empty">${esc(t('Loading installed apps…'))}</p>`;
+      el.innerHTML = appPlaceholder();
       return;
     }
     const scoped = state.apps.filter(matchesAppScope);
@@ -3100,7 +3230,7 @@
     if (!el) return;
     keep = keep === true;
     if (!state.apps) {
-      writeAppListEmpty(el, fwView, `<p class="empty">${esc(t('Loading installed apps…'))}</p>`, keep);
+      writeAppListEmpty(el, fwView, appPlaceholder(), keep);
       return;
     }
     const scoped = state.apps.filter(matchesAppScope);
@@ -3131,6 +3261,7 @@
     if (!matchesAppScope(a)) return false;
     if (state.exclFilter === 'excluded' && !state.excludedUids.has(a.uid)) return false;
     if (state.exclFilter === 'gaming' && !state.gamingUids.has(a.uid)) return false;
+    if (state.exclFilter === 'dns' && !state.dnsDirectUids.has(a.uid)) return false;
     if (state.exclFilter === 'vpn' && !state.vpnIncludeUids.has(a.uid)) return false;
     if (state.exclFilter === 'novpn' && !state.vpnExcludeUids.has(a.uid)) return false;
     return matchesAppQuery(a, q);
@@ -3160,15 +3291,21 @@
     $('excluded-tab-count').textContent = exclCnt;
     $('settings-excluded-pill').textContent = exclCnt;
     $('gaming-app-count').textContent = countInstalledUids(state.gamingUids);
+    $('dns-direct-count').textContent = countInstalledUids(state.dnsDirectUids);
     $('vpn-include-count').textContent = countInstalledUids(state.vpnIncludeUids);
   }
 
+  function exclHasChoice(uid) {
+    return state.excludedUids.has(uid) || state.gamingUids.has(uid) || state.dnsDirectUids.has(uid)
+      || (state.vpnMode === 'include' && state.vpnIncludeUids.has(uid))
+      || (noVpnAvailable() && state.vpnExcludeUids.has(uid));
+  }
   // keep: leave the list as it is when it would come out the same (config reloads).
   function renderExcludedApps(keep) {
     const el = $('excl-list');
     keep = keep === true;
     if (!state.apps) {
-      writeAppListEmpty(el, exclView, `<p class="empty">${esc(t('Loading installed apps…'))}</p>`, keep);
+      writeAppListEmpty(el, exclView, appPlaceholder(), keep);
       return;
     }
     const scoped = state.apps.filter(matchesAppScope);
@@ -3179,6 +3316,12 @@
 
     const q = $('excl-search').value.trim().toLowerCase();
     const filtered = scoped.filter((a) => exclAppVisible(a, q));
+    if (state.exclFilter === 'all') {
+      if (!keep || !state.exclPinned) state.exclPinned = new Set(scoped.filter((a) => exclHasChoice(a.uid)).map((a) => a.uid));
+      const pinned = state.exclPinned;
+      // Stable sort: apps with a choice first, each group in its usual order.
+      if (pinned.size) filtered.sort((a, b) => (pinned.has(b.uid) ? 1 : 0) - (pinned.has(a.uid) ? 1 : 0));
+    }
     if (!filtered.length) {
       writeAppListEmpty(el, exclView, `<p class="empty">${esc(t('No matching apps found.'))}</p>`, keep);
       return;
@@ -3223,17 +3366,21 @@
 
   function switchAppsMode(mode) {
     state.appsMode = mode;
+    state.exclPinned = null;
     $('apps-pane-mitm').classList.toggle('hidden', mode !== 'mitm');
     $('apps-pane-firewall').classList.toggle('hidden', mode !== 'firewall');
     $('apps-pane-exclude').classList.toggle('hidden', mode !== 'exclude');
     $('apps-mode-bar')
       .querySelectorAll('[data-apps-mode]')
       .forEach((b) => setPressedOption(b, b.dataset.appsMode === mode));
-    if (state.apps) {
-      if (mode === 'exclude') renderExcludedApps();
-      else if (mode === 'firewall') renderFirewallApps();
-      else renderApps();
-    }
+    renderAppPane();
+  }
+
+  function renderAppPane() {
+    // Inactive lists can contain hundreds of rows. Build them only when opened.
+    if (state.appsMode === 'exclude') renderExcludedApps(true);
+    else if (state.appsMode === 'firewall') renderFirewallApps(true);
+    else renderApps();
   }
 
   const BUILTIN_US_IDS = new Set([
@@ -3578,7 +3725,7 @@
           </div>
           ${selOn
             ? `<span class="lg-check${picked ? ' on' : ''}" aria-hidden="true">${picked ? ICO_CHECK : ''}</span>`
-            : `<button type="button" class="lg-act lg-act-${act}" data-quick="${act}" data-domain="${esc(l.domain)}"${pendingRules.has(l.domain) ? ' disabled aria-busy="true"' : ''} aria-label="${actAria}" title="${actTxt}">${actIco}</button>`}
+            : `<button type="button" class="lg-act lg-act-${act}" data-quick="${act}" data-domain="${esc(l.domain)}"${pendingRules.has(l.domain) ? ' disabled aria-busy="true"' : ''} aria-label="${actAria}" title="${actTxt}">${actIco}<span>${actTxt}</span></button>`}
         </div>`;
       })
       .join('');
@@ -3643,40 +3790,121 @@
   }
 
   async function loadConfig() {
-    const cfg = await api('/api/config');
-    applyConfigUI(cfg);
+    if (!state.config) $('filter-lists').innerHTML = loadingRows(t('Loading filter lists…'));
+    try {
+      const cfg = await api('/api/config');
+      applyConfigUI(cfg);
+    } catch (error) {
+      if (!state.config) $('filter-lists').innerHTML = retryRow('filters', t('Failed to load'));
+      throw error;
+    }
   }
 
-  async function loadApps() {
+  // KernelSU WebUI: app labels from the manager. Each bridge call blocks the page until the manager
+  // has read every label, so it goes in steps of 50 packages while the page is idle; the lists are
+  // drawn again once at the end, only when a label changed. A newer app list stops the old run.
+  let ksuLabelRun = 0;
+  function enrichKsuLabels(apps) {
+    const run = ++ksuLabelRun;
+    if (!window.ksu || typeof window.ksu.getPackagesInfo !== 'function' || !apps.length) return;
+    const idle = (fn) => (typeof window.requestIdleCallback === 'function'
+      ? window.requestIdleCallback(fn, { timeout: 500 }) : setTimeout(fn, 16));
+    let pos = 0;
+    let changed = false;
+    const step = () => {
+      if (run !== ksuLabelRun || apps !== state.apps) return;
+      const part = apps.slice(pos, pos + 50);
+      pos += part.length;
+      try {
+        const raw = window.ksu.getPackagesInfo(JSON.stringify(part.map((a) => a.package)));
+        const infoList = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (Array.isArray(infoList)) {
+          const map = new Map(infoList.map((i) => [i && i.packageName, i && i.appLabel]));
+          part.forEach((a) => {
+            const nativeLabel = map.get(a.package);
+            if (nativeLabel && typeof nativeLabel === 'string' && nativeLabel !== a.label) {
+              a.label = nativeLabel;
+              indexApp(a);
+              changed = true;
+            }
+          });
+        }
+      } catch {
+        // Keep daemon labels for this batch and publish the successful batches at the end.
+      }
+      if (pos < apps.length) { idle(step); return; }
+      if (!changed) return;
+      renderAppPane();
+      if (typeof renderVpnScopeUI === 'function') renderVpnScopeUI();
+      if (typeof renderSniProxyRules === 'function') renderSniProxyRules();
+    };
+    idle(step);
+  }
+
+  function loadingRows(message) {
+    return `<div class="loading-rows" role="status"><span class="sr-only">${esc(message)}</span><i></i><i></i><i></i></div>`;
+  }
+  function retryRow(action, message) {
+    return `<div class="load-error"><span role="alert">${esc(message)}</span><button type="button" class="btn btn-subtle btn-sm" data-load-retry="${action}">${esc(t('Retry'))}</button></div>`;
+  }
+  let appsFailed = false;
+  function appPlaceholder() {
+    return appsFailed ? retryRow('apps', t('Failed to load installed apps.')) : loadingRows(t('Loading installed apps…'));
+  }
+  function resetAppPanes(failed) {
+    appsFailed = failed;
+    const html = appPlaceholder();
+    $('app-list').innerHTML = html;
+    writeAppListEmpty($('fw-list'), fwView, html, false);
+    writeAppListEmpty($('excl-list'), exclView, html, false);
+  }
+  let appsPending;
+  function loadApps() {
+    if (!appsPending) appsPending = requestApps().finally(() => { appsPending = null; });
+    return appsPending;
+  }
+  async function requestApps() {
+    if (!state.apps && !$('app-list').querySelector('.loading-rows')) resetAppPanes(false);
     try {
       const data = await api('/api/apps', { timeout: 10000 });
       if (data && typeof data.icon_key === 'string' && data.icon_key) state.iconKey = data.icon_key;
       // UIDs go into markup attributes: keep them numbers.
       state.apps = (data.apps || []).map((x) => ({ ...x, uid: Number(x.uid) }));
-      // Optional KernelSU WebUI native label enrichment
-      try {
-        if (window.ksu && typeof window.ksu.getPackagesInfo === 'function' && state.apps.length) {
-          const raw = window.ksu.getPackagesInfo(JSON.stringify(state.apps.map((a) => a.package)));
-          const infoList = typeof raw === 'string' ? JSON.parse(raw) : raw;
-          if (Array.isArray(infoList)) {
-            const map = new Map(infoList.map((i) => [i.packageName, i.appLabel]));
-            state.apps.forEach((a) => {
-              const nativeLabel = map.get(a.package);
-              if (nativeLabel) a.label = nativeLabel;
-            });
-          }
-        }
-      } catch {}
-      renderApps();
-      renderFirewallApps();
-      renderExcludedApps();
+      appsByUid.clear();
+      state.apps.forEach(indexApp);
+      // Show the list at once with the daemon's names; KernelSU's own labels follow in small idle steps.
+      renderAppPane();
       if (typeof renderVpnScopeUI === 'function') renderVpnScopeUI();
       if (typeof renderSniProxyRules === 'function') renderSniProxyRules();
+      enrichKsuLabels(state.apps);
     } catch {
-      $('app-list').innerHTML = `<p class="empty">${esc(t('Failed to load installed apps.'))}</p>`;
-      $('excl-list').innerHTML = `<p class="empty">${esc(t('Failed to load installed apps.'))}</p>`;
+      if (!state.apps) resetAppPanes(true);
+      else toast(t('Failed to load installed apps.'));
     }
   }
+
+  async function openApps() {
+    if (!state.apps) resetAppPanes(false);
+    try {
+      await loadConfig();
+      if (!state.apps) await loadApps();
+      else if (state.appsMode === 'mitm') renderApps();
+    } catch {
+      if (!state.apps) resetAppPanes(true);
+      else toast(t('Failed to load'));
+    }
+  }
+
+  document.addEventListener('click', (e) => {
+    const button = e.target.closest('[data-load-retry]');
+    if (!button) return;
+    switch (button.dataset.loadRetry) {
+      case 'apps': openApps(); break;
+      case 'logs': refreshLogs().catch(() => {}); break;
+      case 'appLog': openAppLog(state.appLogUid); break;
+      case 'filters': loadConfig().catch(() => {}); break;
+    }
+  });
 
   let updateInfo = null;
   // Version whose popup was closed in THIS WebUI session (memory only), so every
@@ -3782,8 +4010,21 @@
   async function refreshLogs() {
     const request = ++logRequest;
     const app = state.logApp;
-    const data = await api(`/api/logs?limit=${state.logApp ? 300 : 400}${state.logApp ? `&uid=${encodeURIComponent(state.logApp)}` : ''}`);
+    let data;
+    const list = $('log-list');
+    const pending = !state.logs.length && (!appliedLogRequest || list.querySelector('.load-error'));
+    if (pending) list.innerHTML = loadingRows(t('Loading…'));
+    try {
+      data = await api(`/api/logs?limit=${state.logApp ? 300 : 400}${state.logApp ? `&uid=${encodeURIComponent(state.logApp)}` : ''}`);
+    } catch (error) {
+      if (request === logRequest && !state.logs.length) {
+        lastLogsSig = '';
+        $('log-list').innerHTML = retryRow('logs', t('Failed to load'));
+      }
+      throw error;
+    }
     if (request <= appliedLogRequest || app !== state.logApp) return;
+    if (pending || list.firstElementChild?.matches('.loading-rows,.load-error')) lastLogsSig = '';
     appliedLogRequest = request;
     state.logs = data.logs || [];
     Object.assign(state.logApps, data.apps || {});
@@ -3991,6 +4232,11 @@
   function switchTab(tab, fromPop = false) {
     const prevTab = state.tab;
     state.tab = tab;
+    // Opening the Apps tab lists apps with a choice first again (see exclPinned).
+    if (tab === 'https' && prevTab !== 'https' && state.exclPinned) {
+      state.exclPinned = null;
+      if (state.apps && state.appsMode === 'exclude') renderExcludedApps(true);
+    }
     if (tab === 'applog') {
       // Per-app log page (issue #15): its own history entry, so Back returns to where it was opened.
       if (prevTab !== 'applog') state.appReturnTab = prevTab || 'dashboard';
@@ -4062,7 +4308,7 @@
     if (tab === 'filters' || tab === 'settings') loadConfig().catch(() => {});
     if (tab === 'settings') { loadListSchedule(); loadCerts(); }
     if (tab === 'https') {
-      loadConfig().then(() => (state.apps ? renderApps() : loadApps())).catch(() => {});
+      openApps();
     }
     if (tab === 'logs') refreshLogs().catch(() => {});
   }
@@ -4368,17 +4614,7 @@
     }
   });
 
-  $('https-toggle').addEventListener('change', async (e) => {
-    const want = e.target.checked;
-    try {
-      await savePartialConfig({ https_mitm_enabled: want }, want ? t('HTTPS MITM enabled') : t('HTTPS MITM disabled'));
-    } catch (err) {
-      e.target.checked = !want;
-      toast(t('Save failed: {msg}', { msg: err.message }));
-    }
-  });
-
-  $('app-search').addEventListener('input', debounce(renderApps, 120));
+  $('app-search').addEventListener('input', debounce(() => renderApps(), 70));
   document.querySelectorAll('[data-app-filter]').forEach((btn) =>
     btn.addEventListener('click', () => {
       state.appFilter = btn.dataset.appFilter;
@@ -5152,12 +5388,10 @@
     document.querySelectorAll('#app-scope-bar [data-app-scope]').forEach((c) =>
       setPressedOption(c, c === btn)
     );
-    renderApps();
-    renderFirewallApps();
-    renderExcludedApps();
+    renderAppPane();
   });
 
-  $('fw-search').addEventListener('input', debounce(renderFirewallApps, 120));
+  $('fw-search').addEventListener('input', debounce(() => renderFirewallApps(), 70));
   document.querySelectorAll('[data-fw-filter]').forEach((btn) =>
     btn.addEventListener('click', () => {
       state.fwFilter = btn.dataset.fwFilter;
@@ -5302,7 +5536,7 @@
     }
   }));
 
-  $('excl-search').addEventListener('input', debounce(renderExcludedApps, 120));
+  $('excl-search').addEventListener('input', debounce(() => renderExcludedApps(), 70));
   document.querySelectorAll('[data-excl-filter]').forEach((btn) =>
     btn.addEventListener('click', () => {
       state.exclFilter = btn.dataset.exclFilter;
@@ -6573,7 +6807,7 @@
     return n;
   }
   function advAppName(uid) {
-    const a = (state.apps || []).find((x) => Number(x.uid) === Number(uid));
+    const a = appsByUid.get(Number(uid));
     return a ? (a.label || a.package) : `UID ${uid}`;
   }
   function advTags(id, items, labelOf) {
@@ -6932,7 +7166,7 @@
 
   // Backup parts: every config key belongs to one part; keys not listed are "general".
   const BACKUP_PARTS = {
-    rules: ['custom_block', 'custom_allow', 'filter_lists', 'known_preset_lists', 'list_update_interval_hours', 'list_update_time',
+    rules: ['site_controls', 'dns_rewrites', 'custom_block', 'custom_allow', 'filter_lists', 'known_preset_lists', 'list_update_interval_hours', 'list_update_time',
       'list_update_wifi_only', 'list_download_concurrency', 'app_rules', 'web_filters_migrated', 'dns_block_mode',
       'collapse_empty_ads', 'cookie_auto_reject', 'scam_warning_page', 'anti_adblock_enabled', 'element_picker_enabled', 'strip_tracking_params'],
     apps: ['firewall_rules', 'fw_new_apps_wifi', 'fw_new_apps_mobile', 'excluded_uids', 'gaming_uids', 'dns_direct_uids',
@@ -6956,7 +7190,7 @@
   // Keeps only the keys of the chosen parts.
   function pickBackupParts(obj, parts) {
     const out = {};
-    Object.keys(obj).forEach((k) => { if (parts.has(backupPartOf(k))) out[k] = obj[k]; });
+    Object.keys(obj).forEach((k) => { if (!['profile_history','profile_mode','profile_base','companion_timers_v1'].includes(k) && parts.has(backupPartOf(k))) out[k] = obj[k]; });
     return out;
   }
 
@@ -7209,7 +7443,12 @@
     swipeView(event.target, (dx < 0) !== rtl ? 1 : -1);
   }, { passive: false });
 
-  function openSheet(panelId, title) {
+  const featureViews = {
+    'network-tools': 'IhaNetwork',
+    'sites': 'IhaSites',};
+  let featureVisit = 0;
+  function openSheet(panelId, title, detail) {
+    const visit = ++featureVisit;
     const sheet = $('category-sheet');
     if (!sheet) return;
     $('category-sheet-title').textContent = title || t('Settings');
@@ -7218,6 +7457,30 @@
       p.classList.toggle('active', p.dataset.sheetPanel === panelId)
     );
     const body = $('category-sheet-body');
+    if (featureViews[panelId]) {
+      const root = $('view-' + panelId);
+      const active = () => visit === featureVisit && !sheet.classList.contains('hidden');
+      root.replaceChildren();
+      root.innerHTML = loadingRows(t('Loading…'));
+      const render = async () => {
+        if (!state.config) await loadConfig();
+        if (!active()) return;
+        const view = document.createElement('div');
+        view.className = 'tool-view';
+        root.replaceChildren(view);
+        await window[featureViews[panelId]]({ root: view, api, t, esc, fmt, toast, savePartialConfig, state,
+          loadApps, askSheet, appInfo, appIconHtml, openSheet, openDomainMenu, openAppLog, openActionMenu,
+          AM_ICO, detail, active, copyText, loadConfig, switchTab });
+      };
+      Promise.resolve().then(render).catch((err) => {
+        if (!active()) return;
+        root.innerHTML = '<div class="load-error"><span role="alert"></span><button class="btn"></button></div>';
+        root.querySelector('span').textContent = err.message;
+        const retry = root.querySelector('button');
+        retry.textContent = t('Retry');
+        retry.onclick = () => openSheet(panelId, title, detail);
+      });
+    }
     if (panelId === 'dns') setDnsSubTab('server');
     if (panelId === 'userscripts') {
       setUsSubTab('installed');
@@ -7247,6 +7510,7 @@
     const sheet = $('category-sheet');
     if (!sheet || sheet.classList.contains('hidden')) return;
     sheet.classList.add('hidden');
+    featureVisit++;
     // Closing a sheet drops its unsaved edits, so it reopens showing the saved values.
     const sheetForms = ['rules', 'dns', 'proxy', 'tuning'].filter((f) => dirtyForms.has(f));
     if (sheetForms.length && state.config) {
@@ -7527,7 +7791,7 @@
     if (radio) radio.checked = true;
     $('chip-vpn-include-filter')?.classList.toggle('hidden', state.vpnMode !== 'include');
     syncNoVpnUI();
-    if (state.apps) renderExcludedApps();
+    if (state.apps && state.appsMode === 'exclude') renderExcludedApps(true);
     renderVpnScopeUI();
   }
 
@@ -7748,7 +8012,7 @@
         let scopeTxt = t('All Apps');
         if (Array.isArray(r.uids) && r.uids.length) {
           if (state.apps) {
-            const names = r.uids.map((u) => state.apps.find((a) => a.uid === u)?.label || `UID ${u}`);
+            const names = r.uids.map((u) => appsByUid.get(Number(u))?.label || `UID ${u}`);
             scopeTxt = names.length <= 2 ? names.join(', ') : t('{first} +{n} more', { first: names[0], n: names.length - 1 });
           } else {
             scopeTxt = t('{n} apps', { n: r.uids.length });
@@ -8156,7 +8420,7 @@
         let scopeTxt = t('All MITM Apps');
         if (Array.isArray(r.uids) && r.uids.length) {
           if (state.apps) {
-            const names = r.uids.map((u) => state.apps.find((a) => a.uid === u)?.label || `UID ${u}`);
+            const names = r.uids.map((u) => appsByUid.get(Number(u))?.label || `UID ${u}`);
             scopeTxt = names.length <= 2 ? names.join(', ') : t('{first} +{n} more', { first: names[0], n: names.length - 1 });
           } else {
             scopeTxt = t('{n} apps', { n: r.uids.length });
@@ -8308,7 +8572,7 @@
   function appInfo(uid) {
     const u = String(uid);
     const fromLogs = state.logApps[u];
-    const fromList = (state.apps || []).find((a) => Number(a.uid) === Number(uid));
+    const fromList = appsByUid.get(Number(uid));
     const label = (fromList && fromList.label) || (fromLogs && fromLogs.label) || `UID ${uid}`;
     const pkg = (fromList && fromList.package) || (fromLogs && fromLogs.package) || '';
     return { uid: Number(uid), label, package: pkg.startsWith('uid.') ? '' : pkg };
@@ -8539,7 +8803,7 @@
     $('app-log-head').innerHTML = '';
     appLogHeadHtml = null;
     appLogHtml = null;
-    $('app-log-list').innerHTML = `<p class="empty">${esc(t('Loading…'))}</p>`;
+    $('app-log-list').innerHTML = loadingRows(t('Loading…'));
     $('applog-title').textContent = app.label;
     const sheet = $('category-sheet');
     if (sheet && !sheet.classList.contains('hidden')) {
@@ -8553,14 +8817,16 @@
     } catch (err) {
       if (state.appLogUid === uid && !state.appLog) {
         appLogHtml = null;
-        $('app-log-list').innerHTML = `<p class="empty">${esc(err?.message || t('Failed to load'))}</p>`;
+        $('app-log-list').innerHTML = retryRow('appLog', err?.message || t('Failed to load'));
       }
     }
   }
 
+  let appLogRequest = 0;
   async function loadAppLog(uid) {
+    const request = ++appLogRequest;
     const data = await api(`/api/app_log?uid=${uid}`);
-    if (state.appLogUid !== uid) return;
+    if (state.appLogUid !== uid || request !== appLogRequest) return;
     if (data.app) state.logApps[String(uid)] = data.app;
     state.appLog = data;
     const app = appInfo(uid);
@@ -8859,7 +9125,7 @@
   });
 
   // Initial load
-  try { applyUiTheme(localStorage.getItem('ihateads_ui_theme') || 'spatial'); } catch { applyUiTheme('spatial'); }
+  try { applyUiTheme(localStorage.getItem('ihateads_ui_theme') || 'editorial'); } catch { applyUiTheme('editorial'); }
   applySwissMode(swissModePref(), false);
   try { applyAccent(localStorage.getItem('ihateads_accent') || 'emerald'); } catch { applyAccent('emerald'); }
   moveNavIndicator();
